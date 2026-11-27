@@ -240,7 +240,11 @@ _ENTRY_ACTIVATIONS = {
         ActivationType.Situ,
     ),
     "cutlass": SM90_FP4_ACTIVATIONS,
-    "cute_dsl": (ActivationType.Swiglu, ActivationType.Relu2),
+    "cute_dsl": (
+        ActivationType.Swiglu,
+        ActivationType.GegluTanh,
+        ActivationType.Relu2,
+    ),
 }
 _TRTLLM_PER_TOKEN_ACTIVATIONS = (
     ActivationType.Swiglu,
@@ -1739,8 +1743,8 @@ def cute_dsl_fp4_sm90_moe(
     ``x`` is quantized by the caller, ``w1_alpha`` dequantizes GEMM1, ``fc2_input_scale`` is
     GEMM2's input encode scale and ``w2_alpha`` carries its inverse, as SM100's tuple.
     SwiGLU's ``swiglu_alpha``, ``swiglu_beta`` and ``swiglu_limit`` (SM100's scalars, in real
-    units) run as ``SwigluBias`` with those scalars for every expert. ``quant_mode="w4a16"``
-    is ``_cute_dsl_w4a16_sm90_moe``'s."""
+    units) run as ``SwigluBias`` with those scalars for every expert; GeGLU-tanh reads none
+    of them, as on SM100. ``quant_mode="w4a16"`` is ``_cute_dsl_w4a16_sm90_moe``'s."""
     if a["quant_mode"] == "w4a16":
         return _cute_dsl_w4a16_sm90_moe(a, activation, swap_ab)
     x, x_sf, pt = a["x"], a["x_sf"], a["per_token_scale"]
@@ -1757,14 +1761,15 @@ def cute_dsl_fp4_sm90_moe(
             raise ValueError("fc2_input_scale is required when quant_mode='w4a4'")
     if (
         a["quant_mode"] != "w4a4"
-        or activation not in (ActivationType.Swiglu, ActivationType.Relu2)
+        or activation not in _ENTRY_ACTIVATIONS["cute_dsl"]
         or a["situ_beta"] is not None
         or a["clamped_relu2_limit"] is not None
         or a["routing_weights_before_fc2"]
         or a["localized_weights"] is not None
     ):
         raise _not_on_sm90(
-            "CuTe DSL FP4 MoE outside W4A4 with Swiglu or Relu2 (per-token or per-tensor "
+            "CuTe DSL FP4 MoE outside W4A4 with Swiglu, GegluTanh or Relu2 (per-token or "
+            "per-tensor "
             "activation scales)"
         )
     tokens, hidden = x.shape[0], x.shape[1] * 2

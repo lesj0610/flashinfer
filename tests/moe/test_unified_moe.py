@@ -5380,7 +5380,7 @@ def test_ranking_relevant_dimension_changes_both_cache_keys(dimension, override)
 # ``flashinfer.fused_moe.sm90`` runs these through the unified runners: TRT-LLM
 # (per token: SwiGLU, SwiGLUStep, ReLU2; per tensor: also SiTU; any
 # activation parameters; fused shared experts) and CuTe DSL (per token or per
-# tensor: SwiGLU at any alpha, beta, limit, and ReLU2).  The guard tests need
+# tensor: SwiGLU at any alpha, beta, limit, GeGLU-tanh and ReLU2).  The guard tests need
 # no GPU; the accuracy tests need an SM90 GPU and compare each prepare -> pack
 # -> forward run with the PyTorch reference, plus a wrong-formula control.
 
@@ -5624,6 +5624,7 @@ def test_sm90_trtllm_unified_matches_reference(activation, per_token, boost):
         pytest.param(SwiGLU(), id="swiglu"),
         pytest.param(SwiGLU(alpha=1.7, beta=1.0, limit=7.0), id="oai"),
         pytest.param(SwiGLU(alpha=1.7, beta=1.0, limit=0.25), id="oai-limit"),
+        pytest.param(GeGLUTanh(), id="geglu-tanh"),
         pytest.param(ReLU2(), id="relu2"),
     ],
 )
@@ -5842,14 +5843,15 @@ class TestSm90Fp4RunnerGuards:
 
     @pytest.mark.parametrize("per_token", [False, True])
     @pytest.mark.parametrize(
-        "activation", [SwiGLU(), SwiGLU(alpha=1.7, beta=1.0, limit=7.0), ReLU2()]
+        "activation",
+        [SwiGLU(), SwiGLU(alpha=1.7, beta=1.0, limit=7.0), GeGLUTanh(), ReLU2()],
     )
     def test_cute_dsl_accepts(self, activation, per_token):
         runner = self._cute_dsl(self._config(activation, per_token))
         assert runner.check_support() is None
 
     @pytest.mark.parametrize("per_token", [False, True])
-    @pytest.mark.parametrize("activation", [SiTU(), GeGLUTanh()])
+    @pytest.mark.parametrize("activation", [SiTU()])
     def test_cute_dsl_still_rejects(self, activation, per_token):
         runner = self._cute_dsl(self._config(activation, per_token))
         with pytest.raises(NotImplementedError, match="SM90 FP4 MoE"):

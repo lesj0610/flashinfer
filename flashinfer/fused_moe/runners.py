@@ -5199,9 +5199,9 @@ class CuteDslRunner(MoERunner):
                 "4over6 variant."
             )
         if getattr(self, "_sm90", False):
-            # flashinfer.fused_moe.sm90 runs W4A4, per token or per tensor, with ReLU2 and
-            # SwiGLU at any alpha, beta and limit (its SM100 scalars), and W4A16 (per tensor
-            # alphas) with SM100's activations: SwiGLU, GeGLU-tanh, ReLU2 and SiTU.
+            # flashinfer.fused_moe.sm90 runs W4A4, per token or per tensor, with GeGLU-tanh,
+            # ReLU2 and SwiGLU at any alpha, beta and limit (its SM100 scalars), and W4A16
+            # (per tensor alphas) with SM100's activations: SwiGLU, GeGLU-tanh, ReLU2 and SiTU.
             if self.config.quant.pair == (QuantFormat.NVFP4, QuantFormat.BF16):
                 _check_sm90_fp4_moe(
                     self,
@@ -5211,7 +5211,9 @@ class CuteDslRunner(MoERunner):
                     w4a16=True,
                 )
             else:
-                _check_sm90_fp4_moe(self, None, (SwiGLU, ReLU2), any_params=True)
+                _check_sm90_fp4_moe(
+                    self, None, (SwiGLU, GeGLUTanh, ReLU2), any_params=True
+                )
         self._assert_rubin_cute_dsl_available()
 
     def _assert_rubin_cute_dsl_available(self) -> None:

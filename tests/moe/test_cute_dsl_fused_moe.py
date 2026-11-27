@@ -3451,10 +3451,11 @@ class TestCuteDslFusedMoeSm90:
         "use_per_token_activation", [False, True], ids=["per-tensor", "per-token"]
     )
     @pytest.mark.parametrize(
-        "activation_type", [ActivationType.Swiglu, ActivationType.Relu2]
+        "activation_type",
+        [ActivationType.Swiglu, ActivationType.GegluTanh, ActivationType.Relu2],
     )
     def test_w4a4_accuracy(self, activation_type, use_per_token_activation, swap_ab):
-        """D02: per-tensor W4A4 (and the per-token one) at the default parameters."""
+        """D02 and D03: per-tensor W4A4 (and the per-token one) at the default parameters."""
         result, ref, _ = self._run(activation_type, use_per_token_activation, swap_ab)
         self._assert_close(result, ref)
 
