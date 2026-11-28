@@ -610,16 +610,17 @@ def _check_sm90_fp4_moe(
     any_params: bool = False,
     shared_experts: bool = False,
     w4a16: bool = False,
+    weight_fmt: QuantFormat = QuantFormat.NVFP4,
 ) -> None:
-    """Reject on SM90 what ``flashinfer.fused_moe.sm90`` does not run yet: anything but NVFP4 x
-    NVFP4 (NVFP4 x BF16 with ``w4a16``), ``per_token`` (None: per token or per tensor), with
-    ``activations`` (None: the runner's own) at their default parameters, or at any with
-    ``any_params``, and with fused shared experts only when ``shared_experts``."""
+    """Reject on SM90 what ``flashinfer.fused_moe.sm90`` does not run yet: anything but
+    ``weight_fmt`` x NVFP4 (x BF16 with ``w4a16``), ``per_token`` (None: per token or per
+    tensor), with ``activations`` (None: the runner's own) at their default parameters, or at
+    any with ``any_params``, and with fused shared experts only when ``shared_experts``."""
     config = runner.config
     quant, activation = config.quant, config.activation
     act_fmt = QuantFormat.BF16 if w4a16 else QuantFormat.NVFP4
     if (
-        quant.pair != (QuantFormat.NVFP4, act_fmt)
+        quant.pair != (weight_fmt, act_fmt)
         or (per_token is not None and bool(quant.per_token_scale) != per_token)
         or (
             activations is not None
@@ -644,7 +645,8 @@ def _check_sm90_fp4_moe(
             else "per-tensor"
         )
         raise NotImplementedError(
-            f"SM90 FP4 MoE: {type(runner).__name__} outside NVFP4 x {act_fmt.name} {mode} "
+            f"SM90 FP4 MoE: {type(runner).__name__} outside {weight_fmt.name} x "
+            f"{act_fmt.name} {mode} "
             f"with {names} is not implemented on SM90 yet."
         )
 
@@ -5923,6 +5925,22 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
                     f"{type(self).__name__} does not support SiTU on SM107 with "
                     "the currently pinned Rubin BMM artifact."
                 )
+            if compute_capability == (9, 0) and pair == (
+                QuantFormat.MXFP4,
+                QuantFormat.BF16,
+            ):
+                # trtllm_fp4_sm90_moe's MxE2m1 x BF16: SM100's SwiGLU at any parameters, with
+                # fused shared experts
+                _check_sm90_fp4_moe(
+                    self,
+                    False,
+                    (SwiGLU,),
+                    any_params=True,
+                    shared_experts=True,
+                    w4a16=True,
+                    weight_fmt=QuantFormat.MXFP4,
+                )
+                return
             if compute_capability == (9, 0):
                 # flashinfer.fused_moe.sm90 runs NVFP4 x NVFP4 with the activations of
                 # trtllm_fp4_sm90_moe (per token: SwiGLU, SwiGLUStep and ReLU2) at any
@@ -6043,13 +6061,16 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
         if self._sm90:
             from .sm90.driver import sm90_fp4_valid_tactics
 
+            # MxE2m1 x BF16 runs in the W4A16 module, on the token-wise recipe's schedule
+            w4a16 = self.config.quant.pair == (QuantFormat.MXFP4, QuantFormat.BF16)
             return sm90_fp4_valid_tactics(
                 "trtllm",
                 resolve_nvfp4_4over6(self.config.quant.nvfp4_4over6)
                 if self._per_token
                 else None,
-                _sm90_epilogue_activation(self.config.activation),
-                self._per_token,
+                _sm90_epilogue_activation(self.config.activation, w4a16),
+                self._per_token or w4a16,
+                w4a16=w4a16,
             )
         # The inner runner reads num_tokens from inputs + its own instance key;
         # no launch kwargs are needed for tactic enumeration.

@@ -500,6 +500,10 @@ struct Epilogue {
   static constexpr int kM64 = Cfg::kM64PerWarpGroup;
   static constexpr int kJ = kN / 8;
   static constexpr float kAccScale = epi::AccScale<Cfg>::value;
+  // W4A16 on TRT-LLM's MXFP4 weights: trtllm_fp4_block_scale_moe's MxE2m1 x BF16 epilogue (its
+  // FP32 biases, the per-expert parameterized SwiGLU, gemm1_lora_delta); the NVFP4 W4A16 kernels
+  // compile without it.
+  static constexpr bool kMxW4 = epi::kW4a16 && Cfg::kAFmt == AFmt::kMxfp4TrtllmShuffled;
   // NVFP4 staging: per warp group kNc tokens x kWgCols output columns (16-bit), 16-byte units
   // XOR-swizzled by token.
   static constexpr int kWgCols = kGated ? kCtaM / 4 : kCtaM / 2;
@@ -540,7 +544,7 @@ struct Epilogue {
                                : epi::act_params(act, ep.act_x, ep.act_y, ep.act_z, expert);
     const void* const bias = ep.bias;
     // gemm1_lora_delta: compiled into the gated GEMM1, per tensor or per token
-    constexpr bool kLora = kGated && !epi::kW4a16;
+    constexpr bool kLora = kGated && (!epi::kW4a16 || kMxW4);
     const __nv_bfloat16* const lora = kLora ? static_cast<const __nv_bfloat16*>(ep.lora) : nullptr;
     const int64_t bias0 = static_cast<int64_t>(expert) * rows;
     const int lr = lane >> 2, lc = (lane & 3) * 2;
@@ -581,6 +585,17 @@ struct Epilogue {
         }
       }
 
+    // TRT-LLM's MxE2m1 x BF16 SwiGLU as its kernels: always parameterized and clamped, alpha x,
+    // beta y and limit z per expert (null: 1, 0, FLT_MAX), alpha log2(e) on the device, negated.
+#if defined(FP4_SM90_W4A16)
+    float mx_c[4] = {0.f, 0.f, 0.f, 0.f};
+    if constexpr (kMxW4 && kGated) {
+      mx_c[0] = epi::w4::neg(epi::w4::mul(q.x, epi::w4::imm(epi::w4::kLog2e)));
+      mx_c[1] = q.y;
+      mx_c[2] = ep.act_z != nullptr ? q.z : FLT_MAX;
+    }
+#endif
+
     // Value before the activation (rs: alpha x s of the row, per token).
     auto pre = [&](float v, float rs) {
 #if defined(FP4_SM90_W4A16)
@@ -598,8 +613,12 @@ struct Epilogue {
 #endif
     };
     auto add_bias = [&](float x, float b) {
-      if constexpr (epi::kW4a16) return x;  // the host rejects a bias
+#if defined(FP4_SM90_W4A16)
+      if constexpr (!kMxW4) return x;  // the host rejects a bias on NVFP4 weights
+      return bias != nullptr ? epi::w4::add(x, b) : x;
+#else
       return bias != nullptr ? x + b : x;
+#endif
     };
     // (n-tile row r, output column c)
     auto gated_value = [&](float gv, float uv, float rs, int mi, int r, int c) {
@@ -612,6 +631,8 @@ struct Epilogue {
         g += epi::to_f<__nv_bfloat16>(d[ep.lora_half]);
       }
 #if defined(FP4_SM90_W4A16)
+      if constexpr (kMxW4)
+        return epi::w4::act_gated<epi::kActFixed>(g, u, mx_c, kW4a16SwigluParams);
       return epi::w4::act_gated<epi::kActFixed>(g, u, ep.w4a16_c, ep.w4a16_flags);
 #else
       return epi::act_gated<epi::kActFixed>(act, g, u, q);

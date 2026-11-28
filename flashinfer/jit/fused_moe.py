@@ -295,6 +295,9 @@ def gen_w4a16_moe_sm80_module(
 #: GEMM instantiation parts of ``csrc/fp4_moe_sm90.cu`` (variant x APath), one source each
 #: so that the wgmma kernels compile in parallel. Must match ``kNumParts`` there.
 FP4_MOE_SM90_PARTS = 12
+#: The parts the W4A16 SwiGLU module adds: the TRT-LLM MXFP4 weight variants (GEMM1, GEMM2)
+#: of ``trtllm_fp4_block_scale_moe``'s MxE2m1 x BF16.
+FP4_MOE_SM90_MXFP4_PARTS = 2
 
 
 def fp4_sm90_recipe_bits(recipe) -> int:
@@ -329,7 +332,8 @@ def gen_fp4_moe_sm90_module(
     ``act`` (an ``ActivationType``) and ``f16`` (FP16 wgmma B operand instead of BF16).
     ``w4a16`` builds the BF16-activation x NVFP4-weight module (``fp4_moe_sm90_run_w4a16``
     instead of ``fp4_moe_sm90_run``; SwiGLU, SiTU, GeGLU-tanh and ReLU2, no recipe, exact or
-    f16 variant, not ahead of time). The FP4 quantizers run in software
+    f16 variant, not ahead of time); its SwiGLU module also takes TRT-LLM's MXFP4 weights.
+    The FP4 quantizers run in software
     (FLASHINFER_FP4_SW_CVT). Numeric flags as the SM100 MoE modules and the "90" quantization
     module: ``-use_fast_math`` (``gen_jit_spec``'s
     default) and the comparison-based E2M1 conversion, so the in-kernel quantizations give
@@ -357,6 +361,8 @@ def gen_fp4_moe_sm90_module(
     else:
         name = f"fp4_moe_sm90_{nvfp4_4over6_cache_key(recipe)}_act{int(act_type)}"
         name += ("_exact" if exact else "") + ("_f16" if f16 else "")
+    # trtllm_fp4_block_scale_moe's MxE2m1 x BF16 (TRT-LLM MXFP4 weights) runs SwiGLU only
+    mxfp4 = w4a16 and act_type == ActivationType.Swiglu
     defines = [
         "ENABLE_BF16",
         "ENABLE_FP8",
@@ -371,10 +377,12 @@ def gen_fp4_moe_sm90_module(
     ]
     if w4a16:
         defines.append("FP4_SM90_W4A16=1")
+    if mxfp4:
+        defines.append("FP4_SM90_MXFP4=1")
     # Each part instantiates one (GEMM variant, APath) of the kernel table.
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / name
     parts = []
-    for part in range(FP4_MOE_SM90_PARTS):
+    for part in range(FP4_MOE_SM90_PARTS + (FP4_MOE_SM90_MXFP4_PARTS if mxfp4 else 0)):
         path = gen_directory / f"fp4_moe_sm90_part{part}.cu"
         write_if_different(
             path, f'#define FP4_MOE_SM90_PART {part}\n#include "fp4_moe_sm90.cu"\n'
