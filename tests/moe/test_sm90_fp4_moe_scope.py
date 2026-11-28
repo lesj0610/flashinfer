@@ -458,7 +458,16 @@ class TestW4A16Constants:
         ],
     )
     def test_supports(self, activation, expected):
-        for entry in ("trtllm", "cutlass", "cute_dsl"):
-            assert driver.sm90_fp4_moe_supports(
-                entry, per_token=False, activation_type=int(activation), w4a16=True
-            ) is (expected and entry == "cute_dsl")
+        # CuTe DSL NVFP4 x BF16 runs its activations; TRT-LLM MxE2m1 x BF16 runs SwiGLU only.
+        want = {
+            "trtllm": activation == ActivationType.Swiglu,
+            "cutlass": False,
+            "cute_dsl": expected,
+        }
+        for entry, ok in want.items():
+            assert (
+                driver.sm90_fp4_moe_supports(
+                    entry, per_token=False, activation_type=int(activation), w4a16=True
+                )
+                is ok
+            )
