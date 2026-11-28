@@ -190,57 +190,6 @@ def _geometry(w: Sm90WeightView) -> List[int]:
     ]
 
 
-def _mxfp4_to_bf16(
-    codes: torch.Tensor, sf: torch.Tensor, m: int, k: int
-) -> torch.Tensor:
-    """Exact BF16 values of MXFP4 activations (``[m, k / 2]`` codes, 128x4-swizzled E8M0
-    scales). The SM90 prep kernel restores NVFP4 activations only (``XFmt`` has no MXFP4 yet),
-    so the MXFP4 ones are restored here, a correctness path outside the GEMM."""
-    from .gemm_bf16_fp4 import _unswizzle_sf_128x4
-
-    if k % 32:
-        raise ValueError(f"MXFP4 needs K % 32 == 0, got K = {k}")
-    need = _sf_bytes_needed(AFmt.MXFP4_SWZ128X4, m, k)
-    if sf.numel() * sf.element_size() < need:
-        raise ValueError(
-            f"the MXFP4 block scales hold {sf.numel() * sf.element_size()} bytes, expected {need}"
-        )
-    lut = torch.tensor(
-        [
-            0.0,
-            0.5,
-            1.0,
-            1.5,
-            2.0,
-            3.0,
-            4.0,
-            6.0,
-            -0.0,
-            -0.5,
-            -1.0,
-            -1.5,
-            -2.0,
-            -3.0,
-            -4.0,
-            -6.0,
-        ],
-        dtype=torch.float32,
-        device=codes.device,
-    )
-    c = codes.view(torch.uint8).reshape(m, k // 2)
-    values = torch.stack((lut[(c & 0xF).long()], lut[(c >> 4).long()]), dim=-1).reshape(
-        m, k
-    )
-    e8m0 = _unswizzle_sf_128x4(_flat_bytes(sf, need), m, k // 32)
-    scale = torch.exp2(e8m0.float() - 127.0)
-    scale = torch.where(e8m0 == 255, torch.full_like(scale, float("nan")), scale)
-    return (
-        (values.reshape(m, k // 32, 32) * scale.unsqueeze(-1))
-        .reshape(m, k)
-        .to(torch.bfloat16)
-    )
-
-
 def _alpha_args(
     alpha: Optional[torch.Tensor], m: int, device: torch.device
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -288,27 +237,24 @@ def _run(
             raise ValueError("FP4 activation codes and block scales must be contiguous")
         k = a.shape[1] * 2
         f16 = False
-        if block_mx:  # MXFP4 activations of an MXFP4 weight
+        if block_mx:  # MXFP4 activations of an MXFP4 weight, restored by prep
             if a_layout != "128x4":
                 raise ValueError("MXFP4 scales are 128x4-swizzled")
-            a = _mxfp4_to_bf16(a, a_sf, m, k)
-            a_sf, x_fmt, x_sf = None, XFmt.BF16, None
+            x_fmt, block = XFmt.MXFP4_SWZ128X4, 32
         else:
             if a_layout not in _ACT_LAYOUTS:
                 raise ValueError(f"unknown activation scale layout {a_layout!r}")
-            x_fmt = _ACT_LAYOUTS[a_layout]
-            block, rows = 16, _pad(m, 128)
-            if a_layout == "linear":
-                rows = m
-            need = rows * (
-                _pad(-(-k // block), 4) if a_layout != "linear" else k // block
+            x_fmt, block = _ACT_LAYOUTS[a_layout], 16
+        if a_layout == "linear":
+            need = m * (k // block)
+        else:
+            need = _pad(m, 128) * _pad(-(-k // block), 4)
+        if a_sf.numel() * a_sf.element_size() < need:
+            raise ValueError(
+                f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
+                f"bytes, expected at least {need} for the {a_layout} layout"
             )
-            if a_sf.numel() * a_sf.element_size() < need:
-                raise ValueError(
-                    f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
-                    f"bytes, expected at least {need} for the {a_layout} layout"
-                )
-            x_sf = _flat_bytes(a_sf, need)
+        x_sf = _flat_bytes(a_sf, need)
     if f16 and block_mx:
         raise ValueError(
             "MXFP4 weights need the BF16 wgmma operand; use a BF16 activation"
