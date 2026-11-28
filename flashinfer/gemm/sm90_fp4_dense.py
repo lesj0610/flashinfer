@@ -49,7 +49,7 @@ __all__ = [
     "sm90_mm_fp4",
 ]
 
-#: D7 shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
+#: Tactic shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
 SM90_DENSE_TACTICS: Tuple[Tuple[int, int, int], ...] = tuple(
     (cta_m, n, 0)
     for cta_m in (128, 256)
@@ -84,7 +84,7 @@ def _module_tactics(
 
 
 def default_sm90_dense_tactic(m: int) -> Tuple[int, int, int]:
-    """Untuned tactic (D7): CTA_M 128, n the smallest power of two in [8, 256] at least M."""
+    """Untuned tactic: CTA_M 128, n the smallest power of two in [8, 256] at least M."""
     n = 8
     while n < m and n < 256:
         n *= 2
@@ -319,13 +319,13 @@ def sm90_fp4_dense(
     out_dtype: torch.dtype
         ``torch.bfloat16`` or ``torch.float16``.
     tactic: Union[int, Tuple[int, int, int]]
-        ``(cta_m, n, stages)`` of the D7 table, or -1 for ``default_sm90_dense_tactic``.
+        ``(cta_m, n, stages)`` of the tactic table, or -1 for ``default_sm90_dense_tactic``.
     out: Optional[torch.Tensor]
         Preallocated ``[M, N]`` output of ``out_dtype``.
     a_layout: str
         ``"128x4"`` or ``"linear"``: the NVFP4 activation scale layout.
     a_path: int
-        0 or 1: the internal A path of the kernel (D1).
+        0 or 1: the internal A path of the kernel.
 
     Returns
     -------

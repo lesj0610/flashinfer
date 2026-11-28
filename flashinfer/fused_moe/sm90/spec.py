@@ -78,7 +78,7 @@ def epi_code(fq: Fq, recipe: int, gated: bool, gemm2: bool) -> int:
     return int(fq) | ((recipe & 0xF) << 2) | (int(gated) << 6) | (int(gemm2) << 7)
 
 
-# Tactic of the SM90 GEMM: (cta_m, n, stages). See D7 of the SM90 plan.
+# Tactic of the SM90 GEMM: (cta_m, n, stages).
 SM90_TACTIC = Tuple[int, int, int]
 
 

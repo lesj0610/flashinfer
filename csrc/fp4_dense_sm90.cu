@@ -17,7 +17,7 @@
 //
 // One module per (weight format, f16), see gen_fp4_dense_sm90_module. The weight is the wgmma A
 // operand (swap-AB). A 16-bit x is read by the GEMM itself (BSrc::tiled == 0); an FP4 x is
-// dequantized into B tiles by the prep kernel first. The GEMM kernel table (D7) is split over
+// dequantized into B tiles by the prep kernel first. The GEMM kernel table is split over
 // kNumParts translation units: a part (FP4_DENSE_SM90_PART defined) only instantiates
 // run_gemm_one<shape, APath>; the main unit holds the TVM-FFI binding.
 #include <cuda_runtime.h>
@@ -43,7 +43,7 @@ constexpr int kEpi = epi_code(Fq::kNone, 0, false, false);
 constexpr int kActIdentity = 9;  // ActivationType.Identity
 constexpr int kMaxStages = 32;
 
-// D7 shapes: CTA_M in {128, 256} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
+// Tactic shapes: CTA_M in {128, 256} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
 struct Shape {
   int cta_m, n;
 };
@@ -52,7 +52,7 @@ constexpr Shape kShapes[] = {{128, 8}, {128, 16}, {128, 32}, {128, 64}, {128, 12
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr int kNumParts = kNumShapes * 2;  // x APath; FP4_DENSE_SM90_PARTS in Python
 
-// Largest stage count whose shared memory fits; 0 when fewer than 2 fit (shape dropped, D7).
+// Largest stage count whose shared memory fits; 0 when fewer than 2 fit (shape dropped).
 template <int I, APath AP, int S = kMaxStages>
 constexpr int max_stages() {
   if constexpr (S < 2) {
@@ -263,7 +263,7 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   for (int i = 0; i < kNumShapes; ++i) {
     if (kShapes[i].cta_m == cta_m && kShapes[i].n == n) shape_index = i;
   }
-  TVM_FFI_ICHECK(shape_index >= 0) << "tactic (" << cta_m << ", " << n << ") is not a D7 shape";
+  TVM_FFI_ICHECK(shape_index >= 0) << "tactic (" << cta_m << ", " << n << ") is not a built shape";
   TVM_FFI_ICHECK(stages == 0 || stages == stage_of[shape_index])
       << "tactic stages " << stages << " differ from the module's " << stage_of[shape_index];
   TVM_FFI_ICHECK(stage_of[shape_index] >= 2)

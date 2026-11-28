@@ -3455,7 +3455,7 @@ class TestCuteDslFusedMoeSm90:
         [ActivationType.Swiglu, ActivationType.GegluTanh, ActivationType.Relu2],
     )
     def test_w4a4_accuracy(self, activation_type, use_per_token_activation, swap_ab):
-        """D02 and D03: per-tensor W4A4 (and the per-token one) at the default parameters."""
+        """Per-tensor W4A4 (and the per-token one) at the default parameters."""
         result, ref, _ = self._run(activation_type, use_per_token_activation, swap_ab)
         self._assert_close(result, ref)
 
@@ -3487,7 +3487,7 @@ class TestCuteDslFusedMoeSm90:
         ],
     )
     def test_swiglu_params_accuracy(self, swiglu, use_per_token_activation, swap_ab):
-        """D05: non-default ``swiglu_*`` scalars, broadcast to every expert."""
+        """Non-default ``swiglu_*`` scalars, broadcast to every expert."""
         result, ref, reference = self._run(
             ActivationType.Swiglu, use_per_token_activation, swap_ab, swiglu=swiglu
         )

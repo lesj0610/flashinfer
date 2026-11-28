@@ -81,7 +81,7 @@ __all__ = [
 #: ``profile_ids`` launches only; the autotuner and every ``SM90_TACTIC`` consumer see 3-tuples.
 Sm90GemmTactics = Tuple[SM90_TACTIC, SM90_TACTIC]
 
-#: D7 shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
+#: Tactic shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
 #: ``Sm90Fp4MoeRunner.get_valid_tactics`` reports the built stage counts and drops shapes
 #: whose kernels hold fewer than two stages.
 SM90_FP4_TACTICS: Tuple[SM90_TACTIC, ...] = tuple(
@@ -191,7 +191,7 @@ def _check_localized(
 def default_sm90_fp4_tactic(
     num_tokens: int, top_k: int, num_local_experts: int
 ) -> SM90_TACTIC:
-    """Untuned tactic (D7): CTA_M 128, n the smallest power of two in [8, 256] at least the
+    """Untuned tactic: CTA_M 128, n the smallest power of two in [8, 256] at least the
     mean rows per local expert."""
     rows = -(-num_tokens * top_k // max(num_local_experts, 1))
     n = 8

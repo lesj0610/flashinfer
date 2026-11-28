@@ -5395,7 +5395,7 @@ class CuteDslRunner(MoERunner):
         local = experts.local_num_experts or routing.num_experts
         if (
             tactic is None or tactic == -1
-        ):  # untuned: D7 default rather than a nested autotune
+        ):  # untuned: the default tactic rather than a nested autotune
             tactic = default_sm90_fp4_tactic(x.shape[0], routing.top_k, local)
         return cute_dsl_fused_moe(
             x, x_sf, ids, weights, w1, w1_sf, w1_alpha, fc2_in, w2, w2_sf, w2_alpha,
@@ -6159,7 +6159,7 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
             ids, weights = m.topk_ids >> 16, m.expert_weights
         else:
             ids, weights = m.topk_ids, m.expert_weights
-        if tactic == -1:  # untuned: D7 default rather than a nested autotune
+        if tactic == -1:  # untuned: the default tactic rather than a nested autotune
             tactic = default_sm90_fp4_tactic(
                 m.hidden_states.shape[0], top_k, self._num_local_experts
             )

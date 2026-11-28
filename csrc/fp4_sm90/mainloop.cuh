@@ -64,7 +64,7 @@ struct SmemPlan {
 };
 
 // Configuration seen by the epilogue: the accumulators carry value * 2^-fold (dequant.cuh), the
-// epilogue scales them by kAccScale. kStagingN is the D7 staging chunk Nc in {32, 16, 8} (at most
+// epilogue scales them by kAccScale. kStagingN is the staging chunk Nc in {32, 16, 8} (at most
 // N): the largest whose total shared memory (fp4_sm90_gemm_smem_bytes, with this kernel's stage
 // and barrier bytes) fits kSmemLimit; 0 when none fits.
 template <class C>

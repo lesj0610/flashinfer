@@ -50,7 +50,7 @@ enum class AFmt : uint8_t {
   kNvfp4Swz128x4 = 1,
   // codes [N, K/2], E4M3 SF linear [N, K/16] (dense `mm_bf16_fp4` cudnn).
   kNvfp4LinearSf = 2,
-  // MXFP4 (E8M0 SF, 32 values) with the TRTLLM row permutation. Not a 4over6 layout (M6).
+  // MXFP4 (E8M0 SF, 32 values) with the TRTLLM row permutation. Not a 4over6 layout.
   kMxfp4TrtllmShuffled = 3,
   // MXFP4 (E8M0 SF, 32 values) codes in row order, SF 128x4-swizzled (dense `mm_fp4` cudnn /
   // cute-dsl MXFP4).
@@ -326,7 +326,7 @@ struct RowQuantArgs {
   int fq_cols;
 };
 
-// Ordered top-k sum (D6): out[token] = sum_{slot = 0..top_k-1} w[token, slot] * y[row(token,
+// Ordered top-k sum: out[token] = sum_{slot = 0..top_k-1} w[token, slot] * y[row(token,
 // slot)].
 struct FinalizeArgs {
   const void* y;  // GEMM2 output [expanded rows, hidden]
@@ -348,9 +348,9 @@ struct FinalizeArgs {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Compile-time configuration. D7: CTA_M in {128, 256}, N in {8, ..., 256},
+// Compile-time configuration: CTA_M in {128, 256}, N in {8, ..., 256},
 // accumulators per consumer thread (CTA_M / 128) * N / 2 <= 128, STAGES >= 2.
-// APath selects the internal A path compared at the first build (D1): kN1 consumers fragment
+// APath selects the internal A path compared at the first build: kN1 consumers fragment
 // the native stage directly, kN2 the producer re-stages it into the 64-row x K128 block layout.
 // F16 is the wgmma operand type (FP16 instead of BF16); the output dtype is EpiArgs::out_f16.
 // Named barriers 1 and 2 are reserved for the epilogue of consumer warp groups 0 and 1.
@@ -383,7 +383,7 @@ struct Cfg {
   static_assert(kCtaM == 128 || kCtaM == 256, "CTA_M must be 128 or 256");
   static_assert(kN >= 8 && kN <= 256 && (kN & (kN - 1)) == 0,
                 "N must be a power of two in [8, 256]");
-  static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128 (D7)");
+  static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
   static_assert(kStages >= 2, "at least two stages");
   static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 65536, "register file");
 };

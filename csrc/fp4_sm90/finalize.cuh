@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ordered top-k sum of the MoE GEMM2 rows (D6):
+// Ordered top-k sum of the MoE GEMM2 rows:
 //   out[t, c] = OT(sum over slots k = 0 .. top_k - 1 in order of w[t, k] y[src_permuted[t, k], c])
 // in FP32 from 0, one FMA per slot; slots without a local row (src_permuted -1) are skipped and
 // a null topk_weights is weight 1. Deterministic: the order depends on neither the routing nor

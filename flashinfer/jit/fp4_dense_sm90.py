@@ -26,7 +26,7 @@ FP4_DENSE_SM90_A_FMTS = {
     "mxfp4_swz128x4": 4,
 }
 
-#: GEMM instantiation parts of ``csrc/fp4_dense_sm90.cu`` (D7 shape x APath), one source each
+#: GEMM instantiation parts of ``csrc/fp4_dense_sm90.cu`` (tactic shape x APath), one source each
 #: so that the wgmma kernels compile in parallel. Must match ``kNumParts`` there.
 FP4_DENSE_SM90_PARTS = 22
 

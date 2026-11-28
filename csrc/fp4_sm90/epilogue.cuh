@@ -444,7 +444,7 @@ struct AccScale<C, std::void_t<decltype(C::kAccScale)>> {
   static constexpr float value = C::kAccScale;
 };
 
-// D7 staging chunk Nc in {32, 16, 8} (at most N): the largest whose CTA shared memory
+// Staging chunk Nc in {32, 16, 8} (at most N): the largest whose CTA shared memory
 // (1024 alignment + stages x (A 9216 (CTA_M / 128) + B 256 N + barrier 16) + CTA_M Nc 2) fits
 // kSmemLimit at Cfg::kStages; Cfg::kStagingN overrides it. 0: none fits.
 template <class C, class = void>
@@ -510,7 +510,7 @@ struct Epilogue {
   static constexpr int kUnits = kWgCols / 8;
   static constexpr int kBlocks = kWgCols / 16;
   static constexpr int kNc = kFqNvfp4 ? epi::StagingN<Cfg>::value : 0;
-  static_assert(!kFqNvfp4 || (kNc >= 8 && kN % kNc == 0), "no D7 staging chunk fits");
+  static_assert(!kFqNvfp4 || (kNc >= 8 && kN % kNc == 0), "no staging chunk fits");
   // CTA staging bytes (both warp groups), 16-byte aligned by the caller.
   static constexpr int kStagingBytes = kFqNvfp4 ? 2 * kWgCols * kNc * 2 : 0;
 

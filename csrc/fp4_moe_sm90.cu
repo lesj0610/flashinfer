@@ -16,7 +16,7 @@
 // SM90 (wgmma) FP4 MoE: prep -> GEMM1 -> [row_quant, token-wise recipes] -> GEMM2 -> finalize.
 //
 // One module per (recipe, exact, activation, f16), see gen_fp4_moe_sm90_module. The GEMM kernel
-// table (D7) is split over kNumParts translation units: a part (FP4_MOE_SM90_PART defined)
+// table is split over kNumParts translation units: a part (FP4_MOE_SM90_PART defined)
 // only instantiates run_gemm<variant, APath>; the main unit holds prep, row_quant, finalize and
 // the TVM-FFI binding.
 #include <cuda_runtime.h>
@@ -105,7 +105,7 @@ struct VariantOf {
       epi_code(kFq, kFq == Fq::kNone ? 0 : kModuleRecipe, !kGemm2 && kModuleGated, kGemm2);
 };
 
-// D7 shapes: CTA_M in {128, 256} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
+// Tactic shapes: CTA_M in {128, 256} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
 struct Shape {
   int cta_m, n;
 };
@@ -113,7 +113,7 @@ constexpr Shape kShapes[] = {{128, 8}, {128, 16}, {128, 32}, {128, 64}, {128, 12
                              {256, 8}, {256, 16}, {256, 32}, {256, 64}, {256, 128}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 
-// Largest stage count whose shared memory fits; 0 when fewer than 2 fit (shape dropped, D7).
+// Largest stage count whose shared memory fits; 0 when fewer than 2 fit (shape dropped).
 template <int CM, int N, int V, APath AP, int S = kMaxStages>
 constexpr int max_stages() {
   if constexpr (S < 2 || !VariantOf<V>::kBuilt || (VariantOf<V>::kMx && AP != APath::kN1)) {
@@ -865,7 +865,7 @@ void fp4_moe_sm90_run(
 
   const APath ap = a_path ? APath::kN2 : APath::kN1;
   const int v1 = gemm1_variant(per_token, a1.fmt), v2 = gemm2_variant(a2.fmt);
-  // Per GEMM: the (cta_m, n) must be a D7 shape and stages 0 or the module's stage count of it.
+  // Per GEMM: the (cta_m, n) must be a built shape and stages 0 or the module's stage count of it.
   auto check_tactic = [&](int variant, int64_t cta_m, int64_t n, int64_t stages, const char* name) {
     int st[kNumShapes];
     stages_of(variant, ap, st);
@@ -874,7 +874,7 @@ void fp4_moe_sm90_run(
       if (kShapes[i].cta_m == cta_m && kShapes[i].n == n) index = i;
     }
     TVM_FFI_ICHECK(index >= 0) << name << " tactic (" << cta_m << ", " << n
-                               << ") is not a D7 shape";
+                               << ") is not a built shape";
     TVM_FFI_ICHECK(stages == 0 || stages == st[index])
         << name << " tactic stages " << stages << " differ from the module's " << st[index];
   };
@@ -1098,7 +1098,7 @@ void fp4_moe_sm90_run(
 #endif
   }
 
-  // GEMM2: per (token, slot) rows, summed by finalize (D6)
+  // GEMM2: per (token, slot) rows, summed by finalize
   GemmArgs g2{};
   g2.a = a2;
   g2.b.x = per_token ? at(l.x2_tiles) : at(l.act);
