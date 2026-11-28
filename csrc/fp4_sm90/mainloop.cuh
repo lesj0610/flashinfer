@@ -261,7 +261,6 @@ __device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, 
   constexpr int kN = Cfg::kN;
   constexpr int kM64 = Cfg::kM64PerWarpGroup;
   constexpr bool kF16 = Cfg::kF16;
-  constexpr bool kSm12x = kF == AFmt::kDenseCuteSm12x;
   using Mma = ptx::WgmmaRS<kN, kF16>;
 
   AFragRows fr[kM64];
@@ -310,14 +309,14 @@ __device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, 
           cw[mi][0] = ptx::lds128(st + fr[mi].c0);
           cw[mi][1] = ptx::lds128(st + fr[mi].c1);
         }
-      } else if constexpr (!kSm12x) {
+      } else {
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
       }
 
       static_for<0, 8>([&](auto step) {
         constexpr int s = decltype(step)::value;
-        if constexpr (!P::kN2 && !kSm12x && (s & 1) == 0 && s < 6) {
+        if constexpr (!P::kN2 && (s & 1) == 0 && s < 6) {
 #pragma unroll
           for (int mi = 0; mi < kM64; ++mi) {
             a_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
@@ -329,8 +328,6 @@ __device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, 
           uint32_t w8;
           if constexpr (P::kN2) {
             w8 = u4_word(cw[mi][s >> 2], s & 3);
-          } else if constexpr (kSm12x) {
-            w8 = w8_sm12x(st + uint32_t(s * Cfg::kCtaM * 8), fr[mi].c0);
           } else {
             w8 = w8_from_rows(ch[(s >> 1) & 1][mi][0], ch[(s >> 1) & 1][mi][1], (s & 1) * 2, selq);
           }

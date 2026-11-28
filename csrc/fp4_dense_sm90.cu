@@ -133,8 +133,7 @@ inline size_t align_up(size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 bool valid_n(int64_t n) { return n >= 8 && n <= 256 && (n & (n - 1)) == 0; }
 
 bool is_fp4_x(int64_t x_fmt) {
-  return x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4) ||
-         x_fmt == int64_t(XFmt::kNvfp4Swz8x4);
+  return x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4);
 }
 
 // B tiles written by prep for an FP4 x (dense: ceil(M / n) n-tiles x ceil(K / 128) K tiles).

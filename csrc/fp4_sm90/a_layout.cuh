@@ -26,9 +26,7 @@
 //          16-byte chunk j of tile row rho sits at (rho >> 1) * 128 + ((((rho & 1) << 2) | j) ^
 //          ((rho >> 1) & 7)) << 4. Tile row rho = a_smem_row(r) is the TMA fill order (TRTLLM rows
 //          are loaded in logical order through a 5D view of the row permutation).
-//          kDenseCuteSm12x: 8 segments (k16 blocks) of CTA_M * 8 bytes, the packed int32 order.
 //   scales CTA_M * 8 bytes. Row r's scales of this K tile at r * 8 (E4M3: 8 bytes, UE8M0: 4).
-//          kDenseCuteSm12x: S0E5M3 [8][CTA_M] (k16 block, row), the checkpoint's transposed order.
 //   (n2)   the producer re-stages the above into 64-row blocks of 4608 bytes (plan 3-3 layout):
 //          [0, 4096) codes: warp w at w * 1024, plane p at + p * 512, lane l at + l * 16, word i
 //          = W8 of k16 step 4p + i; [4096, 4608) scales: warp w at + w * 128, group g at + g * 16,
@@ -139,22 +137,10 @@ FP4_SM90_HD int64_t sf128x4_expert_bytes(int rows, int cols) {
 
 FP4_SM90_HD int64_t a_sf_offset(const ASrc& a, AFmt f, int p, int c) {
   if (afmt_sf128x4(f)) return sf128x4_offset(p, c, a_sf_cols(a, f));
-  if (f == AFmt::kDenseCuteSm12x) return int64_t(c) * a.rows_phys + p;  // (K / 16, N)
-  return int64_t(p) * a_sf_cols(a, f) + c;                              // linear [N, K / 16]
-}
-
-// kDenseCuteSm12x code byte of weight row n, byte k2 (values 2 k2, 2 k2 + 1): inverse of
-// `_cute_dsl_pack_fp4_weight` (16K x 64N blocks of 128 int32, row-major over (K / 16, N / 64)).
-FP4_SM90_HD int64_t sm12x_code_offset(int n, int k2, int rows) {
-  const int kt16 = k2 >> 3, kh = k2 & 7, nt = n >> 6, nn = n & 63;
-  const int b = (kh >> 2) + 2 * ((nn >> 4) & 1);
-  const int lane = 4 * (nn & 7) + (kh & 3);
-  const int pos = 64 * ((nn & 15) >> 3) + 2 * lane + (nn >> 5);
-  return int64_t(kt16) * (rows / 64) * 512 + int64_t(nt) * 512 + 4 * pos + b;
+  return int64_t(p) * a_sf_cols(a, f) + c;  // linear [N, K / 16]
 }
 
 FP4_SM90_HD int64_t a_code_offset(const ASrc& a, AFmt f, int p, int k2) {
-  if (f == AFmt::kDenseCuteSm12x) return sm12x_code_offset(p, k2, a.rows_phys);
   return int64_t(p) * (a.k_phys / 2) + k2;
 }
 
@@ -166,16 +152,14 @@ enum class ACodeLoad : uint8_t {
   kTmaHalves = 1,  // Pair::kUpGateHalves: up map + gate map, two CTA_M / 2-row boxes
   kTmaTrtllm = 2,  // 5D view {bytes, q % 4, (q % 32) / 4, q / 32, expert} of the row permutation
   kCpAsync = 3,    // row bytes not a multiple of 16 or unaligned base: producer cp.async 8 B
-  kSm12x = 4,      // packed int32 codes: producer cp.async 16 B
 };
 
 enum class ASfLoad : uint8_t {
-  kCp4 = 0,    // producer cp.async 4 B (128x4 words, aligned linear rows, S0E5M3 rows)
+  kCp4 = 0,    // producer cp.async 4 B (128x4 words, aligned linear rows)
   kBytes = 1,  // linear SF with a pitch not a multiple of 4: byte loads + st.shared + arrive
 };
 
 FP4_SM90_HD ACodeLoad a_code_load(const ASrc& a, AFmt f, bool gated) {
-  if (f == AFmt::kDenseCuteSm12x) return ACodeLoad::kSm12x;
   const int64_t rb = a.k_phys / 2;
   const bool aligned = rb % 16 == 0 && (reinterpret_cast<uintptr_t>(a.codes) & 15) == 0 &&
                        a.codes_expert_stride % 16 == 0;
@@ -239,26 +223,12 @@ __device__ __forceinline__ void a_issue_tma(bool halves, const CUtensorMap* map0
   }
 }
 
-// Codes through cp.async (kCpAsync: 8-byte pieces into the swizzled tile; kSm12x: 16-byte
-// chunks of the packed segments). Missing rows / K are zero-filled.
+// Codes through cp.async (kCpAsync: 8-byte pieces into the swizzled tile). Missing rows / K are
+// zero-filled.
 template <class Cfg>
 __device__ __forceinline__ void a_codes_cp_async(const ASrc& a, uint32_t dst, int e, int m0, int kt,
                                                  int tid) {
   constexpr bool kGated = epi_gated(Cfg::kEpi);
-  if constexpr (Cfg::kAFmt == AFmt::kDenseCuteSm12x) {
-    constexpr int kChunksPerSeg = Cfg::kCtaM / 2;  // CTA_M * 8 bytes / 16
-    const int row_blocks = a.rows_phys / 64, kt16_end = a.k_phys / 16;
-#pragma unroll 1
-    for (int it = tid; it < 8 * kChunksPerSeg; it += 128) {
-      const int s = it / kChunksPerSeg, c = it % kChunksPerSeg;
-      const int kt16 = kt * 8 + s, nt = m0 / 64 + c / 32;
-      const bool ok = kt16 < kt16_end && nt < row_blocks;
-      const uint8_t* src =
-          ok ? a.codes + (int64_t(kt16) * row_blocks + m0 / 64) * 512 + 16 * c : a.codes;
-      ptx::cp_async_16(dst + uint32_t(s * Cfg::kCtaM * 8 + 16 * c), src, ok ? 16u : 0u);
-    }
-    return;
-  }
   const int64_t rb = a.k_phys / 2;
   const uint8_t* base = a.codes + int64_t(e) * a.codes_expert_stride;
 #pragma unroll 1
@@ -273,7 +243,7 @@ __device__ __forceinline__ void a_codes_cp_async(const ASrc& a, uint32_t dst, in
   }
 }
 
-// Scales of the stage in kernel-row order (or [8][CTA_M] for S0E5M3). kBytes mode returns after
+// Scales of the stage in kernel-row order. kBytes mode returns after
 // its st.shared; the caller then arrives on the stage barrier.
 template <class Cfg>
 __device__ __forceinline__ void a_sf_load_stage(const ASrc& a, ASfLoad mode, uint32_t dst, int e,
@@ -281,20 +251,6 @@ __device__ __forceinline__ void a_sf_load_stage(const ASrc& a, ASfLoad mode, uin
   constexpr bool kGated = epi_gated(Cfg::kEpi);
   constexpr AFmt kF = Cfg::kAFmt;
   const int cols_valid = a_sf_cols_valid(a, kF);
-  if constexpr (kF == AFmt::kDenseCuteSm12x) {
-    constexpr int kWordsPerSeg = Cfg::kCtaM / 4;
-#pragma unroll 1
-    for (int it = tid; it < 8 * kWordsPerSeg; it += 128) {
-      const int s = it / kWordsPerSeg, wd = it % kWordsPerSeg;
-      const int c = kt * 8 + s, r = m0 + 4 * wd;
-      // words past a.rows read as scale 0, like a_phys_row() < 0 in the other formats (a word
-      // that starts below a.rows is loaded whole; its padding rows are never stored)
-      const bool ok = c < cols_valid && r < a.rows;
-      ptx::cp_async_4(dst + uint32_t(s * Cfg::kCtaM + 4 * wd),
-                      ok ? a.sf + int64_t(c) * a.rows_phys + r : a.sf, ok ? 4u : 0u);
-    }
-    return;
-  }
   constexpr int kWords = sf_block(kF) == 32 ? 1 : 2;  // 4-byte words per row and K tile
   constexpr int kColsPerTile = 128 / sf_block(kF);
   const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride;
@@ -344,14 +300,8 @@ __device__ __forceinline__ uint32_t w8_from_rows(const uint4& c0, const uint4& c
   return w8_from_bytes(ptx::prmt(x, y, 0x5410u));
 }
 
-// kDenseCuteSm12x: W8 of step s from the packed segment (byte offset x of this thread, see
-// a_frag_init): bytes (row g, q) | (row g, q + 4) at x, the row g + 8 pair at x + 256.
-__device__ __forceinline__ uint32_t w8_sm12x(uint32_t seg, uint32_t x) {
-  return w8_from_bytes(ptx::prmt(ptx::lds_u16(seg + x), ptx::lds_u16(seg + x + 256u), 0x5140u));
-}
-
 // Scale pairs of one K tile: sf[k] holds the 16-bit pairs (row g byte, row g + 8 byte) of
-// index 2k (low half) and 2k + 1; the index is the k16 step (E4M3, S0E5M3) or 32-block (UE8M0).
+// index 2k (low half) and 2k + 1; the index is the k16 step (E4M3) or 32-block (UE8M0).
 template <AFmt AF>
 __device__ __forceinline__ uint32_t sf_pair(const uint32_t (&sf)[4], int s) {
   const int idx = sf_kind(AF) == SfKind::kUE8M0 ? (s >> 1) : s;
@@ -360,7 +310,7 @@ __device__ __forceinline__ uint32_t sf_pair(const uint32_t (&sf)[4], int s) {
 
 // Per-thread offsets for one m64 block (blk = consumer warpgroup * CTA_M / 128 + mi), warp w.
 struct AFragRows {
-  uint32_t c0, c1;    // native: tile row base of rows g / g + 8; sm12x: packed byte; (n2): lane
+  uint32_t c0, c1;    // native: tile row base of rows g / g + 8; (n2): lane
   uint32_t x0, x1;    // native: swizzle term of the two rows
   uint32_t sf0, sf1;  // scale byte offsets of the two rows (or (n2) group offset in sf0)
 };
@@ -378,12 +328,6 @@ __device__ __forceinline__ AFragRows a_frag_init(Pair pair, int pair_g, int blk,
     f.x0 = f.x1 = 0;
     f.sf0 = b + uint32_t(4096 + w * 128 + g * 16);
     f.sf1 = 0;
-  } else if constexpr (Cfg::kAFmt == AFmt::kDenseCuteSm12x) {
-    f.c0 = uint32_t(blk * 512 + 32 * g + 8 * q + 4 * (w >> 1) + 2 * (w & 1));
-    f.c1 = 0;
-    f.x0 = f.x1 = 0;
-    f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + r0);
-    f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + r1);
   } else {
     const int rho0 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r0);
     const int rho1 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r1);
@@ -407,13 +351,6 @@ __device__ __forceinline__ void a_load_sf(uint32_t st, const AFragRows& f, uint3
     sf[1] = v.y;
     sf[2] = v.z;
     sf[3] = v.w;
-  } else if constexpr (kF == AFmt::kDenseCuteSm12x) {
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const uint32_t s0 = st + uint32_t(2 * k * Cfg::kCtaM), s1 = s0 + uint32_t(Cfg::kCtaM);
-      sf[k] = ptx::lds_u8(s0 + f.sf0) | (ptx::lds_u8(s0 + f.sf1) << 8) |
-              (ptx::lds_u8(s1 + f.sf0) << 16) | (ptx::lds_u8(s1 + f.sf1) << 24);
-    }
   } else if constexpr (sf_kind(kF) == SfKind::kUE8M0) {
     const uint32_t u = ptx::lds32(st + f.sf0), v = ptx::lds32(st + f.sf1);
     sf[0] = ptx::prmt(u, v, 0x5140u);
@@ -446,8 +383,6 @@ __device__ __forceinline__ uint32_t a_read_w8(uint32_t st, const AFragRows& f, i
   if constexpr (Cfg::kAPath == APath::kN2) {
     const uint4 v = ptx::lds128(st + (s < 4 ? f.c0 : f.c1));
     return u4_word(v, s & 3);
-  } else if constexpr (Cfg::kAFmt == AFmt::kDenseCuteSm12x) {
-    return w8_sm12x(st + uint32_t(s * Cfg::kCtaM * 8), f.c0);
   } else {
     uint4 c0, c1;
     a_load_chunk(st, f, s >> 1, c0, c1);
@@ -471,37 +406,21 @@ __device__ __forceinline__ void a_prepack(uint32_t st, Pair pair, int pair_g, in
     const int r0 = 64 * blk + 16 * w + g, r1 = r0 + 8;
     const uint32_t ob = st + uint32_t(ASmem<Cfg>::kPrepackOff + blk * ASmem<Cfg>::kBlockBytes);
     const uint32_t code_dst = ob + uint32_t(w * 1024 + (j >> 1) * 512 + (j & 1) * 8);
-    if constexpr (kF == AFmt::kDenseCuteSm12x) {
-      const uint32_t seg0 = st + uint32_t(2 * j * Cfg::kCtaM * 8);
-      const uint32_t seg1 = seg0 + uint32_t(Cfg::kCtaM * 8);
+    const int rho0 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r0);
+    const int rho1 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r1);
+    const uint4 c0 = ptx::lds128(st + a_code_chunk(rho0, j));
+    const uint4 c1 = ptx::lds128(st + a_code_chunk(rho1, j));
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t x = uint32_t(blk * 512 + 32 * g + 8 * q + 4 * (w >> 1) + 2 * (w & 1));
-        ptx::sts64(code_dst + uint32_t((4 * g + q) * 16), w8_sm12x(seg0, x), w8_sm12x(seg1, x));
-      }
-    } else {
-      const int rho0 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r0);
-      const int rho1 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r1);
-      const uint4 c0 = ptx::lds128(st + a_code_chunk(rho0, j));
-      const uint4 c1 = ptx::lds128(st + a_code_chunk(rho1, j));
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t sq = sel_q(q);
-        ptx::sts64(code_dst + uint32_t((4 * g + q) * 16), w8_from_rows(c0, c1, 0, sq),
-                   w8_from_rows(c0, c1, 2, sq));
-      }
+    for (int q = 0; q < 4; ++q) {
+      const uint32_t sq = sel_q(q);
+      ptx::sts64(code_dst + uint32_t((4 * g + q) * 16), w8_from_rows(c0, c1, 0, sq),
+                 w8_from_rows(c0, c1, 2, sq));
     }
     const uint32_t sf_dst = ob + uint32_t(4096 + w * 128 + g * 16);
     if constexpr (sf_kind(kF) == SfKind::kUE8M0) {
       ptx::sts16(sf_dst + uint32_t(2 * j),
                  ptx::lds_u8(sf_native + uint32_t(r0 * 8 + j)) |
                      (ptx::lds_u8(sf_native + uint32_t(r1 * 8 + j)) << 8));
-    } else if constexpr (kF == AFmt::kDenseCuteSm12x) {
-      const uint32_t s0 = sf_native + uint32_t(2 * j * Cfg::kCtaM), s1 = s0 + uint32_t(Cfg::kCtaM);
-      ptx::sts32(sf_dst + uint32_t(4 * j), ptx::lds_u8(s0 + uint32_t(r0)) |
-                                               (ptx::lds_u8(s0 + uint32_t(r1)) << 8) |
-                                               (ptx::lds_u8(s1 + uint32_t(r0)) << 16) |
-                                               (ptx::lds_u8(s1 + uint32_t(r1)) << 24));
     } else {
       const uint32_t u = ptx::lds_u16(sf_native + uint32_t(r0 * 8 + 2 * j));
       const uint32_t v = ptx::lds_u16(sf_native + uint32_t(r1 * 8 + 2 * j));

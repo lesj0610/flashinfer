@@ -19,13 +19,11 @@ from .core import JitSpec, gen_jit_spec, sm90a_nvcc_flags
 from .utils import write_if_different
 
 #: Weight formats (``fp4_sm90::AFmt`` names) a dense module is built for. The TRTLLM-shuffled
-#: MXFP4 format is a MoE layout and has no dense entry point.
+#: formats are MoE layouts and have no dense entry point on SM90.
 FP4_DENSE_SM90_A_FMTS = {
-    "nvfp4_trtllm_shuffled": 0,
     "nvfp4_swz128x4": 1,
     "nvfp4_linear_sf": 2,
     "mxfp4_swz128x4": 4,
-    "dense_cute_sm12x": 5,
 }
 
 #: GEMM instantiation parts of ``csrc/fp4_dense_sm90.cu`` (D7 shape x APath), one source each

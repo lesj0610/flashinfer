@@ -48,23 +48,19 @@ enum class AFmt : uint8_t {
   // cutlass_fused_moe; CuTe DSL MoE (its "MMA layout" SF is a view of these same bytes);
   // dense cutlass / cudnn / cute-dsl SM10x (`mm_fp4`, `mm_bf16_fp4` cute-dsl SM10x prep).
   kNvfp4Swz128x4 = 1,
-  // codes [N, K/2], E4M3 SF linear [N, K/16] (dense `mm_bf16_fp4` cudnn, blackwell-native).
+  // codes [N, K/2], E4M3 SF linear [N, K/16] (dense `mm_bf16_fp4` cudnn).
   kNvfp4LinearSf = 2,
   // MXFP4 (E8M0 SF, 32 values) with the TRTLLM row permutation. Not a 4over6 layout (M6).
   kMxfp4TrtllmShuffled = 3,
-  // MXFP4 (E8M0 SF, 32 values) codes in row order, SF 128x4-swizzled (dense cudnn / cute-dsl /
-  // cutedsl_low_latency / b12x MXFP4).
+  // MXFP4 (E8M0 SF, 32 values) codes in row order, SF 128x4-swizzled (dense `mm_fp4` cudnn /
+  // cute-dsl MXFP4).
   kMxfp4Swz128x4 = 4,
-  // Dense cute-dsl SM12x prep (also blackwell-tiled): int32 codes (K/16, 2N) and
-  // S0E5M3 SF (K/16, N). See flashinfer/gemm/gemm_bf16_fp4_cute_dsl.py `_prepare_cute_dsl_sm12x`.
-  kDenseCuteSm12x = 5,
 };
 
-enum class SfKind : uint8_t { kE4M3 = 0, kUE8M0 = 1, kS0E5M3 = 2 };
+enum class SfKind : uint8_t { kE4M3 = 0, kUE8M0 = 1 };
 
 __host__ __device__ constexpr SfKind sf_kind(AFmt f) {
   return (f == AFmt::kMxfp4TrtllmShuffled || f == AFmt::kMxfp4Swz128x4) ? SfKind::kUE8M0
-         : f == AFmt::kDenseCuteSm12x                                   ? SfKind::kS0E5M3
                                                                         : SfKind::kE4M3;
 }
 
@@ -99,8 +95,7 @@ enum class XFmt : uint8_t {
   kF16 = 1,
   kNvfp4Linear = 2,    // codes [T, K/2], E4M3 SF linear [T, K/16]
   kNvfp4Swz128x4 = 3,  // codes [T, K/2], E4M3 SF 128x4-swizzled
-  kNvfp4Swz8x4 = 4,    // codes [T, K/2], E4M3 SF 8x4-swizzled
-  kMxfp4Swz128x4 = 5,  // codes [T, K/2], UE8M0 SF (32 values) 128x4-swizzled
+  kMxfp4Swz128x4 = 4,  // codes [T, K/2], UE8M0 SF (32 values) 128x4-swizzled
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -142,8 +137,8 @@ __host__ __device__ constexpr bool epi_gemm2(int epi) { return (epi >> 7) & 1; }
 // Runtime arguments.
 // ---------------------------------------------------------------------------------------------
 struct ASrc {
-  const uint8_t* codes;         // FP4 codes (int32-packed for kDenseCuteSm12x, same bytes)
-  const uint8_t* sf;            // scale bytes (E4M3 / UE8M0 / S0E5M3)
+  const uint8_t* codes;         // FP4 codes
+  const uint8_t* sf;            // scale bytes (E4M3 / UE8M0)
   int64_t codes_expert_stride;  // bytes; 0 for dense
   int64_t sf_expert_stride;     // bytes; 0 for dense. 128x4: pad128(rows_phys) * pad4(sf_cols)
   int rows;                     // logical rows M (gated: 2 * half_rows)

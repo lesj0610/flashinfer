@@ -25,7 +25,6 @@
 //   E4M3   0x00-0x7E as float8_e4m3fn, 0x7F NaN; 0x80-0xFF signed like the FI reference
 //          (0x80 = -0.0, 0xFF NaN). The sign never leaks into the exponent.
 //   UE8M0  1-254 = 2^(e-127), 0 = 2^-127, 255 = NaN. Exact for every e (no exponent-field add).
-//   S0E5M3 FP16 with bits (byte << 7): unsigned, E5M3 incl. subnormals, 0xF8 inf, 0xF9-0xFF NaN.
 // The result is value * 2^-fold with fold = dq_fold_log2<...>() (power-of-two shift, exact); the
 // epilogue multiplies the FP32 accumulators by 2^fold (EpiCfg::kAccScale, mainloop.cuh).
 //
@@ -80,10 +79,8 @@ constexpr uint32_t kBf16x2_2p126 = 0x7E807E80u;
 constexpr uint32_t kBf16x2_2p116 = 0x79807980u;
 constexpr uint32_t kBf16x2_2p115 = 0x79007900u;
 constexpr uint32_t kBf16x2_2p112 = 0x77807780u;
-constexpr uint32_t kBf16x2_2p111 = 0x77007700u;
 constexpr uint32_t kF16x2_2p14 = 0x74007400u;
 constexpr uint32_t kF16x2_2p7 = 0x58005800u;
-constexpr uint32_t kF16x2_2pm6 = 0x24002400u;
 constexpr uint32_t kF32_2p126 = 0x7E800000u;
 
 // Nibbles at bits 15:12 and 31:28 -> E2M1 * 2^-126 (BF16) / E2M1 * 2^-14 (FP16) pair.
@@ -162,7 +159,7 @@ __device__ __forceinline__ float place_f32(uint32_t n) {
 // log2 of the factor the GEMM applies to its accumulators for each dequantization variant.
 template <SfKind K, bool F16, int DQ>
 __host__ __device__ constexpr int dq_fold_log2() {
-  return K == SfKind::kE4M3 ? (DQ == 0 ? 7 : 0) : K == SfKind::kUE8M0 ? 0 : (F16 ? 6 : 15);
+  return K == SfKind::kE4M3 ? (DQ == 0 ? 7 : 0) : 0;
 }
 
 // NVFP4 (E4M3 scale per 16 values).
@@ -216,35 +213,14 @@ __device__ __forceinline__ void dq_mxfp4(uint32_t w8, uint16_t e8x2, uint32_t (&
   }
 }
 
-// S0E5M3 (dense cute-dsl SM12x prep, scale per 16 values).
-//   BF16 (fold 15): s = scale * 2^111 (61440 * 2^111 < BF16 max); byte << 4 is the BF16 of
-//         scale * 2^-112 for every finite byte (subnormals included); 0xF8 -> inf, 0xF9+ -> NaN.
-//   FP16 (fold 6): a = E2M1 * (scale * 2^-6); scale * 2^-6 is exact (>= 2^-23) and
-//         6 * 61440 * 2^-6 < FP16 max; products are multiples of 2^-24.
-template <bool F16>
-__device__ __forceinline__ void dq_s0e5m3(uint32_t w8, uint16_t sf2, uint32_t (&a)[4]) {
-  const uint32_t x = dq::spread2(sf2);
-  if constexpr (F16) {
-    dq::apply_pair<true, true>(w8, dq::mul_f16x2(x << 7, dq::kF16x2_2pm6), dq::kF16x2_2p14, a);
-  } else {
-    uint32_t s = dq::mul_bf16x2(dq::mul_bf16x2(x << 4, dq::kBf16x2_2p112), dq::kBf16x2_2p111);
-    const uint32_t special = ptx::prmt((x + 0x00080008u) << 7, 0u, 0xBB99u);  // byte >= 0xF8
-    const uint32_t inf_nan = 0x7F807F80u | ((x << 4) & 0x00700070u);
-    s = (s & ~special) | (inf_nan & special);
-    dq::apply_pair<false, false>(w8, s, 0u, a);
-  }
-}
-
 // One k16 step for weight format AF: `sf2` is the scale pair of the step (UE8M0: of its 32-block).
 template <AFmt AF, bool F16, int DQ = 0>
 __device__ __forceinline__ void dq_step(uint32_t w8, uint32_t sf2, uint32_t (&a)[4]) {
   constexpr SfKind kKind = sf_kind(AF);
   if constexpr (kKind == SfKind::kE4M3) {
     dq_nvfp4<DQ, F16>(w8, uint16_t(sf2), a);
-  } else if constexpr (kKind == SfKind::kUE8M0) {
-    dq_mxfp4<F16>(w8, uint16_t(sf2), a);
   } else {
-    dq_s0e5m3<F16>(w8, uint16_t(sf2), a);
+    dq_mxfp4<F16>(w8, uint16_t(sf2), a);
   }
 }
 

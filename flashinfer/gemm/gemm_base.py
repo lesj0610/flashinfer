@@ -9074,7 +9074,7 @@ def _cudnn_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([90, 100, 103, 107])
+@supported_compute_capability([100, 103, 107])
 def _trtllm_gemm_fp4_requirement(
     a: torch.Tensor,  # unused
     b: torch.Tensor,  # unused
@@ -9191,7 +9191,7 @@ def _cute_dsl_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([90, 100, 103, 107])
+@supported_compute_capability([100, 103, 107])
 def _cutedsl_low_latency_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -9229,7 +9229,7 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([90, 120, 121])
+@supported_compute_capability([120, 121])
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -11010,8 +11010,8 @@ def mm_fp4(
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
 
     if (major, minor) == (9, 0):
-        # SM90: every backend name runs the wgmma GEMM on its own operand format, after the
-        # requirement checks of the name above.
+        # SM90: the cudnn, cutlass and cute-dsl names run the wgmma GEMM on the same
+        # operands, after the requirement checks of the name above.
         from .sm90_fp4_dense import sm90_mm_fp4
 
         return sm90_mm_fp4(
@@ -11026,7 +11026,6 @@ def mm_fp4(
             use_nvfp4,
             workspace_buffer,
             backends=list(backends),
-            use_8x4_sf_layout=use_8x4_sf_layout,
             tuning_config=tuning_config,
         )
 

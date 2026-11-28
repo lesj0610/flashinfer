@@ -425,10 +425,9 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
             dequant16_mx(codes, a.x_sf[tk::get_sf_out_offset_128x4(token, j / 2, a.x_sf_cols)], lo,
                          hi);
           } else {
-            int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear ? int64_t(token) * a.x_sf_cols + j
-                                   : a.x_fmt == XFmt::kNvfp4Swz128x4
-                                       ? tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols)
-                                       : tk::get_sf_out_offset_8x4(token, j, a.x_sf_cols);
+            int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
+                                       ? int64_t(token) * a.x_sf_cols + j
+                                       : tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols);
             dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
           }
         }
@@ -618,8 +617,7 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
 
   // B tile source checks (before any launch: an error leaves no partial output).
   bool const mx_in = a.x_fmt == XFmt::kMxfp4Swz128x4;
-  bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 ||
-                      a.x_fmt == XFmt::kNvfp4Swz8x4 || mx_in;
+  bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 || mx_in;
   bool const f16_in = a.x_fmt == XFmt::kF16;
   TileParams tp{dense && a.num_tiles == nullptr ? a.max_tiles : int((total64 + n - 1) / n), 0.0f};
   if (a.x_tiles == nullptr) {

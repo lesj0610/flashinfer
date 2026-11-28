@@ -126,12 +126,6 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
         << "SM90 FP4 GEMM: group interleave size " << a.pair_g << " must divide " << Cfg::kCtaM / 2
         << " and be a multiple of 8";
   }
-  if (kF == AFmt::kDenseCuteSm12x) {
-    TVM_FFI_CHECK(!kGated && a.codes_expert_stride == 0 && a.rows_phys % 64 == 0 &&
-                      a.k_phys % 16 == 0 && (reinterpret_cast<uintptr_t>(a.codes) & 15) == 0,
-                  ValueError)
-        << "SM90 FP4 GEMM: CuTe SM12x packed weights are dense, rows % 64 == 0, 16-byte aligned";
-  }
   const ACodeLoad cmode = a_code_load(a, kF, kGated);
   if (cmode == ACodeLoad::kCpAsync) {
     TVM_FFI_CHECK((reinterpret_cast<uintptr_t>(a.codes) & 7) == 0 && a.codes_expert_stride % 8 == 0,

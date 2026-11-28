@@ -15,19 +15,16 @@ limitations under the License.
 
 SM90 (wgmma) dense FP4 GEMM (``csrc/fp4_dense_sm90.cu``).
 
-The SM100+ dense entry points (``mm_bf16_fp4``, ``mm_fp4`` and the experimental cake
-per-token backend) run on SM90 here, on the operands in each entry point's own SM100+
-format. No call reorders a weight or caches a data pointer: the kernel reads the bytes the
+The SM100+ dense entry points ``mm_bf16_fp4`` and ``mm_fp4`` run on SM90 here, on the
+operands in each entry point's own SM100+ format. No call reorders a weight or caches a data pointer: the kernel reads the bytes the
 caller prepared (``Sm90WeightView``). Every backend name of an entry point keeps its SM100+
 requirements and reaches this module only after them.
 
 Weight formats (``AFmt``) by entry point and backend:
 
-* ``mm_bf16_fp4``  cudnn, blackwell-native: ``LINEAR_SF`` (uint8 ``[N, K/2]``, linear E4M3
-  ``[N, K/16]``); cute-dsl uint8 (SM10x prep) and cute-dsl-native: ``NVFP4_SWZ128X4``;
-  cute-dsl int32 (SM12x prep) and blackwell-tiled: ``DENSE_CUTE_SM12X``.
-* ``mm_fp4`` NVFP4: ``NVFP4_SWZ128X4``, trtllm ``NVFP4_TRTLLM_SHUFFLED``; MXFP4:
-  ``MXFP4_SWZ128X4``.
+* ``mm_bf16_fp4``  cudnn: ``LINEAR_SF`` (uint8 ``[N, K/2]``, linear E4M3 ``[N, K/16]``);
+  cute-dsl (SM10x prep): ``NVFP4_SWZ128X4``.
+* ``mm_fp4`` NVFP4: ``NVFP4_SWZ128X4``; MXFP4: ``MXFP4_SWZ128X4``.
 """
 
 from __future__ import annotations
@@ -61,15 +58,12 @@ SM90_DENSE_TACTICS: Tuple[Tuple[int, int, int], ...] = tuple(
 )
 
 _DENSE_A_FMTS = {
-    AFmt.NVFP4_TRTLLM_SHUFFLED: "nvfp4_trtllm_shuffled",
     AFmt.NVFP4_SWZ128X4: "nvfp4_swz128x4",
     AFmt.NVFP4_LINEAR_SF: "nvfp4_linear_sf",
     AFmt.MXFP4_SWZ128X4: "mxfp4_swz128x4",
-    AFmt.DENSE_CUTE_SM12X: "dense_cute_sm12x",
 }
 _ACT_LAYOUTS = {
     "128x4": XFmt.NVFP4_SWZ128X4,
-    "8x4": XFmt.NVFP4_SWZ8X4,
     "linear": XFmt.NVFP4_LINEAR,
 }
 
@@ -130,7 +124,7 @@ def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
 
 
 def _sf_bytes_needed(a_fmt: AFmt, rows: int, k: int) -> int:
-    if a_fmt in (AFmt.NVFP4_LINEAR_SF, AFmt.DENSE_CUTE_SM12X):
+    if a_fmt == AFmt.NVFP4_LINEAR_SF:
         return rows * (k // 16)
     block = 32 if a_fmt == AFmt.MXFP4_SWZ128X4 else 16
     return _pad(rows, 128) * _pad(-(-k // block), 4)
@@ -140,9 +134,9 @@ def sm90_dense_weight_view(
     entry: str, a_fmt: AFmt, codes: torch.Tensor, sf: torch.Tensor, rows: int, k: int
 ) -> Sm90WeightView:
     """The ``Sm90WeightView`` of a dense weight as an SM100+ entry point prepared it (a
-    description of the caller's bytes: no copy). ``codes`` holds ``rows * k / 2`` bytes
-    (uint8 ``[rows, k / 2]``, or the int32 ``[k / 16, 2 * rows]`` of ``DENSE_CUTE_SM12X``) and
-    ``sf`` the scale bytes of ``a_fmt``; a layout the format does not describe is rejected."""
+    description of the caller's bytes: no copy). ``codes`` holds the ``rows * k / 2`` bytes
+    of uint8 ``[rows, k / 2]`` and ``sf`` the scale bytes of ``a_fmt``; a layout the format
+    does not describe is rejected."""
     if a_fmt not in _DENSE_A_FMTS:
         raise ValueError(f"SM90 dense FP4 has no weight format {a_fmt!r}")
     block = 32 if a_fmt == AFmt.MXFP4_SWZ128X4 else 16
@@ -159,7 +153,7 @@ def sm90_dense_weight_view(
         )
     need = _sf_bytes_needed(a_fmt, rows, k)
     have = sf.numel() * sf.element_size()
-    exact = a_fmt in (AFmt.NVFP4_LINEAR_SF, AFmt.DENSE_CUTE_SM12X)
+    exact = a_fmt == AFmt.NVFP4_LINEAR_SF
     if (have != need) if exact else (have < need):
         raise ValueError(
             f"{entry}: the block scales hold {have} bytes, expected "
@@ -303,7 +297,7 @@ def _run(
             if a_layout not in _ACT_LAYOUTS:
                 raise ValueError(f"unknown activation scale layout {a_layout!r}")
             x_fmt = _ACT_LAYOUTS[a_layout]
-            block, rows = 16, (_pad(m, 8) if a_layout == "8x4" else _pad(m, 128))
+            block, rows = 16, _pad(m, 128)
             if a_layout == "linear":
                 rows = m
             need = rows * (
@@ -383,7 +377,7 @@ def sm90_fp4_dense(
     out: Optional[torch.Tensor]
         Preallocated ``[M, N]`` output of ``out_dtype``.
     a_layout: str
-        ``"128x4"``, ``"8x4"`` or ``"linear"``: the NVFP4 activation scale layout.
+        ``"128x4"`` or ``"linear"``: the NVFP4 activation scale layout.
     a_path: int
         0 or 1: the internal A path of the kernel (D1).
 
@@ -471,20 +465,13 @@ def _bf16_fp4_view(
     backend: str, b: torch.Tensor, b_descale: torch.Tensor
 ) -> Sm90WeightView:
     """The weight of an ``mm_bf16_fp4`` backend's prepared ``(b, b_descale)``."""
-    if backend in ("cudnn", "blackwell-native"):
+    if backend == "cudnn":
         a_fmt = AFmt.NVFP4_LINEAR_SF
-    elif backend == "blackwell-tiled":
-        a_fmt = AFmt.DENSE_CUTE_SM12X
-    elif backend == "cute-dsl-native":
-        a_fmt = AFmt.NVFP4_SWZ128X4
     elif backend == "cute-dsl":
-        a_fmt = AFmt.NVFP4_SWZ128X4 if b.dtype == torch.uint8 else AFmt.DENSE_CUTE_SM12X
+        a_fmt = AFmt.NVFP4_SWZ128X4
     else:
-        raise ValueError(f"unknown mm_bf16_fp4 backend {backend!r}")
-    if b.dtype == torch.int32:  # (K / 16, 2 N)
-        k, n = int(b.shape[0]) * 16, int(b.shape[1]) // 2
-    else:  # (N, K / 2)
-        n, k = int(b.shape[0]), int(b.shape[1]) * 2
+        raise ValueError(f"mm_bf16_fp4 backend {backend!r} does not run on SM90")
+    n, k = int(b.shape[0]), int(b.shape[1]) * 2  # (N, K / 2)
     return sm90_dense_weight_view(f"mm_bf16_fp4:{backend}", a_fmt, b, b_descale, n, k)
 
 
@@ -535,10 +522,7 @@ def _mm_fp4_view(
 ) -> Sm90WeightView:
     """The weight of ``mm_fp4``'s ``b`` (``[K / 2, N]``, the column-major view of a contiguous
     ``[N, K / 2]`` weight) and ``b_descale`` (the transposed view of the swizzled scales)."""
-    if backend == "trtllm":
-        a_fmt = AFmt.NVFP4_TRTLLM_SHUFFLED
-    else:
-        a_fmt = AFmt.NVFP4_SWZ128X4 if use_nvfp4 else AFmt.MXFP4_SWZ128X4
+    a_fmt = AFmt.NVFP4_SWZ128X4 if use_nvfp4 else AFmt.MXFP4_SWZ128X4
     codes = b.t()
     if not codes.is_contiguous():
         raise ValueError(
@@ -574,15 +558,13 @@ def sm90_mm_fp4(
     workspace_buffer: torch.Tensor,
     *,
     backends: List[str],
-    use_8x4_sf_layout: bool,
     tuning_config,
 ) -> torch.Tensor:
     """``mm_fp4`` on SM90, after the requirement check of every name in ``backends``. All
-    names of one call compute the same product here (they differ by weight format only for
-    ``trtllm``), so a call is one candidate, the first name's. The operands are the
+    names of one call compute the same product on the same operands here, so a call is one
+    candidate, the first name's. The operands are the
     ``fp4_gemm`` inputs of ``mm_fp4`` (``tuning_config`` indexes them)."""
     backend = backends[0]
-    a_layout = "8x4" if use_8x4_sf_layout else "128x4"
 
     def unpack(inputs):
         a_, b_, sfa_, sfb_, alpha_ = inputs[:5]
@@ -591,13 +573,11 @@ def sm90_mm_fp4(
             sfa_,
             _mm_fp4_view(backend, b_, sfb_, use_nvfp4),
             alpha_,
-            a_layout,
+            "128x4",
         )
 
     _mm_fp4_view(backend, b, b_descale, use_nvfp4)  # operand check before tuning
-    runner = Sm90Fp4DenseRunner(
-        ("mm_fp4", backend == "trtllm", use_nvfp4, a_layout), unpack, 6, 5
-    )
+    runner = Sm90Fp4DenseRunner(("mm_fp4", use_nvfp4), unpack, 6, 5)
     inputs = [
         a,
         b,

@@ -37,7 +37,6 @@ class AFmt(IntEnum):
     NVFP4_LINEAR_SF = 2
     MXFP4_TRTLLM_SHUFFLED = 3
     MXFP4_SWZ128X4 = 4
-    DENSE_CUTE_SM12X = 5
 
 
 class Pair(IntEnum):
@@ -56,8 +55,7 @@ class XFmt(IntEnum):
     F16 = 1
     NVFP4_LINEAR = 2
     NVFP4_SWZ128X4 = 3
-    NVFP4_SWZ8X4 = 4
-    MXFP4_SWZ128X4 = 5
+    MXFP4_SWZ128X4 = 4
 
 
 class Fq(IntEnum):
