@@ -834,6 +834,23 @@ void fp4_moe_sm90_run(
     TVM_FFI_ICHECK(!quantize) << "an FP4 x is already quantized";
     TVM_FFI_ICHECK_GE(2 * x.size(1), hidden) << "FP4 x must be [num_tokens, >= hidden / 2]";
   }
+  if (out.has_value()) {
+    const TensorView o = out.value();
+    CHECK_CUDA(o);
+    CHECK_DEVICE(o, x);
+    TVM_FFI_ICHECK(o.dtype() == dl_bfloat16 || o.dtype() == dl_float16)
+        << "out must be BF16 or FP16";
+    TVM_FFI_ICHECK(o.size(0) == tokens && o.size(1) >= 1 && o.size(1) <= hidden && o.stride(1) == 1)
+        << "out must be [num_tokens, <= hidden] with unit column stride";
+    if (topk_weights.has_value()) {
+      const TensorView w = topk_weights.value();
+      CHECK_INPUT(w);
+      CHECK_DEVICE(w, x);
+      TVM_FFI_ICHECK_EQ(w.numel(), rows) << "topk_weights must be [num_tokens, top_k]";
+      TVM_FFI_ICHECK(w.dtype() == dl_float32 || w.dtype() == dl_bfloat16 || w.dtype() == dl_float16)
+          << "topk_weights must be FP32, BF16 or FP16";
+    }
+  }
 
   const PrepArgs shape = prep_shape(tokens, top_k, num_experts, local_expert_offset,
                                     num_local_experts, hidden, x_fmt, quantize, n1, n2);
@@ -866,6 +883,9 @@ void fp4_moe_sm90_run(
   // GEMM1 of a per-tensor call writes GEMM2's B tiles: of n2 rows, by its cross-n kernel if n1 !=
   // n2 (per token, row_quant writes them and GEMM1's rows do not depend on n).
   const bool cross = n1 != n2 && !per_token;
+  // An empty batch has nothing to launch (and the null data pointer of an empty topk_ids would
+  // read as prep's dense case).
+  if (tokens == 0) return;
 
   ffi::CUDADeviceGuard guard(x.device().device_id);
   const cudaStream_t stream = get_stream(x.device());
@@ -1106,13 +1126,7 @@ void fp4_moe_sm90_run(
   });
 
   if (out.has_value()) {
-    TensorView o = out.value();
-    CHECK_CUDA(o);
-    CHECK_DEVICE(o, x);
-    TVM_FFI_ICHECK(o.dtype() == dl_bfloat16 || o.dtype() == dl_float16)
-        << "out must be BF16 or FP16";
-    TVM_FFI_ICHECK(o.size(0) == tokens && o.size(1) >= 1 && o.size(1) <= hidden && o.stride(1) == 1)
-        << "out must be [num_tokens, <= hidden] with unit column stride";
+    const TensorView o = out.value();
     FinalizeArgs fin{};
     fin.y = y.data_ptr();
     fin.y_ld = y.stride(0);
@@ -1121,12 +1135,7 @@ void fp4_moe_sm90_run(
     fin.topk_weights = nullptr;
     fin.w_dtype = 0;
     if (topk_weights.has_value()) {
-      TensorView w = topk_weights.value();
-      CHECK_INPUT(w);
-      CHECK_DEVICE(w, x);
-      TVM_FFI_ICHECK_EQ(w.numel(), rows) << "topk_weights must be [num_tokens, top_k]";
-      TVM_FFI_ICHECK(w.dtype() == dl_float32 || w.dtype() == dl_bfloat16 || w.dtype() == dl_float16)
-          << "topk_weights must be FP32, BF16 or FP16";
+      const TensorView w = topk_weights.value();
       fin.topk_weights = w.data_ptr();
       fin.w_dtype = w.dtype() == dl_float32 ? 0 : w.dtype() == dl_bfloat16 ? 1 : 2;
     }
