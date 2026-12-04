@@ -36,7 +36,7 @@ from .runners import (
 
 
 # ---------------------------------------------------------------------------
-# SM80 to SM90 records runners - NVFP4 weights on BF16 mma.sync
+# SM80 to SM89 records runners - NVFP4 weights on BF16 mma.sync
 # ---------------------------------------------------------------------------
 
 
@@ -80,7 +80,7 @@ class RecordsNvfp4Bf16Runner(MoERunner):
         super()._check_support()
         major, minor = get_compute_capability(self.device)
         if major * 10 + minor not in _RECORDS_NVFP4_ARCHS:
-            raise RuntimeError(f"{type(self).__name__} requires SM80 to SM90.")
+            raise RuntimeError(f"{type(self).__name__} requires SM80 to SM89.")
         if self._finalize_only and not self.config.finalize.do_finalize:
             raise NotImplementedError(
                 f"{type(self).__name__} requires do_finalize=True."

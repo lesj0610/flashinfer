@@ -77,7 +77,7 @@ def _check_mm_bf16_fp4_problem_size(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cudnn_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -116,7 +116,7 @@ def _cute_dsl_uses_sm100_layout(major: int, minor: int) -> bool:
     return (major, minor) in ((10, 0), (10, 3), (10, 7))
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cute_dsl_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -132,7 +132,9 @@ def _cute_dsl_bf16_fp4_requirement(
     major, minor = get_compute_capability(a.device)
     cc = major * 10 + minor
     expected_dtypes: Tuple[torch.dtype, ...]
-    if major == 8:  # SM8x runs its records or either SM100+ layout
+    if major == 8 or cc == 90:
+        # SM8x runs its records or either SM100+ layout; SM90 runs the weight of either
+        # SM100+ prep: uint8 (SM10x) or int32 (SM12x).
         expected_dtypes = (torch.uint8, torch.int32)
     elif _cute_dsl_uses_sm100_layout(major, minor):
         expected_dtypes = (torch.uint8,)
@@ -148,7 +150,7 @@ def _cute_dsl_bf16_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
 def _blackwell_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -354,6 +356,13 @@ def mm_bf16_fp4(
         from .fp4_dense_sm8x import sm8x_mm_bf16_fp4
 
         return sm8x_mm_bf16_fp4(
+            a, b, b_descale, alpha, backend=backend, out_dtype=out_dtype, out=out
+        )
+    if get_compute_capability(a.device) == (9, 0):
+        # SM90: every backend name runs the wgmma GEMM on its own prepared format.
+        from .sm90_fp4_dense import sm90_mm_bf16_fp4
+
+        return sm90_mm_bf16_fp4(
             a, b, b_descale, alpha, backend=backend, out_dtype=out_dtype, out=out
         )
     if backend == "cute-dsl-native":

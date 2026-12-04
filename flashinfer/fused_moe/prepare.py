@@ -2506,7 +2506,7 @@ def _cute_dsl_gated_weight_group_size(
     if not swap_ab:
         return 64
     arch = get_compute_capability(torch.device(device))
-    if arch in ((10, 0), (10, 3)):
+    if arch in ((9, 0), (10, 0), (10, 3)):  # SM90 reads the same layout (sm90.driver)
         return 16
     if arch == (10, 7):
         from .api import QuantFormat
@@ -2517,7 +2517,7 @@ def _cute_dsl_gated_weight_group_size(
             "CuTe DSL MoE swap_ab=True on SM107 supports NVFP4×NVFP4 only, "
             f"got {pair[0].name}×{pair[1].name}"
         )
-    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100, SM103 or SM107")
+    raise ValueError("CuTe DSL MoE swap_ab=True requires SM90, SM100, SM103 or SM107")
 
 
 def _interleave_linear_and_gate(

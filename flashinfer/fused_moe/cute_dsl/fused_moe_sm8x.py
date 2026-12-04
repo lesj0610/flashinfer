@@ -11,7 +11,7 @@ import torch
 from ...quantization.nvfp4_quantization_utils import _UNSET, resolve_nvfp4_4over6
 from ...tllm_enums import ActivationType
 from ...utils import check_shape_dtype_device
-from .fused_moe import _check_gemm2_input_scale
+from .fused_moe import _check_clamped_relu2_supported, _check_gemm2_input_scale
 from .moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_clamped_relu2_config,
@@ -55,7 +55,7 @@ def cute_dsl_fused_moe_records(a):
     # W4A8 prepare_records_mxfp4_weights, their global scales in the alphas), which hold
     # the weights too, in the weight-scale slots: the weights give only shapes.
     # localized_* (per-domain copies of these weights) only steer the SM100 kernels.
-    if swap_ab:  # SM100 and SM103 only, as SM100's check below
+    if swap_ab:  # SM90, SM100 and SM103 only, as SM100's check below
         from ..prepare import _cute_dsl_gated_weight_group_size
 
         _cute_dsl_gated_weight_group_size(x.device, swap_ab)
@@ -66,10 +66,32 @@ def cute_dsl_fused_moe_records(a):
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
     w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
     w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
+    sm90 = torch.cuda.get_device_capability(x.device)[0] == 9
+    if sm90:  # SM90's W4A16 has SM100's ClampedRelu2 rejection, at SM100's place
+        _check_clamped_relu2_supported(activation, quant_mode, x.device)
     validate_pre_fc2_routing(
         routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab,
         per_token_scale=pt, localized_weights=localized_weights is not None,
     )  # fmt: skip
+    if sm90:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver).
+        from ..sm90.driver import cute_dsl_fp4_sm90_moe
+
+        if quant_mode == "w4a16":  # its checks, in SM100's order, are the driver's
+            return cute_dsl_fp4_sm90_moe(a, activation, swap_ab)
+        shape = (x.shape[0], w2_weight.shape[1])
+        if moe_output is None:
+            moe_output = x.new_empty(shape, dtype=output_dtype)
+        else:
+            check_shape_dtype_device(
+                moe_output, shape, output_dtype, x.device, "moe_output"
+            )
+        if pt and nvfp4_4over6 is not _UNSET:  # as on SM100
+            recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+            _check_gemm2_input_scale(fc2_input_scale, recipe)
+        return cute_dsl_fp4_sm90_moe(
+            {**a, "moe_output": moe_output}, activation, swap_ab
+        )
     x16 = (torch.bfloat16, torch.float16)
     if quant_mode == "w4a16" and (x_sf is not None or fc2_input_scale is not None):
         raise ValueError(  # as on SM100

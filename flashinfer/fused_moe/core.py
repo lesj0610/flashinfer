@@ -1619,8 +1619,9 @@ def cutlass_fused_moe(
             - gemm2 weights block scales
             - gemm2 dequant scale
 
-        FP4 below SM100 (SM80 to SM90) runs on records, which hold the weights too, so the
-        weights give only shapes. NVFP4's weights block scales are the records of
+        On SM90 NVFP4 x NVFP4 per-tensor 4over6 runs on these SM100 weights
+        (``flashinfer.fused_moe.sm90``). FP4 below SM90 runs on records, which hold the weights
+        too, so the weights give only shapes. NVFP4's weights block scales are the records of
         :func:`prepare_records_nvfp4_weights`; the input is BF16, quantized as it is routed, or
         NVFP4 with ``input_sf``. Without the two activation global scales the activations stay
         BF16 (W4A16). MXFP4 (int64-packed with MXFP8 or FP8 input; below SM90 also uint8 with
@@ -1957,6 +1958,20 @@ def cutlass_fused_moe(
             output, output_shape, output_dtype, input.device, "output"
         )
 
+    if major == 9:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver); MXFP4 is not yet.
+        if is_nvfp4:
+            from .sm90.driver import cutlass_fp4_sm90_moe
+
+            return [cutlass_fp4_sm90_moe(locals(), resolve_nvfp4_4over6(nvfp4_4over6))]
+        if (
+            input.dtype == torch.float8_e4m3fn
+            and not use_packed_weights
+            and fc1_expert_weights.dtype == torch.int64
+        ):
+            raise NotImplementedError(
+                "cutlass_fused_moe MXFP4 is not implemented on SM90 yet."
+            )
     if major < 10:
         from .records_moe_sm8x import _cutlass_fused_moe_records
 
@@ -7344,15 +7359,15 @@ def _trtllm_fp4_nvfp4_4over6_code(
     if nvfp4_4over6 is _UNSET:
         return NVFP4_4OVER6_CODE_FROM_ENV
     resolved = resolve_nvfp4_4over6(nvfp4_4over6)
-    # Below SM100 the records also quantize BF16 hidden states per token.
+    # Below SM90 the records also quantize BF16 hidden states per token.
     quantized = hidden_states.dtype == torch.uint8 or (
         hidden_states.dtype == torch.bfloat16
-        and get_compute_capability(hidden_states.device)[0] < 10
+        and get_compute_capability(hidden_states.device)[0] < 9
     )
     if resolved is not None and (per_token_scale is None or not quantized):
         raise ValueError(
             "nvfp4_4over6 requires per_token_scale with NVFP4 (uint8) "
-            "hidden_states (below SM100 also BF16); no other path has a 4over6 "
+            "hidden_states (below SM90 also BF16); no other path has a 4over6 "
             "requantization. Pass None to turn 4over6 off, or omit it to read the "
             "environment."
         )
@@ -7551,8 +7566,9 @@ def trtllm_fp4_block_scale_moe(
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
-    Below SM100 (SM80 to SM90) NVFP4 runs on records as in
-    :func:`trtllm_fp4_block_scale_routed_moe`, routed by the TRT-LLM routing kernels.
+    SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
+    (``flashinfer.fused_moe.sm90``) and below SM90 NVFP4 runs on records as in
+    :func:`trtllm_fp4_block_scale_routed_moe`, both routed by the TRT-LLM routing kernels.
 
     Parameters
     ----------
@@ -7963,7 +7979,8 @@ def trtllm_fp4_block_scale_routed_moe(
        ``PackedScoreIdx`` in ``include/flashinfer/trtllm/fused_moe/RoutingKernel.h``).
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
 
-    Below SM100 (SM80 to SM90) NVFP4 runs on the records of
+    SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
+    (``flashinfer.fused_moe.sm90``). Below SM90 NVFP4 runs on the records of
     :func:`prepare_records_nvfp4_weights` in ``gemm1_weights_scale`` and
     ``gemm2_weights_scale``; the weights are not read. ``hidden_states`` is NVFP4 as
     below, BF16 quantized as it is routed under an FP32 [1] ``hidden_states_scale`` (per
