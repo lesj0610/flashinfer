@@ -172,6 +172,7 @@ from .jit.mamba.cake_selective_state_update import (
     gen_cake_selective_state_update_modules,
 )
 from .jit.mhc import gen_mhc_module
+from .jit.mhc_pre_glm import gen_mhc_pre_glm_module
 from .jit.cake_minimax_h3_mxfp8_pre_attention import (
     aot_specs as gen_cake_minimax_h3_mxfp8_pre_attention_aot_modules,
 )
@@ -184,6 +185,7 @@ from .jit.cake_minimax_h3_qkv_quantize_pack import (
 from .jit.mla import (
     gen_mla_module,
     gen_mla_swa_sm90_module,
+    gen_sparse_mla_sm90_module,
     gen_sparse_mla_sm120_module,
 )
 from .jit.cake_sparse_mla_sm120_dsv4_nvfp4 import (
@@ -228,6 +230,7 @@ from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
 from .jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
 from .jit.kda_batch_invariant import gen_kda_batch_invariant_module
+from .jit.kda_batch_invariant_verify import gen_kda_batch_invariant_verify_module
 from .jit.sampling import gen_sampling_module
 from .jit.top_p_renorm_specialized import gen_top_p_renorm_specialized_module
 from .jit.spdlog import gen_spdlog_module
@@ -797,6 +800,12 @@ def gen_all_modules(
     # programs (other targets JIT it on first use).
     if has_sm100a_exact or has_sm103a_exact:
         jit_specs.append(gen_mla_kv_pack_fp8_module())
+    # Fused full-op GLM mHC PRE kernel (backend="specialized" of mhc_pre),
+    # SM103-exact: without this registration a jit-cache install cannot serve
+    # explicit "specialized" calls and "auto" loses the fast path when nvcc
+    # is unavailable.
+    if has_sm103a_exact:
+        jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
     # QSA sparse paged attention: one build (SM80 instructions) over the 8.x and 9.x targets.
@@ -1290,6 +1299,7 @@ def gen_all_modules(
         if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_gdn_batch_invariant_module())
             jit_specs.append(gen_kda_batch_invariant_module())
+            jit_specs.append(gen_kda_batch_invariant_verify_module())
         # Cake radix sampling: one fatbin over every 9.x-12.x target (clusters + DSM only).
         if any(
             (has_sm90, has_sm100, has_sm103, has_sm107, has_sm110, has_sm120, has_sm121)
@@ -1433,6 +1443,8 @@ def gen_all_modules(
 
     if has_sm90:
         jit_specs.append(gen_mla_swa_sm90_module())
+        # DSA sparse-MLA decode over the fp8_ds_mla Page64 cache (SM90).
+        jit_specs.append(gen_sparse_mla_sm90_module())
 
     # Sparse-MLA paged attention for SM120 family (DSv4 + DSv3.2 / GLM5.1).
     if has_sm120 or has_sm121:
