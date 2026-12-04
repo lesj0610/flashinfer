@@ -85,7 +85,7 @@ from ...quantization.nvfp4_quantization_utils import (
     nvfp4_e4m3_max,
     resolve_nvfp4_4over6,
 )
-from ...utils import check_shape_dtype_device, supported_compute_capability
+from ...utils import supported_compute_capability
 from .moe_utils import (
     moe_output_memset_inplace,
     moe_sort,
@@ -150,7 +150,8 @@ def _check_clamped_relu2_supported(
     activation: ActivationType, quant_mode: str, device: Union[str, torch.device]
 ) -> None:
     """ClampedRelu2 needs the SM100/SM103 gather GEMM1 epilogue: W4A16 and the
-    Rubin (SM107) kernels do not implement it."""
+    Rubin (SM107) NVFP4 kernels do not implement it. MXFP8 runs the SM100-family
+    kernels on SM107 too, so it is supported there."""
     if activation != ActivationType.ClampedRelu2:
         return
     if quant_mode == "w4a16":
@@ -159,11 +160,14 @@ def _check_clamped_relu2_supported(
         )
     device = torch.device(device)
     if (
-        device.type == "cuda"
+        quant_mode != "mxfp8"
+        and device.type == "cuda"
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(device) == (10, 7)
     ):
-        raise ValueError("ActivationType.ClampedRelu2 is not supported on SM107")
+        raise ValueError(
+            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='mxfp8'"
+        )
 
 
 #: ``(data_ptr, device index, e4m3_max, _version)`` of GEMM2-input scales
@@ -223,7 +227,20 @@ def _check_gemm2_input_scale(
         weakref.finalize(fc2_input_scale, _validated_gemm2_input_scales.discard, key)
 
 
-def _moe_hidden_size(w2_weight: torch.Tensor, localized_weights: Optional[list]) -> int:
+def _localized_fc2_split(localized_options: Optional[dict]) -> str:
+    """How locality-domain shards divide FC2: "n" (hidden columns, the W4A4 path) or
+    "k" (reduction columns, the MXFP8 intermediate split + add path)."""
+    fc2_split = (localized_options or {}).get("fc2_split", "n")
+    if fc2_split not in ("n", "k"):
+        raise ValueError(
+            f"localized_options['fc2_split'] must be 'n' or 'k', got {fc2_split!r}"
+        )
+    return fc2_split
+
+
+def _moe_hidden_size(
+    w2_weight: torch.Tensor, localized_weights: Optional[list], fc2_split: str = "n"
+) -> int:
     if localized_weights is None:
         return w2_weight.size(1)
     if len(localized_weights) != 2:
@@ -235,6 +252,9 @@ def _moe_hidden_size(w2_weight: torch.Tensor, localized_weights: Optional[list])
         raise ValueError(
             f"localized FC2 shards must have equal positive widths, got {widths}"
         )
+    if fc2_split == "k":
+        # Each die holds a K shard of every expert's w2 at the full hidden width.
+        return widths[0]
     return sum(widths)
 
 
@@ -319,6 +339,279 @@ def validate_w4a8_inputs(
             )
 
 
+def _localized_intermediate_split_pipelines(
+    *,
+    x: torch.Tensor,
+    x_sf: torch.Tensor,
+    w1_alpha: torch.Tensor,
+    w2_alpha: torch.Tensor,
+    token_final_scales: torch.Tensor,
+    localized_weights: list,
+    localized_streams: list,
+    localized_options: dict,
+    sm_count: int,
+    moe_output: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    gated: bool,
+    weight_dtype: str,
+    activation,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    clamped_relu2_limit: Optional[torch.Tensor],
+    output_dtype: torch.dtype,
+    enable_pdl: bool,
+    tile_idx_to_expert_idx: torch.Tensor,
+    tile_idx_to_mn_limit: torch.Tensor,
+    permuted_idx_to_expanded_idx: torch.Tensor,
+    num_non_exiting_tiles: torch.Tensor,
+    gemm1_mma_tiler_mn,
+    gemm1_cluster_shape_mn,
+    gemm2_mma_tiler_mn,
+    gemm2_cluster_shape_mn,
+) -> torch.Tensor:
+    """Locality-domain MXFP8 MoE with the intermediate split + add (fc2_split="k").
+
+    Die d runs FC1 on its N shard of w1 into a private intermediate in its own
+    memory, then FC2 on the matching K shard of w2, adding its partial sum into
+    the zeroed token output with the fused atomic finalize. The dies fork after
+    routing and join at the end; with output_memset="overlap_fc1" each die also
+    waits for the main stream's memset before FC2. fc2_accumulator="float32"
+    sums both dies in fp32 and rounds once; "output" adds each die's BF16
+    partial sum straight into the output, rounding twice.
+    """
+    if gated:
+        raise NotImplementedError(
+            "localized fc2_split='k' does not support gated activations"
+        )
+    output_memset = localized_options.get("output_memset", "overlap_fc1")
+    if output_memset not in ("overlap_fc1", "before_fork"):
+        raise ValueError(
+            "localized_options['output_memset'] must be 'overlap_fc1' or "
+            f"'before_fork', got {output_memset!r}"
+        )
+    accumulator = localized_options.get("fc2_accumulator", "float32")
+    if accumulator not in ("float32", "output"):
+        raise ValueError(
+            "localized_options['fc2_accumulator'] must be 'float32' or 'output', "
+            f"got {accumulator!r}"
+        )
+    fc1_widths = [s["w1_weight"].shape[1] for s in localized_weights]
+    width = fc1_widths[0]
+    if width <= 0 or width % 128 != 0 or any(w != width for w in fc1_widths):
+        raise ValueError(
+            "localized fc2_split='k' shards must produce the same positive multiple "
+            f"of 128 FC1 output columns; got {fc1_widths}"
+        )
+    for i, s in enumerate(localized_weights):
+        if s["w2_weight"].shape[2] != width:
+            raise ValueError(
+                f"localized fc2_split='k': shard {i} w2 has K={s['w2_weight'].shape[2]} "
+                f"but its FC1 shard produces {width} columns"
+            )
+    permuted_m = permuted_idx_to_expanded_idx.shape[0]
+    if permuted_m % 128 != 0:
+        raise ValueError(
+            f"locality-domain mode requires permuted_m ({permuted_m}) to be a multiple of 128"
+        )
+    k_tiles = width // 128
+    rows_tiles = permuted_m // 128
+    given_out = localized_options.get("gemm1_out")
+    given_sf = localized_options.get("gemm1_out_scale")
+    gemm1_outs, gemm1_sfs = [], []
+    for i in range(len(localized_weights)):
+        if given_out is not None:
+            o = given_out[i]
+            if (
+                o.dtype != torch.float8_e4m3fn
+                or o.dim() != 2
+                or o.shape[0] < permuted_m
+                or o.shape[1] != width
+                or not o.is_contiguous()
+            ):
+                raise ValueError(
+                    f"localized gemm1_out[{i}] must be a contiguous float8_e4m3fn "
+                    f"[>= {permuted_m}, {width}] tensor, got {tuple(o.shape)} {o.dtype}"
+                )
+            o = o[:permuted_m]
+        else:
+            o = torch.empty(
+                (permuted_m, width), dtype=torch.float8_e4m3fn, device=x.device
+            )
+        if given_sf is not None:
+            sf = given_sf[i]
+            if (
+                sf.dtype != torch.uint8
+                or not sf.is_contiguous()
+                or sf.dim() != 6
+                or sf.shape[4] != k_tiles
+                or sf.shape[2] < rows_tiles
+            ):
+                raise ValueError(
+                    f"localized gemm1_out_scale[{i}] must be a contiguous uint8 "
+                    f"(32, 4, >= {rows_tiles}, 4, {k_tiles}, 1) tensor, got {tuple(sf.shape)}"
+                )
+            # Physical order is (row tiles, k tiles, 32, 4, 4): a prefix of a
+            # larger buffer is the buffer of fewer row tiles.
+            sf = sf.view(-1)[: rows_tiles * k_tiles * 512].view(
+                32, 4, rows_tiles, 4, k_tiles, 1
+            )
+        else:
+            sf = torch.empty(
+                (32, 4, rows_tiles, 4, k_tiles, 1), dtype=torch.uint8, device=x.device
+            )
+        gemm1_outs.append(o)
+        gemm1_sfs.append(sf)
+
+    hidden = localized_weights[0]["w2_weight"].shape[1]
+    # With the float32 accumulator the FC2 kernel writes the accumulator, not
+    # moe_output, so check moe_output as the FC2 kernel checks its out.
+    if moe_output.shape != (num_tokens, hidden):
+        raise ValueError(
+            f"moe_output must have shape ({num_tokens}, {hidden}), "
+            f"got {tuple(moe_output.shape)}"
+        )
+    if moe_output.dtype != output_dtype:
+        raise TypeError(
+            f"moe_output must have dtype {output_dtype}, got {moe_output.dtype}"
+        )
+    if moe_output.device != x.device:
+        raise ValueError(f"moe_output must be on {x.device}, got {moe_output.device}")
+    if not moe_output.is_contiguous():
+        raise ValueError("moe_output must be contiguous")
+    if accumulator == "float32":
+        fc2_out = localized_options.get("output_accumulator")
+        if fc2_out is None:
+            fc2_out = torch.empty(
+                (num_tokens, hidden), dtype=torch.float32, device=x.device
+            )
+        elif (
+            fc2_out.dtype != torch.float32
+            or fc2_out.dim() != 2
+            or fc2_out.shape[0] < num_tokens
+            or fc2_out.shape[1] != hidden
+            or not fc2_out.is_contiguous()
+        ):
+            raise ValueError(
+                "localized output_accumulator must be a contiguous float32 "
+                f"[>= {num_tokens}, {hidden}] tensor, got {tuple(fc2_out.shape)} {fc2_out.dtype}"
+            )
+        else:
+            fc2_out = fc2_out[:num_tokens]
+        fc2_out_dtype = "float32"
+    else:
+        fc2_out = moe_output
+        fc2_out_dtype = _intermediate_c_dtype(output_dtype)
+
+    # cudaMemsetAsync on the accumulator's bytes (the helper takes 16-bit views).
+    fc2_out_bytes_view = (
+        fc2_out if fc2_out.dtype != torch.float32 else fc2_out.view(torch.bfloat16)
+    )
+
+    main_stream = torch.cuda.current_stream()
+    if output_memset == "before_fork":
+        moe_output_memset_inplace(fc2_out_bytes_view)
+    fork_event = torch.cuda.Event()
+    fork_event.record(main_stream)
+    for stream in localized_streams:
+        stream.wait_event(fork_event)
+    done_events = []
+    try:
+        # Enqueue both dies' FC1 first (so neither launch trails the other's
+        # work in the captured graph), then zero the accumulator on the idle main
+        # stream, then both dies' FC2.
+        for i, stream in enumerate(localized_streams):
+            shard = localized_weights[i]
+            with torch.cuda.stream(stream):
+                blockscaled_contiguous_gather_grouped_gemm_act_fusion(
+                    a=x,
+                    b=shard["w1_weight"],
+                    a_scale=x_sf,
+                    b_scale=shard["w1_weight_sf"],
+                    alpha=w1_alpha,
+                    tile_idx_to_expert_idx=tile_idx_to_expert_idx,
+                    tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+                    token_id_mapping=permuted_idx_to_expanded_idx,
+                    num_non_exiting_tiles=num_non_exiting_tiles,
+                    out=gemm1_outs[i],
+                    out_scale=gemm1_sfs[i],
+                    global_scale=None,
+                    a_per_token_scale=None,
+                    c_dtype="float8_e4m3fn",
+                    a_dtype="float8_e4m3fn",
+                    b_dtype=weight_dtype,
+                    sf_dtype="float8_e8m0fnu",
+                    sf_vec_size=32,
+                    quantize_output=True,
+                    topk=top_k,
+                    mma_tiler_mn=gemm1_mma_tiler_mn,
+                    cluster_shape_mn=gemm1_cluster_shape_mn,
+                    sm_count=sm_count,
+                    enable_pdl=enable_pdl,
+                    activation_type=activation.value,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
+                    swiglu_limit=swiglu_limit,
+                    situ_beta=situ_beta,
+                    situ_linear_beta=situ_linear_beta,
+                    gated=gated,
+                    clamped_relu2_limit=clamped_relu2_limit,
+                )
+        memset_done = None
+        if output_memset == "overlap_fc1":
+            # The main stream is idle while both dies run FC1.
+            moe_output_memset_inplace(fc2_out_bytes_view)
+            memset_done = torch.cuda.Event()
+            memset_done.record(main_stream)
+        for i, stream in enumerate(localized_streams):
+            shard = localized_weights[i]
+            with torch.cuda.stream(stream):
+                if memset_done is not None:
+                    stream.wait_event(memset_done)
+                blockscaled_contiguous_grouped_gemm_finalize_fusion(
+                    a=gemm1_outs[i],
+                    b=shard["w2_weight"],
+                    a_scale=gemm1_sfs[i],
+                    b_scale=shard["w2_weight_sf"],
+                    alpha=w2_alpha,
+                    tile_idx_to_expert_idx=tile_idx_to_expert_idx,
+                    num_non_exiting_tiles=num_non_exiting_tiles,
+                    tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+                    permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
+                    token_final_scales=token_final_scales,
+                    out=fc2_out,
+                    a_per_token_scale=None,
+                    a_dtype="float8_e4m3fn",
+                    b_dtype=weight_dtype,
+                    sf_dtype="float8_e8m0fnu",
+                    sf_vec_size=32,
+                    out_dtype=fc2_out_dtype,
+                    mma_tiler_mn=gemm2_mma_tiler_mn,
+                    cluster_shape_mn=gemm2_cluster_shape_mn,
+                    sm_count=sm_count,
+                    enable_pdl=enable_pdl,
+                    use_fused_finalize=True,
+                )
+                done_event = torch.cuda.Event()
+                done_event.record(stream)
+                done_events.append(done_event)
+    except BaseException:
+        # Join the dies so the caller's stream does not run ahead of work
+        # already enqueued on them.
+        for stream in localized_streams:
+            main_stream.wait_stream(stream)
+        raise
+    for done_event in done_events:
+        main_stream.wait_event(done_event)
+    if accumulator == "float32":
+        # One rounding of the fp32 sum of both dies' partial sums.
+        moe_output.copy_(fc2_out)
+    return moe_output
+
+
 def _moe_core_impl(
     # Input
     x: torch.Tensor,
@@ -352,6 +645,8 @@ def _moe_core_impl(
     gemm1_mma_inst_shape: Optional[Tuple[int, int, int]] = None,
     gemm2_mma_tiler: Optional[Tuple[int, int, int]] = None,
     gemm2_mma_inst_shape: Optional[Tuple[int, int, int]] = None,
+    gemm2_raster_along_m: bool = False,
+    gemm2_epilogue: Optional[Tuple[int, ...]] = None,
     # Pre-allocated buffers (for CUDA graph)
     moe_sort_buffers: Optional[Dict[str, torch.Tensor]] = None,
     gemm1_out: Optional[torch.Tensor] = None,
@@ -366,6 +661,8 @@ def _moe_core_impl(
     localized_weights: Optional[list] = None,
     localized_streams: Optional[list] = None,
     sm_count: Optional[int] = None,
+    # fc2_split ("n" or "k") and the "k" path's options; see cute_dsl_fused_moe.
+    localized_options: Optional[dict] = None,
     # Stream resources
     aux_stream: Optional[torch.cuda.Stream] = None,
     main_event: Optional[torch.cuda.Event] = None,
@@ -434,6 +731,10 @@ def _moe_core_impl(
         gemm1_cluster_shape_mn: GEMM1 cluster shape.
         gemm2_mma_tiler_mn: GEMM2 MMA tiler shape.
         gemm2_cluster_shape_mn: GEMM2 cluster shape.
+        gemm2_raster_along_m: GEMM2 tile raster order.
+        gemm2_epilogue: Optional GEMM2 epilogue
+            (num_c_stage, num_store_warps, swizzle_size[, use_l2_hints]);
+            None keeps the default epilogue.
         moe_sort_buffers: Pre-allocated moe_sort output buffers.
         gemm1_out: Pre-allocated GEMM1 output buffer.
         gemm1_out_scale: Pre-allocated GEMM1 output scale buffer.
@@ -482,10 +783,15 @@ def _moe_core_impl(
     activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
     is_mxfp8 = x.dtype == torch.float8_e4m3fn
     if weight_dtype is None:
-        # The localized (W4A4-only) path passes w1_weight=None; its shards are FP4.
+        # The localized path may pass w1_weight=None; read the shards instead.
+        probe_weight = (
+            w1_weight
+            if w1_weight is not None or localized_weights is None
+            else localized_weights[0]["w1_weight"]
+        )
         weight_dtype = (
             "float8_e4m3fn"
-            if w1_weight is not None and w1_weight.dtype == torch.float8_e4m3fn
+            if probe_weight is not None and probe_weight.dtype == torch.float8_e4m3fn
             else "float4_e2m1fn"
         )
     if weight_dtype not in ("float4_e2m1fn", "float8_e4m3fn"):
@@ -520,16 +826,25 @@ def _moe_core_impl(
     )
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
     if is_mxfp8:
-        validate_w4a8_inputs(
-            x,
-            x_sf,
-            token_final_scales,
-            w1_weight,
-            w1_weight_sf,
-            w2_weight,
-            w2_weight_sf,
-            weight_elems_per_byte=weight_elems_per_byte,
-        )
+        # The localized path may pass no full-width weights: check each shard.
+        for w1_, w1_sf_, w2_, w2_sf_ in (
+            [(w1_weight, w1_weight_sf, w2_weight, w2_weight_sf)]
+            if localized_weights is None
+            else [
+                (s["w1_weight"], s["w1_weight_sf"], s["w2_weight"], s["w2_weight_sf"])
+                for s in localized_weights
+            ]
+        ):
+            validate_w4a8_inputs(
+                x,
+                x_sf,
+                token_final_scales,
+                w1_,
+                w1_sf_,
+                w2_,
+                w2_sf_,
+                weight_elems_per_byte=weight_elems_per_byte,
+            )
 
     validate_pre_fc2_routing(
         routing_weights_before_fc2,
@@ -590,7 +905,8 @@ def _moe_core_impl(
         use_async_memset = False
 
     num_tokens = token_selected_experts.size(0)
-    hidden_size = _moe_hidden_size(w2_weight, localized_weights)
+    fc2_split = _localized_fc2_split(localized_options)
+    hidden_size = _moe_hidden_size(w2_weight, localized_weights, fc2_split)
     use_per_token_activation = per_token_scale is not None
 
     # A pinned recipe is either honored or refused: the GEMM2-input quantizer
@@ -603,9 +919,18 @@ def _moe_core_impl(
     # than silently diverging from them.
     use_localized_path = localized_weights is not None
     if use_localized_path:
-        if is_mxfp8:
+        if is_mxfp8 and (weight_dtype != "float8_e4m3fn" or fc2_split != "k"):
             raise NotImplementedError(
-                "locality-domain localization is implemented for W4A4 only"
+                "locality-domain localization of MXFP8 activations is implemented for "
+                "MXFP8 weights with localized_options fc2_split='k' only"
+            )
+        if not is_mxfp8 and fc2_split != "n":
+            raise NotImplementedError(
+                "locality-domain localization of W4A4 is implemented for fc2_split='n' only"
+            )
+        if is_mxfp8 and swap_ab:
+            raise NotImplementedError(
+                "locality-domain localization of MXFP8 requires swap_ab=False"
             )
         if len(localized_weights) != 2:
             raise ValueError(
@@ -634,7 +959,7 @@ def _moe_core_impl(
                 "locality-domain localization requires use_fused_finalize=True; the "
                 "deterministic path's moe_unpermute reduction is not split-aware."
             )
-        if not hasattr(torch.cuda, "execute_on_streams"):
+        if fc2_split == "n" and not hasattr(torch.cuda, "execute_on_streams"):
             raise RuntimeError(
                 "Localized MoE execution requires torch.cuda.execute_on_streams. "
                 "Please install a PyTorch build that provides this API."
@@ -706,11 +1031,19 @@ def _moe_core_impl(
             "mma_tiler": gemm2_mma_tiler,
             "mma_inst_shape": gemm2_mma_inst_shape,
         }
-    # Reject before routing so an unsupported call does no GPU work.
-    if use_localized_path and not is_rubin:
+    # Reject before routing so an unsupported call does no GPU work. A Rubin tactic
+    # implies SM107; MXFP8 runs the SM100-family kernels on SM107, so without a Rubin
+    # tactic the localized path is gated on the device itself.
+    if (
+        use_localized_path
+        and not is_rubin
+        and torch.cuda.get_device_capability(x.device) != (10, 7)
+    ):
+        raise NotImplementedError("locality-domain localization is Rubin (SM107) only")
+    if use_localized_path and fc2_split == "n" and not is_rubin:
         raise NotImplementedError(
-            "locality-domain localization is Rubin (SM107) only; pass gemm1_mma_tiler / "
-            "gemm1_mma_inst_shape."
+            "locality-domain localization with fc2_split='n' needs the SM107 kernels; "
+            "pass gemm1_mma_tiler / gemm1_mma_inst_shape."
         )
 
     # Rubin clusters that span several routing tiles along M are filtered out
@@ -788,6 +1121,41 @@ def _moe_core_impl(
             moe_output,
             use_fused_finalize,
             enable_pdl,
+        )
+
+    if use_localized_path and fc2_split == "k":
+        return _localized_intermediate_split_pipelines(
+            x=x,
+            x_sf=x_sf,
+            w1_alpha=w1_alpha,
+            w2_alpha=w2_alpha,
+            token_final_scales=token_final_scales,
+            localized_weights=localized_weights,
+            localized_streams=localized_streams,
+            localized_options=localized_options or {},
+            sm_count=sm_count,
+            moe_output=moe_output,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            gated=gated,
+            weight_dtype=weight_dtype,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            clamped_relu2_limit=clamped_relu2_limit,
+            output_dtype=output_dtype,
+            enable_pdl=enable_pdl,
+            tile_idx_to_expert_idx=tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
+            num_non_exiting_tiles=num_non_exiting_tiles,
+            gemm1_mma_tiler_mn=gemm1_mma_tiler_mn,
+            gemm1_cluster_shape_mn=gemm1_cluster_shape_mn,
+            gemm2_mma_tiler_mn=gemm2_mma_tiler_mn,
+            gemm2_cluster_shape_mn=gemm2_cluster_shape_mn,
         )
 
     if use_localized_path:
@@ -1017,6 +1385,18 @@ def _moe_core_impl(
         )
 
     # Step 3: GEMM2 with optional atomic finalize
+    if gemm2_epilogue is not None and (use_localized_path or swap_ab):
+        raise ValueError(
+            "gemm2_epilogue is not supported on the localized or swap_ab path"
+        )
+    if gemm2_epilogue is not None:
+        gemm2_options.update(
+            raster_along_m=gemm2_raster_along_m,
+            num_c_stage=gemm2_epilogue[0],
+            num_store_warps=gemm2_epilogue[1],
+            swizzle_size=gemm2_epilogue[2],
+            use_l2_hints=len(gemm2_epilogue) > 3 and bool(gemm2_epilogue[3]),
+        )
     if use_localized_path:
         # Both domains read the joined FC1 output and write disjoint hidden
         # columns. Each contracts the full intermediate, so no reduction is needed.
@@ -1476,6 +1856,8 @@ class CuteDslMoEWrapper:
         gemm2_k_steps: Optional[int] = None,
         gemm1_use_clc_scheduler: bool = True,
         gemm2_use_clc_scheduler: bool = False,
+        gemm2_raster_along_m: bool = False,
+        gemm2_epilogue: Optional[Tuple[int, ...]] = None,
         **kwargs,
     ) -> torch.Tensor:
         """Forward implementation called by auto-tuner."""
@@ -1530,6 +1912,8 @@ class CuteDslMoEWrapper:
             gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
             gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
             swap_ab=self.swap_ab,
+            gemm2_raster_along_m=gemm2_raster_along_m,
+            gemm2_epilogue=gemm2_epilogue,
         )
 
     @flashinfer_api(trace=cute_dsl_moe_wrapper_run_trace)
@@ -1735,8 +2119,8 @@ class CuteDslMoEWrapper:
 
             return list(SM90_FP4_TACTICS)
         if cuda and torch.cuda.get_device_capability(self.device)[0] < 10:  # records
-            from ..core import _W4A16_SM80_PT_TACTICS
-            from ..prepare import W4A16_SM80_TACTICS
+            from ..records_moe_sm8x import _W4A16_SM80_PT_TACTICS
+            from ..records_prepare_sm8x import W4A16_SM80_TACTICS
 
             # W4A4 may run per token, on a subset of the tactics
             pt = self.quant_mode == "w4a4"
@@ -1838,6 +2222,9 @@ def _cute_dsl_fused_moe_impl(
     gemm2_use_clc_scheduler: bool = False,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
+    localized_options: Optional[dict] = None,
+    gemm2_raster_along_m: bool = False,
+    gemm2_epilogue: Optional[Tuple[int, ...]] = None,
 ) -> torch.Tensor:
     """Internal implementation called by auto-tuner for functional API."""
     return _moe_core_impl(
@@ -1890,6 +2277,9 @@ def _cute_dsl_fused_moe_impl(
         gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
         gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
         swap_ab=swap_ab,
+        localized_options=localized_options,
+        gemm2_raster_along_m=gemm2_raster_along_m,
+        gemm2_epilogue=gemm2_epilogue,
     )
 
 
@@ -1933,6 +2323,7 @@ def cute_dsl_fused_moe(
     localized_sm_count: Optional[int] = None,
     localized_memset_stream: Optional[torch.cuda.Stream] = None,
     localized_allow_nonlocalized: bool = False,
+    localized_options: Optional[dict] = None,
     autotune_use_cuda_graph: bool = False,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     clamped_relu2_limit: Optional[torch.Tensor] = None,
@@ -2117,6 +2508,17 @@ def cute_dsl_fused_moe(
     localized_allow_nonlocalized : bool
         Include the full-width path in autotuning when localized weights are
         supplied. The caller must retain usable full-width weights.
+    localized_options : Optional[dict]
+        How the locality domains divide the work. ``fc2_split="n"`` (default)
+        is the W4A4 path above. ``fc2_split="k"`` (``quant_mode="mxfp8"``)
+        splits the intermediate dimension: shard ``i`` holds rows
+        ``[i*I/2, (i+1)*I/2)`` of every expert's FC1 and the same columns of
+        its FC2, with scale factors swizzled per shard, and both dies add their
+        FC2 partial sums into the output. Optional ``"k"`` keys:
+        ``fc2_accumulator`` (``"float32"``, the default, or ``"output"``),
+        ``output_accumulator`` (float32 buffer for ``"float32"``),
+        ``output_memset`` (``"overlap_fc1"`` or ``"before_fork"``), and per-die
+        ``gemm1_out`` / ``gemm1_out_scale`` FC1 output buffers.
     swap_ab : bool
         Select the optimized SM100/SM103 implementation. Gated FC1 weights
         and scales must use up16/gate16 rows when True, or the existing
@@ -2142,128 +2544,9 @@ def cute_dsl_fused_moe(
     quant_mode = _canonicalize_quant_mode(quant_mode)
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
     if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
-        # Below SM100 W4A4, W4A16 and W4A8 run on records (prepare_records_nvfp4_weights;
-        # W4A8 prepare_records_mxfp4_weights, their global scales in the alphas), which hold
-        # the weights too, in the weight-scale slots: the weights give only shapes.
-        # localized_* (per-domain copies of these weights) only steer the SM100 kernels.
-        if swap_ab:  # SM90, SM100 and SM103 only, as SM100's check below
-            from ..prepare import _cute_dsl_gated_weight_group_size
+        from .fused_moe_sm8x import cute_dsl_fused_moe_records
 
-            _cute_dsl_gated_weight_group_size(x.device, swap_ab)
-        activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
-        validate_cute_dsl_moe_clamped_relu2_config(
-            activation, clamped_relu2_limit, x.device
-        )
-        validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
-        w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
-        w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
-        sm90 = torch.cuda.get_device_capability(x.device)[0] == 9
-        if sm90:  # SM90's W4A16 has SM100's ClampedRelu2 rejection, at SM100's place
-            _check_clamped_relu2_supported(activation, quant_mode, x.device)
-        validate_pre_fc2_routing(
-            routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab,
-            per_token_scale=pt, localized_weights=localized_weights is not None,
-        )  # fmt: skip
-        if sm90:
-            # SM90 runs the SM100 tuples on the native weights (sm90.driver).
-            from ..sm90.driver import cute_dsl_fp4_sm90_moe
-
-            if quant_mode == "w4a16":  # its checks, in SM100's order, are the driver's
-                return cute_dsl_fp4_sm90_moe(locals(), activation, swap_ab)
-            shape = (x.shape[0], w2_weight.shape[1])
-            if moe_output is None:
-                moe_output = x.new_empty(shape, dtype=output_dtype)
-            else:
-                check_shape_dtype_device(
-                    moe_output, shape, output_dtype, x.device, "moe_output"
-                )
-            if pt and nvfp4_4over6 is not _UNSET:  # as on SM100
-                recipe = resolve_nvfp4_4over6(nvfp4_4over6)
-                _check_gemm2_input_scale(fc2_input_scale, recipe)
-            return cute_dsl_fp4_sm90_moe(locals(), activation, swap_ab)
-        x16 = (torch.bfloat16, torch.float16)
-        if quant_mode == "w4a16" and (x_sf is not None or fc2_input_scale is not None):
-            raise ValueError(  # as on SM100
-                "x_sf, fc2_input_scale, and per_token_scale must be None "
-                "when quant_mode='w4a16'"
-            )
-        if (
-            quant_mode not in ("w4a4", "w4a16", "w4a8")
-            or (x.dtype in x16) == (w4a4 or w4a8)
-            or output_dtype not in x16
-            or (quant_mode == "w4a16" and x.dtype != output_dtype)
-            or (x_sf is None or fc2_input_scale is None) == w4a4
-            or (w4a8 and (x.dtype != torch.float8_e4m3fn or x_sf is None))
-            or (w4a8 and x_sf.dtype != torch.uint8)
-            or (w4a8 and x_sf.shape != (len(x), x.shape[1] // 32))  # as on SM100
-            or (w4a4 and x.dtype != torch.uint8)
-            or (w4a4 and x_sf.dtype not in (torch.float8_e4m3fn, torch.uint8))
-            or (pt and not w4a4)
-        ):
-            raise NotImplementedError(
-                "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on records: BF16 or FP16 "
-                "output (the W4A16 input of that type), per token with W4A4."
-            )
-        if w4a8 and output_dtype is not torch.bfloat16:  # as on SM100
-            raise ValueError("MXFP8 activations support only torch.bfloat16 output")
-        if w4a8 and token_final_scales.dtype is not torch.float32:  # as on SM100
-            raise TypeError("W4A8 token_final_scales must have dtype torch.float32")
-        recipe = resolve_nvfp4_4over6(nvfp4_4over6) if pt else None  # as on SM100
-        if pt and nvfp4_4over6 is not _UNSET:
-            _check_gemm2_input_scale(fc2_input_scale, recipe)
-        from ..core import _records_moe
-
-        shape = (x.shape[0], w2_weight.shape[1])
-        if moe_output is None:
-            moe_output = x.new_empty(shape, dtype=output_dtype)
-        else:
-            check_shape_dtype_device(
-                moe_output, shape, output_dtype, x.device, "moe_output"
-            )
-        ids = token_selected_experts
-        if ids.shape[1:] != (top_k,):  # the rows and weights: the records' checks
-            raise ValueError("token_selected_experts must be [num_tokens, top_k].")
-        if local_expert_offset:  # local ids; the other ranks' are skipped
-            ids = ids - local_expert_offset
-        local = num_experts if num_local_experts is None else num_local_experts
-        if {w1_weight_sf.shape[0], w2_weight_sf.shape[0]} != {local}:  # as on SM100
-            raise ValueError("num_local_experts must match the expert weights")
-        inputs = [x, ids, token_final_scales, w1_weight_sf, w1_alpha]
-        inputs += [w2_weight_sf, w2_alpha, moe_output]
-        if w4a4:  # per token GEMM2 quantizes its rows under fc2_input_scale
-            if x_sf.numel() != x.shape[0] * (x.shape[1] // 8):
-                raise ValueError(
-                    "Below SM100 W4A4 x_sf must be linear: [num_tokens, K / 16] E4M3 scales."
-                )
-            x_sf = x_sf.view(torch.uint8).reshape(x.shape[0], x.shape[1] // 8)
-            inputs[0] = x.view(torch.uint8)
-            inputs += [x_sf] + (
-                [None, fc2_input_scale] if pt else [fc2_input_scale, None]
-            )
-            inputs += [None, per_token_scale]
-        elif w4a8:  # its E8M0 scales [tokens, K / 32]
-            inputs[0] = x.view(torch.uint8)
-            inputs += [x_sf, None, None]  # uint8 [tokens, K / 32], checked above
-        from ..core import _RecordsExt
-
-        situ, inf = situ_beta is not None, float("inf")
-        rw = token_final_scales if routing_weights_before_fc2 else None
-        if rw is not None:  # GEMM1 weights its rows, the top-k sum adds them
-            inputs[2] = torch.ones_like(rw)
-        ext = _RecordsExt(
-            ActivationType.Situ if situ else activation,
-            (None, None, clamped_relu2_limit),
-            (situ_beta, situ_linear_beta or inf, inf)
-            if situ
-            else (1.0, 0.0, inf)  # GeGLU-tanh reads none of them, as on SM100
-            if activation == ActivationType.GegluTanh
-            else (swiglu_alpha, swiglu_beta, swiglu_limit),
-            rw=rw,
-            x_fmt=int(w4a8),
-            fq=int(w4a8),
-        )
-        inter = w2_weight.shape[2] * 2
-        return _records_moe(inputs, inter, gated, 8192, tactic, recipe=recipe, ext=ext)
+        return cute_dsl_fused_moe_records(locals())
     _require_cute_dsl_arch_for(x.device, native_only=True)
     if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size
@@ -2287,7 +2570,9 @@ def cute_dsl_fused_moe(
 
     if quant_mode in ("w4a8", "mxfp8"):
         _validate_mxfp_weight_dtype(quant_mode, x, w1_weight, w2_weight, swap_ab)
-        if torch.cuda.get_device_capability(x.device) == (10, 7):
+        # MXFP8 x MXFP8 runs the SM100-family kernels on SM107 as well.
+        is_sm107 = torch.cuda.get_device_capability(x.device) == (10, 7)
+        if quant_mode == "w4a8" and is_sm107:
             raise ValueError(f"quant_mode={quant_mode!r} is not supported on SM107")
     elif quant_mode == "w4a4" and x.dtype is not torch.uint8:
         raise TypeError("quant_mode='w4a4' requires packed uint8 input")
@@ -2296,7 +2581,9 @@ def cute_dsl_fused_moe(
         num_local_experts = num_experts
 
     num_tokens = token_selected_experts.size(0)
-    hidden_size = _moe_hidden_size(w2_weight, localized_weights)
+    hidden_size = _moe_hidden_size(
+        w2_weight, localized_weights, _localized_fc2_split(localized_options)
+    )
 
     if moe_output is None:
         moe_output = torch.empty(
@@ -2308,10 +2595,10 @@ def cute_dsl_fused_moe(
     tuner = AutoTuner.get()
     runners: list[CuteDslFusedMoERunner | CuteDslFusedMoEW4A16Runner]
 
-    if localized_weights is not None and quant_mode != "w4a4":
+    if localized_weights is not None and quant_mode not in ("w4a4", "mxfp8"):
         raise NotImplementedError(
-            "locality-domain localization is implemented for the W4A4 path "
-            f"only, got quant_mode={quant_mode!r}."
+            "locality-domain localization is implemented for the W4A4 and MXFP8 "
+            f"paths only, got quant_mode={quant_mode!r}."
         )
 
     if quant_mode in ("w4a4", "w4a8", "mxfp8"):
@@ -2356,6 +2643,7 @@ def cute_dsl_fused_moe(
                 localized_streams=localized_streams,
                 localized_sm_count=localized_sm_count,
                 localized_memset_stream=localized_memset_stream,
+                localized_options=localized_options,
             )
             runners = [localized_runner]
             if localized_allow_nonlocalized:

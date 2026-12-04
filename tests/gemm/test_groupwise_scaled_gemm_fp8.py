@@ -63,9 +63,9 @@ def test_fp8_blockscale_gemm(
     out_dtype,
 ):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability[0] not in [10, 11, 12]:
+    if compute_capability[0] not in [8, 10, 11, 12]:
         pytest.skip(
-            "gemm_fp8_nt_blockscaled is only supported on SM100/103/107, SM110, and SM120/121 GPUs."
+            "gemm_fp8_nt_blockscaled is only supported on SM8x, SM100/103/107, SM110, and SM120/121 GPUs."
         )
     torch.random.manual_seed(0)
     tile_size = 128
@@ -174,8 +174,8 @@ def test_fp8_groupwise_gemm(
 
 @pytest.mark.parametrize("n", [192, 200])
 def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
-    # The SM12x kernel rejects n % 128 != 0; the error must reach the caller
-    # instead of returning with `out` unwritten.
+    # The SM12x CUTLASS requirement rejects unaligned N before launch;
+    # skip_check=True reaches the kernel wrapper, which must propagate its error.
     if not torch.cuda.is_available():
         pytest.skip("gemm_fp8_nt_groupwise requires CUDA")
     if not is_sm12x_supported(torch.device("cuda")):
@@ -186,7 +186,7 @@ def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
     a_scale = torch.ones((k // 128, m), device="cuda")
     b_scale = torch.ones((k // 128, math.ceil(n / 128)), device="cuda")
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="sm120"):
+    with pytest.raises(ValueError, match="N must be a multiple of 128"):
         gemm_fp8_nt_groupwise(
             a,
             b,
@@ -197,7 +197,89 @@ def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
             out_dtype=torch.bfloat16,
             backend="cutlass",
         )
+    with pytest.raises(RuntimeError, match="sm120"):
+        gemm_fp8_nt_groupwise(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            "MN",
+            out=out,
+            out_dtype=torch.bfloat16,
+            backend="cutlass",
+            skip_check=True,
+        )
         torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    "m,n,match",
+    [
+        (32, 128, "M must be a multiple of 128"),
+        (160, 128, "M must be a multiple of 128"),
+        (128, 64, "N must be a multiple of 128"),
+        (128, 192, "N must be a multiple of 128"),
+    ],
+)
+def test_fp8_blockscale_gemm_sm12x_unsupported_shape_raises(m, n, match):
+    if not torch.cuda.is_available():
+        pytest.skip("gemm_fp8_nt_blockscaled requires CUDA")
+    device = torch.device("cuda")
+    if not is_sm12x_supported(device):
+        pytest.skip("SM12x only")
+
+    a = torch.empty((m, 256), dtype=torch.float8_e4m3fn, device=device)
+    b = torch.empty((n, 256), dtype=torch.float8_e4m3fn, device=device)
+    a_scale = torch.ones((math.ceil(m / 128), 2), device=device)
+    b_scale = torch.ones((math.ceil(n / 128), 2), device=device)
+    with pytest.raises(ValueError, match=match):
+        gemm_fp8_nt_blockscaled(a, b, a_scale, b_scale, scale_major_mode="K")
+
+
+@pytest.mark.parametrize(
+    "sm12x,m,n,granularity,error",
+    [
+        (True, 32, 128, (1, 128, 128), None),
+        (True, 128, 128, (128, 128, 128), None),
+        (True, 32, 128, (128, 128, 128), "M must be a multiple of 128"),
+        (True, 128, 192, (1, 128, 128), "N must be a multiple of 128"),
+        (True, 128, 192, (128, 128, 128), "N must be a multiple of 128"),
+        (True, 128, 128, (64, 128, 128), "SM12x CUTLASS requires scale_granularity"),
+        (True, 128, 128, (1, 64, 128), "SM12x CUTLASS requires scale_granularity"),
+        (False, 32, 192, (128, 128, 128), None),
+    ],
+)
+def test_fp8_sm12x_cutlass_alignment_requirement(
+    monkeypatch, sm12x, m, n, granularity, error
+):
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(gemm_base, "is_sm12x_supported", lambda device: sm12x)
+    m_g, n_g, k_g = granularity
+    a = torch.empty((m, 256), dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, 256), dtype=torch.float8_e4m3fn)
+    a_scale = torch.empty((math.ceil(m / m_g), 256 // k_g), dtype=torch.float32)
+    b_scale = torch.empty((math.ceil(n / n_g), 256 // k_g), dtype=torch.float32)
+    args = (a, b, a_scale, b_scale, "K")
+    kwargs = {"scale_granularity_mnk": granularity}
+    if error is None:
+        assert gemm_base._cutlass_gemm_fp8_nt_groupwise_requirement(*args, **kwargs)
+    else:
+        with pytest.raises(ValueError, match=error):
+            gemm_base._cutlass_gemm_fp8_nt_groupwise_requirement(*args, **kwargs)
+
+
+def test_fp8_sm12x_cutile_allows_unaligned_n():
+    """SM12x CUTLASS alignment rules do not block cuTile partial-N execution."""
+    from flashinfer.gemm import gemm_base
+
+    a = torch.empty((32, 256), dtype=torch.float8_e4m3fn)
+    b = torch.empty((64, 256), dtype=torch.float8_e4m3fn)
+    a_scale = torch.empty((32, 2), dtype=torch.float32)
+    b_scale = torch.empty((1, 2), dtype=torch.float32)
+    assert gemm_base._cutile_gemm_fp8_nt_groupwise_requirement(
+        a, b, a_scale, b_scale, "K", scale_granularity_mnk=(1, 128, 128)
+    )
 
 
 @pytest.mark.parametrize(
@@ -339,9 +421,9 @@ def test_fp8_groupwise_gemm_auto(m, n, k, scale_major_mode):
 @pytest.mark.parametrize("backend", ["cutlass", "cutile"])
 def test_fp8_groupwise_gemm_small_batch_size(m, n, k, scale_major_mode, backend):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability[0] != 10:
+    if compute_capability[0] not in [10, 12]:
         pytest.skip(
-            "Small-batch gemm_fp8_nt_groupwise dispatch is only relevant on SM100/103."
+            "Small-batch gemm_fp8_nt_groupwise dispatch is only relevant on SM100/103 and SM120/121."
         )
     cc = compute_capability[0] * 10 + compute_capability[1]
     if not gemm_fp8_nt_groupwise.is_backend_supported(backend, cc):
@@ -389,6 +471,143 @@ def test_fp8_groupwise_gemm_small_batch_size(m, n, k, scale_major_mode, backend)
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("m", [1, 4, 17, 31, 32, 33, 64, 65, 128, 129, 192, 193, 256])
+@pytest.mark.parametrize("n", [256, 4096, 16384])
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+def test_fp8_groupwise_gemm_sm120_tile_selection(m, n, scale_major_mode):
+    """Each SM120 tile (swap-AB 128x32, swap-AB 128x64, 128x128) matches the
+    reference and repeats bit for bit: the SM100 swap-AB path raced in its scale
+    loads in under 1% of calls (#4409)."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] != 12:
+        pytest.skip("The swap-AB tile selection is SM120/121 only.")
+    torch.random.manual_seed(0)
+    k = 1024
+    num_repeats = 1000
+    tile_size = 128
+    out_dtype = torch.bfloat16
+
+    a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
+    b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
+
+    if scale_major_mode == "K":
+        a_scale_shape = (m, k // tile_size)
+        b_scale_shape = (n // tile_size, k // tile_size)
+    else:
+        a_scale_shape = (k // tile_size, m)
+        b_scale_shape = (k // tile_size, n // tile_size)
+    a_tile_shape = (1, tile_size)
+    b_tile_shape = (tile_size, tile_size)
+
+    a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
+    b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
+
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode)
+    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
+
+    c = gemm_fp8_nt_groupwise(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        scale_major_mode,
+        out_dtype=out_dtype,
+        backend="cutlass",
+    )
+    torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
+
+    num_mismatched_repeats = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(num_repeats):
+        c_repeat = gemm_fp8_nt_groupwise(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            out_dtype=out_dtype,
+            backend="cutlass",
+        )
+        num_mismatched_repeats += (c_repeat != c).any()
+    assert num_mismatched_repeats.item() == 0
+
+
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+def test_fp8_groupwise_gemm_sm120_tile_selection_cuda_graph(scale_major_mode):
+    """m = 96 queries the device's SM count on every launch, so that query has to be legal inside
+    CUDA graph capture: a decode graph is how an inference engine reaches this kernel."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] != 12:
+        pytest.skip("The swap-AB tile selection is SM120/121 only.")
+    torch.random.manual_seed(0)
+    m, n, k = 96, 4096, 1024
+    tile_size = 128
+    out_dtype = torch.bfloat16
+
+    a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
+    b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
+
+    if scale_major_mode == "K":
+        a_scale_shape = (m, k // tile_size)
+        b_scale_shape = (n // tile_size, k // tile_size)
+    else:
+        a_scale_shape = (k // tile_size, m)
+        b_scale_shape = (k // tile_size, n // tile_size)
+    a_tile_shape = (1, tile_size)
+    b_tile_shape = (tile_size, tile_size)
+
+    a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
+    b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
+
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode)
+    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
+
+    c = gemm_fp8_nt_groupwise(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        scale_major_mode,
+        out_dtype=out_dtype,
+        backend="cutlass",
+    )
+    torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
+
+    c_graph = torch.empty((m, n), dtype=out_dtype, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # The warm-up keeps the module build and the workspace allocation off the capture.
+        gemm_fp8_nt_groupwise(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            out=c_graph,
+            backend="cutlass",
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gemm_fp8_nt_groupwise(
+                a_fp8,
+                b_fp8,
+                a_scale,
+                b_scale,
+                scale_major_mode,
+                out=c_graph,
+                backend="cutlass",
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+
+    for _ in range(2):
+        c_graph.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(c_graph, ref_c, atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("backend", ["trtllm", "cutile"])
 @pytest.mark.parametrize("m", [4, 128, 256, 512, 4096, 8192])
 @pytest.mark.parametrize("n", [128, 256, 512, 4096, 8192])
@@ -413,14 +632,14 @@ def test_fp8_groupwise_group_gemm(
         pytest.skip(
             "group_gemm_fp8_nt_groupwise has correctness issues for num_groups > 1 on SM120/121"
         )
-    if compute_capability[0] not in [10, 12]:
+    if compute_capability[0] not in [8, 10, 12]:
         pytest.skip(
             "group_gemm_fp8_nt_groupwise is only supported on SM100/103/107, and SM120/121 GPUs."
         )
     if backend == "cutile":
         # cuTile group GEMM backend (added in #3426); mirror the capability
         # guards used by test_fp8_groupwise_gemm's cuTile branch.
-        if compute_capability[0] not in [10, 11, 12]:
+        if compute_capability[0] not in [8, 10, 11, 12]:
             pytest.skip(
                 "group_gemm_fp8_nt_groupwise cuTile backend requires SM100+ GPUs."
             )
@@ -508,7 +727,7 @@ def test_fp8_groupwise_group_gemm_cutile_tma_fast_path(
     aligned, satisfying the fast path's caller contract.
     """
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability[0] not in [10, 11, 12]:
+    if compute_capability[0] not in [8, 10, 11, 12]:
         pytest.skip("group_gemm_fp8_nt_groupwise cuTile backend requires SM100+ GPUs.")
     if group_size > 1 and compute_capability[0] == 12:
         # Public-op validator raises for num_groups > 1 on SM120/121; mirror the
@@ -603,12 +822,12 @@ def test_fp8_groupwise_group_gemm_uneven_segments(
         pytest.skip(
             "group_gemm_fp8_nt_groupwise has correctness issues for num_groups > 1 on SM120/121"
         )
-    if compute_capability[0] not in [10, 12]:
+    if compute_capability[0] not in [8, 10, 12]:
         pytest.skip(
             "group_gemm_fp8_nt_groupwise is only supported on SM100/103/107, and SM120/121 GPUs."
         )
     if backend == "cutile":
-        if compute_capability[0] not in [10, 11, 12]:
+        if compute_capability[0] not in [8, 10, 11, 12]:
             pytest.skip(
                 "group_gemm_fp8_nt_groupwise cuTile backend requires SM100+ GPUs."
             )
@@ -679,9 +898,9 @@ def test_fp8_groupwise_group_deepgemm(
     out_dtype,
 ):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability[0] != 10:
+    if compute_capability[0] not in [8, 10]:
         pytest.skip(
-            "group_deepgemm_fp8_nt_groupwise is only supported on SM100, SM103, SM107 in trtllm backend."
+            "group_deepgemm_fp8_nt_groupwise is only supported on SM8x, SM100, SM103, SM107 in trtllm backend."
         )
     torch.random.manual_seed(0)
     m_per_group = m // group_size
@@ -720,9 +939,13 @@ def _assert_fp8_groupwise_group_cute_dsl(
     group_counts, n, k, use_non_default_stream=False, use_out=False
 ):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability not in [(10, 0), (10, 3), (10, 7)]:
+    if compute_capability[0] != 8 and compute_capability not in [
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ]:
         pytest.skip(
-            "The contiguous grouped CuTe-DSL kernel requires SM100, SM103 or SM107"
+            "The contiguous grouped CuTe-DSL kernel requires SM8x, SM100, SM103 or SM107"
         )
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available")
@@ -804,8 +1027,13 @@ def test_fp8_groupwise_group_cute_dsl_partial_final_m(group_counts, n, k, use_ou
 
 def _require_grouped_cute_dsl(device="cuda"):
     """Skip unsupported environments before importing the optional kernel."""
-    if get_compute_capability(torch.device(device)) not in [(10, 0), (10, 3), (10, 7)]:
-        pytest.skip("Requires SM100, SM103 or SM107")
+    compute_capability = get_compute_capability(torch.device(device))
+    if compute_capability[0] != 8 and compute_capability not in [
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ]:
+        pytest.skip("Requires SM8x, SM100, SM103 or SM107")
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available")
 
@@ -959,6 +1187,8 @@ def test_grouped_cute_dsl_requires_arch(monkeypatch):
     import flashinfer.gemm.gemm_base as gb
 
     inputs = _grouped_cute_dsl_inputs()
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     checked = []
 
     def reject(device):
@@ -1000,6 +1230,8 @@ def test_grouped_cute_dsl_graph():
 def test_grouped_cute_dsl_launch_stream(monkeypatch, k):
     """Observe the actual DSL launch stream after warming compilation."""
     inputs = _grouped_cute_dsl_inputs(k=k)
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     import flashinfer.gemm.kernels.grouped_gemm_contiguous_blackwell as mod
 
     group_gemm_fp8_nt_groupwise_contiguous(*inputs)
@@ -1032,6 +1264,8 @@ def test_grouped_cute_dsl_noncurrent_device(monkeypatch):
     """Compile and launch on the input device, preserving the caller's context."""
     if torch.cuda.device_count() < 2:
         pytest.skip("Requires two CUDA devices")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     initial = torch.cuda.current_device()
     target = (initial + 1) % torch.cuda.device_count()
     inputs = _grouped_cute_dsl_inputs(m=257, device=f"cuda:{target}")
@@ -1067,6 +1301,8 @@ def test_grouped_cute_dsl_noncurrent_device(monkeypatch):
 def test_grouped_cute_dsl_reuses_m_specializations(monkeypatch, n, k, groups, reverse):
     """Reuse aligned/tail artifacts across growth, shrinkage and singleton M."""
     _require_grouped_cute_dsl()
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     import flashinfer.gemm.kernels.grouped_gemm_contiguous_blackwell as mod
 
     monkeypatch.setattr(mod, "_COMPILED", {})
@@ -1110,6 +1346,8 @@ def test_grouped_cute_dsl_concurrent_cache_miss(monkeypatch, k):
     import threading
 
     inputs = _grouped_cute_dsl_inputs(k=k)
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     import flashinfer.gemm.kernels.grouped_gemm_contiguous_blackwell as mod
 
     producer = torch.cuda.current_stream()
@@ -1173,9 +1411,9 @@ def test_fp8_groupwise_batch_deepgemm_masked(
     backend,
 ):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability[0] != 10:
+    if compute_capability[0] not in [8, 10]:
         pytest.skip(
-            "batch_deepgemm_fp8_nt_groupwise is only supported on SM100, SM103, SM107."
+            "batch_deepgemm_fp8_nt_groupwise is only supported on SM8x, SM100, SM103, SM107."
         )
     cc = compute_capability[0] * 10 + compute_capability[1]
     if not batch_deepgemm_fp8_nt_groupwise.is_backend_supported(backend, cc):

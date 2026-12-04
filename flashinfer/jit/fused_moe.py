@@ -68,6 +68,7 @@ def _should_enable_sm90_moe_prebuilt_d_descriptor() -> bool:
         return False
 
 
+_SM90_MOE_GENERIC_MODULE = "fused_moe_90"
 _SM90_MOE_H100_PREBUILT_D_MODULE = "fused_moe_90_h100_prebuilt_d"
 
 
@@ -75,9 +76,10 @@ def _should_enable_sm90_moe_h100_prebuilt_d_descriptor() -> bool:
     """Return whether to use the H100-specific prebuilt-D JIT variant.
 
     Only the measured H100 SXM 80GB (HBM3, 132 SMs) qualifies; other H100
-    variants keep the generic module. Select the variant when its AOT artifact
-    is installed or the required JIT commands can be found; otherwise keep
-    the generic module available to AOT-only deployments.
+    variants keep the generic module. Prefer the H100 AOT artifact when it is
+    installed. An installed generic AOT module stays selected even when the
+    JIT toolchain is present. JIT this variant only when neither artifact is
+    installed and the required JIT commands can be found.
     """
     if os.environ.get("FLASHINFER_DISABLE_JIT"):
         return False
@@ -94,6 +96,10 @@ def _should_enable_sm90_moe_h100_prebuilt_d_descriptor() -> bool:
             return False
         if jit_env.get_aot_artifacts(_SM90_MOE_H100_PREBUILT_D_MODULE):
             return True
+        # jit-cache ships the generic module. Do not JIT the H100 variant on
+        # top of an installed generic artifact.
+        if jit_env.get_aot_artifacts(_SM90_MOE_GENERIC_MODULE):
+            return False
         # Ninja uses CXX (or c++) for the host sources and link step.
         cxx = shlex.split(os.environ.get("CXX", "c++"))
         if not cxx or shutil.which(cxx[0]) is None:
@@ -215,7 +221,8 @@ def gen_cutlass_fused_moe_sm90_module(
     """Generate the SM90 cutlass fused MoE JitSpec.
 
     With ``enable_prebuilt_d`` (the default), an H20 (which takes precedence)
-    or a measured H100 SXM selects its prebuilt-D module variant; every other
+    or a measured H100 SXM selects its prebuilt-D module variant. An H100 whose
+    generic AOT module is already installed keeps that module. Every other
     device gets the generic module. ``False`` always returns the generic module,
     so AOT builds do not depend on the build host's GPU.
     """
@@ -254,13 +261,18 @@ def gen_cutlass_fused_moe_sm89_module(use_fast_build: bool = False) -> JitSpec:
 
 
 def gen_w4a16_moe_sm80_module(
-    recipe=None, exact: bool = False, act: Optional[int] = None, f16: bool = False
+    recipe=None,
+    exact: bool = False,
+    act: Optional[int] = None,
+    f16: bool = False,
+    out: Optional[str] = None,
 ) -> JitSpec:
     """NVFP4 MoE records kernels (BF16, or FP16 if ``f16``, or NVFP4 activations): sm_80 code for SM80 to SM89,
     plus sm_87 for SM87, and sm_90 for SM90. The NVFP4 activation quantizer runs in software (FLASHINFER_FP4_SW_CVT),
     with the 4over6 ``recipe`` (an ``NVFP44Over6Config``) and without fast math if ``exact``
     (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH), a module each; with ``act`` (an
-    ``ActivationType``) the GEMMs' epilogue extensions for that activation."""
+    ``ActivationType``) the GEMMs' epilogue extensions for that activation. ``out`` ("f16" or
+    "f32"): a BF16 module whose GEMM2 (alone: no finalize, no row scales) writes FP16 or FP32."""
     from ..quantization.nvfp4_quantization_utils import nvfp4_4over6_cache_key
 
     archs = current_compilation_context.TARGET_CUDA_ARCHS
@@ -282,6 +294,10 @@ def gen_w4a16_moe_sm80_module(
         defines, name = defines + f" RECORDS_ACT={int(act)}", name + f"_act{int(act)}"
     if f16:
         defines, name = defines + " RECORDS_F16", name + "_f16"
+    if out is not None:
+        if f16 or out not in ("f16", "f32"):
+            raise ValueError(f"out={out!r}: 'f16' or 'f32', a BF16 module's")
+        defines, name = defines + f" RECORDS_OUT_{out.upper()}", name + f"_out_{out}"
     nv_internal = jit_env.FLASHINFER_CSRC_DIR / "nv_internal"
     return gen_jit_spec(
         name,
@@ -853,4 +869,25 @@ def gen_alphamoe_nvfp4_sm100_module() -> JitSpec:
         ],
         extra_cuda_cflags=_alphamoe_nvfp4_sm100_nvcc_flags(),
         extra_include_paths=[jit_env.FLASHINFER_CSRC_DIR],
+    )
+
+
+def gen_w4a16_mxfp4_latent_moe_sm90_module() -> JitSpec:
+    """SM90 W4A16 latent-MoE routed-expert block (mxfp4-g32 weights, bf16
+    activations), fixed geometry E_local=56 / top_k=16 / L=3584 / I=3072.
+
+    Built lazily, and only when the guard in
+    flashinfer/fused_moe/w4a16_mxfp4_moe.py admits a call; no existing
+    module is affected.  ``--ftz=false`` is part of the kernel's numeric
+    contract (the ue8m0 scale decode keeps the zero-exponent case normal),
+    so it is pinned after the default fast-math flag.
+    """
+    return gen_jit_spec(
+        "fused_moe_w4a16_mxfp4_latent_sm90",
+        [
+            jit_env.FLASHINFER_CSRC_DIR / "fused_moe_w4a16_mxfp4_latent_sm90.cu",
+            jit_env.FLASHINFER_CSRC_DIR
+            / "flashinfer_fused_moe_w4a16_mxfp4_latent_sm90_binding.cu",
+        ],
+        extra_cuda_cflags=sm90a_nvcc_flags + ["-O3", "--ftz=false", "-lineinfo"],
     )

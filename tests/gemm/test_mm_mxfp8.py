@@ -25,6 +25,9 @@ _MIN_COS_SIM = 0.98
 
 def test_mm_mxfp8_auto_retunes_when_cudnn_becomes_eligible(monkeypatch):
     # Exercise the real SM120 backend filters with CPU tensors and fake runners.
+    # Operand residency is tested separately; this test isolates autotuner caching.
+    monkeypatch.setattr(gemm_base, "_check_mm_mxfp8_tensor_devices", lambda *args: None)
+
     def capability(device):
         return 12, 0
 
@@ -770,6 +773,8 @@ def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
 def test_mm_mxfp8_cute_dsl_stale_split_k_tactic_falls_back():
     """A low-M cached tactic must not fail when reused for a larger M."""
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
 
     m, n, k = 64, 256, 2048
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -814,6 +819,8 @@ def test_mm_mxfp8_cute_dsl_stale_narrow_tile_tactic_falls_back(m, tile_n):
     a larger runtime M used to fault with cudaErrorMisalignedAddress.
     """
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
 
     n, k = 256, 2048
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
