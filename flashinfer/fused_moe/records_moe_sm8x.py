@@ -38,7 +38,7 @@ from ..tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
     RoutingMethodType,
 )
-from ..utils import device_support_pdl
+from ..utils import device_support_pdl, get_compute_capability
 from dataclasses import dataclass, replace
 from typing import Any, List, Optional, Sequence, Tuple
 from .core import (
@@ -989,10 +989,13 @@ def _trtllm_fp4_block_scale_records(a):
             "routing_logits must be [num_tokens, num_experts], routing_bias BF16 or FP32 "
             "[num_experts]."
         )
+    # SM90 runs the SM100 tuples on the native weights (sm90.driver), with the ids.
+    sm90 = get_compute_capability(hidden_states.device)[0] == 9
     # Records look each slot's expert up as they route, unless the ids are replayed,
     # local to an EP rank (fewer local experts than routed) or returned unfinalized.
     gather = (
-        routing_replay_out is not None
+        sm90
+        or routing_replay_out is not None
         or local_expert_offset
         or local_num_experts != routing_logits.shape[1]
         or not do_finalize
@@ -1001,7 +1004,12 @@ def _trtllm_fp4_block_scale_records(a):
         routing_logits, routing_bias, routing_method_type, top_k, n_group, topk_group,
         routed_scaling_factor, norm_topk_prob, enable_pdl, _nfse, bool(gather),
     )  # fmt: skip
-    res = _trtllm_fp4_records_moe(a, ids, weights, *slot_experts)
+    if sm90:
+        from .sm90.driver import trtllm_fp4_sm90_moe
+
+        res = trtllm_fp4_sm90_moe(a, ids, weights)
+    else:
+        res = _trtllm_fp4_records_moe(a, ids, weights, *slot_experts)
     if routing_replay_out is not None:  # a call that runs
         routing_replay_out[: ids.shape[0]].copy_(ids[:, :top_k])
     return res
@@ -1033,4 +1041,9 @@ def _trtllm_fp4_block_scale_routed_records(a):
         shared = (shared + num_experts).to(ids.dtype).expand(ids.shape[0], -1)
         ids = torch.cat((ids, shared), 1)
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
+    if get_compute_capability(hidden_states.device)[0] == 9:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver).
+        from .sm90.driver import trtllm_fp4_sm90_moe
+
+        return trtllm_fp4_sm90_moe(a, ids, weights)
     return _trtllm_fp4_records_moe(a, ids, weights)

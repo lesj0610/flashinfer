@@ -65,6 +65,7 @@ from tests.moe.utils import (
     fp8_per_tensor_global_scale,
     fp8_per_tensor_requant_hook,
     powlu_ref,
+    sm90_fp4_moe_runs,
 )
 from flashinfer.utils import (
     get_compute_capability,
@@ -123,8 +124,10 @@ def test_cutlass_bf16_config_architectures_and_registration():
         assert CutlassMxfp8Mxfp4Config.supported(arch)
     for arch in (100, 103, 107):
         assert CutlassMxfp8Config.supported(arch)
+    # SM90 runs the 4over6 tuples (flashinfer.fused_moe.sm90); the runner rejects the rest.
+    assert CutlassNvfp4Config.supported(90)
+    assert not CutlassMxfp8Mxfp4Config.supported(90)
     assert not CutlassW4A16Config.supported(100)
-    assert not CutlassNvfp4Config.supported(90)
     assert not CutlassFp8BlockConfig.supported(100)
     assert not CutlassMxfp8Config.supported(90)
     assert not CutlassMxfp8Config.supported(110)
@@ -2574,9 +2577,35 @@ cutlass_nvfp4_required = pytest.mark.skipif(
 )
 
 
+def _is_sm90_cutlass_nvfp4_supported() -> bool:
+    """SM90 runs per-tensor NVFP4 x NVFP4 (flashinfer.fused_moe.sm90)."""
+    return (
+        torch.cuda.is_available()
+        and is_sm90a_supported(torch.device("cuda"))
+        and CutlassNvfp4Config.supported(90)
+        and sm90_fp4_moe_runs(
+            "cutlass",
+            per_token=False,
+            activation_type=SwiGLU().type,
+        )
+    )
+
+
+cutlass_nvfp4_or_sm90_required = pytest.mark.skipif(
+    not _is_cutlass_nvfp4_runtime_supported()
+    and not _is_sm90_cutlass_nvfp4_supported(),
+    reason="requires SM8x/SM90/SM100/SM110/SM12x CUTLASS NVFP4 GPU and CUDA toolkit",
+)
+
+
 def _flat_cutlass_has_sm100_abi() -> bool:
     # Below SM100 the flat CUTLASS API runs FP4 on records and has no MXFP8 kernel.
     return get_compute_capability(torch.device("cuda"))[0] >= 10
+
+
+def _flat_cutlass_nvfp4_runs() -> bool:
+    # The flat API's NVFP4 runs on records below SM90 and on sm90.driver on SM90.
+    return get_compute_capability(torch.device("cuda"))[0] >= 9
 
 
 def _make_nvfp4_case(num_tokens: int = 16, activation=None):
@@ -2717,7 +2746,7 @@ def _nvfp4_requant_hook(device):
     return hook
 
 
-@cutlass_nvfp4_required
+@cutlass_nvfp4_or_sm90_required
 @pytest.mark.parametrize("activation", _CUTLASS_ACTIVATIONS)
 def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     config, act, weights, view = _make_nvfp4_case(activation=activation)
@@ -2734,14 +2763,15 @@ def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
 
     actual = layer(act, weights)
     flat = None
-    if _flat_cutlass_has_sm100_abi():
+    if _flat_cutlass_nvfp4_runs():
         flat = _run_flat_cutlass_independently(
             CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config
         )
     expected = _nvfp4_quantized_reference(act, view, activation)
 
     assert layer.winner_backend == "cutlass_nvfp4"
-    assert runner._workspace is not None
+    # SM90 allocates its own workspace per call.
+    assert runner._workspace is not None or runner._device_arch == 90
     if flat is not None:
         torch.testing.assert_close(actual, flat, rtol=0, atol=0)
     assert torch.isfinite(actual).all(), "CUTLASS NVFP4 produced non-finite output"
@@ -2756,7 +2786,7 @@ def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     _assert_numerically_close(actual, expected, rtol=ref_rtol, atol=ref_atol)
 
 
-@cutlass_nvfp4_required
+@cutlass_nvfp4_or_sm90_required
 @pytest.mark.parametrize(
     "recipe",
     [
