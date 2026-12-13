@@ -291,7 +291,13 @@ struct GemmArgs {
   // Last, so that no other member and no later kernel parameter (the tensor maps) moves.
   CrossN cross;
 };
+// W4A16 modules carry EpiArgs::w4a16_c / w4a16_flags (24 bytes more), so their tensor maps start at
+// the next 64-byte boundary.
+#if defined(FP4_SM90_W4A16)
+static_assert(sizeof(GemmArgs) <= 384, "GemmArgs must keep the offset of the kernels' tensor maps");
+#else
 static_assert(sizeof(GemmArgs) <= 320, "GemmArgs must keep the offset of the kernels' tensor maps");
+#endif
 
 // Routing sort, tile list, activation quantization / dequantization (K1 prep.cuh).
 // Dense: topk_ids == null, top_k == 1, one expert.
