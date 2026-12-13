@@ -22,10 +22,10 @@
 // of a wgmma fragment are the gate / up pair of the same output column.
 //
 // Stage A layout (kernel rows r in [0, CTA_M) of the tile starting at kernel row m0):
-//   codes  CTA_M rows x 64 bytes (K 128), 128-byte swizzle (TMA CU_TENSOR_MAP_SWIZZLE_128B):
-//          16-byte chunk j of tile row rho sits at (rho >> 1) * 128 + ((((rho & 1) << 2) | j) ^
-//          ((rho >> 1) & 7)) << 4. Tile row rho = a_smem_row(r) is the TMA fill order (TRTLLM rows
-//          are loaded in logical order through a 5D view of the row permutation).
+//   codes  CTA_M rows x 64 bytes (K 128), 64-byte swizzle (TMA CU_TENSOR_MAP_SWIZZLE_64B, box
+//          inner = swizzle span): 16-byte chunk j of tile row rho sits at rho * 64 +
+//          ((j ^ ((rho >> 1) & 3)) << 4). Tile row rho = a_smem_row(r) is the TMA fill order
+//          (TRTLLM rows are loaded in logical order through a 5D view of the row permutation).
 //   scales CTA_M * 8 bytes. Row r's scales of this K tile at r * 8 (E4M3: 8 bytes, UE8M0: 4).
 //   (n2)   the producer re-stages the above into 64-row blocks of 4608 bytes (blocked layout):
 //          [0, 4096) codes: warp w at w * 1024, plane p at + p * 512, lane l at + l * 16, word i
@@ -183,6 +183,16 @@ FP4_SM90_HD bool a_code_load_is_tma(ACodeLoad m) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Smem layout of the A codes of a stage: 64-byte rows, CU_TENSOR_MAP_SWIZZLE_64B. A 64-byte-inner
+// box under SWIZZLE_128B lands with a 128-byte row pitch, so the box inner is the 64-byte swizzle
+// span instead. Every producer (TMA, cp.async) and consumer goes through a_code_row_base /
+// a_code_row_xor, so the layout lives in one place.
+// ---------------------------------------------------------------------------------------------
+// Byte offset of the (swizzle-free) base of tile row rho, and the XOR term of its chunk index.
+FP4_SM90_HD uint32_t a_code_row_base(int rho) { return uint32_t(rho) * 64u; }
+FP4_SM90_HD uint32_t a_code_row_xor(int rho) { return uint32_t((rho >> 1) & 3); }
+
+// ---------------------------------------------------------------------------------------------
 // Stage A layout
 // ---------------------------------------------------------------------------------------------
 template <class Cfg>
@@ -198,10 +208,9 @@ struct ASmem {
   static_assert(kNativeBytes % 1024 == 0 && kBytes % 1024 == 0, "stage A keeps 1024-byte steps");
 };
 
-// Byte offset of 16-byte chunk j of tile row rho (128-byte swizzle, tile base 1024-aligned).
+// Byte offset of 16-byte chunk j (0..3) of tile row rho (tile base 1024-aligned).
 FP4_SM90_HD uint32_t a_code_chunk(int rho, int j) {
-  return uint32_t(rho >> 1) * 128u +
-         ((uint32_t(((rho & 1) << 2) | j) ^ uint32_t((rho >> 1) & 7)) << 4);
+  return a_code_row_base(rho) + ((a_code_row_xor(rho) ^ uint32_t(j)) << 4);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -331,10 +340,10 @@ __device__ __forceinline__ AFragRows a_frag_init(Pair pair, int pair_g, int blk,
   } else {
     const int rho0 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r0);
     const int rho1 = a_smem_row(pair, pair_g, kGated, Cfg::kCtaM, r1);
-    f.c0 = uint32_t(rho0 >> 1) * 128u;
-    f.c1 = uint32_t(rho1 >> 1) * 128u;
-    f.x0 = uint32_t(((rho0 & 1) << 2) ^ ((rho0 >> 1) & 7));
-    f.x1 = uint32_t(((rho1 & 1) << 2) ^ ((rho1 >> 1) & 7));
+    f.c0 = a_code_row_base(rho0);
+    f.c1 = a_code_row_base(rho1);
+    f.x0 = a_code_row_xor(rho0);
+    f.x1 = a_code_row_xor(rho1);
     f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + r0 * 8);
     f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + r1 * 8);
   }
@@ -454,7 +463,7 @@ inline void encode_a_map(CUtensorMap* map, const void* base, uint32_t rank, cons
   const cuuint32_t elem[5] = {1, 1, 1, 1, 1};
   const CUresult r = fp4_sm90_encode_tiled()(
       map, CU_TENSOR_MAP_DATA_TYPE_UINT8, rank, const_cast<void*>(base), dims, strides, box, elem,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TVM_FFI_CHECK(r == CUDA_SUCCESS, RuntimeError)
       << "cuTensorMapEncodeTiled failed for the SM90 FP4 " << what << " map, CUresult "
