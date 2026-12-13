@@ -267,7 +267,9 @@ def _run(
         if not a.is_contiguous() or not a_sf.is_contiguous():
             raise ValueError("FP4 activation codes and block scales must be contiguous")
         k = a.shape[1] * 2
-        f16 = False
+        # NVFP4 weights: the restored values (code x E4M3 scale, exact in FP16) enter the FP16
+        # tensor core; MXFP4 weights keep BF16 (E8M0 scales overflow FP16)
+        f16 = not block_mx
         if block_mx:  # MXFP4 activations of an MXFP4 weight, restored by prep
             if a_layout != "128x4":
                 raise ValueError("MXFP4 scales are 128x4-swizzled")
@@ -297,7 +299,7 @@ def _run(
     alpha_s, tok = _alpha_args(alpha, m, a.device)
     # raw: both operands enter the tensor core as FP4 codes placed into FP16 bits (NVFP4 weights)
     # or as e4m3 bytes (MXFP4 weights, BF16 module type slot unused)
-    module = get_fp4_dense_sm90_module(f16 or (raw and not block_mx), w.a_fmt, raw)
+    module = get_fp4_dense_sm90_module(f16, w.a_fmt, raw)
     cta_m, n, stages = tactic
     workspace = torch.empty(
         module.fp4_dense_sm90_workspace_bytes(m, k, int(x_fmt), n),
@@ -341,8 +343,9 @@ def sm90_fp4_dense(
     ----------
     a: torch.Tensor
         BF16/FP16 activations ``[M, K]`` (W4A16: the GEMM reads them directly), or FP4
-        activations: uint8 codes ``[M, K / 2]`` (W4A4: restored to exact BF16 values by the
-        prep kernel; NVFP4 for NVFP4 weights, MXFP4 for MXFP4 weights).
+        activations: uint8 codes ``[M, K / 2]`` (W4A4: restored to exact values by the prep
+        kernel, FP16 for NVFP4 weights and BF16 for MXFP4 weights; NVFP4 for NVFP4 weights,
+        MXFP4 for MXFP4 weights).
     a_sf: Optional[torch.Tensor]
         Block scales of FP4 activations in ``a_layout``, None for 16-bit ``a``.
     w: Sm90WeightView
@@ -436,7 +439,7 @@ class Sm90Fp4DenseRunner(TunableRunner):
         return list(
             _module_tactics(
                 a.dtype == torch.float16
-                or (self.raw and w.a_fmt != AFmt.MXFP4_SWZ128X4),
+                or (a.dtype == torch.uint8 and w.a_fmt != AFmt.MXFP4_SWZ128X4),
                 w.a_fmt,
                 self.a_path,
                 self.raw,
