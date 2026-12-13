@@ -21,7 +21,7 @@
 //   j2 -> a[1] (row g + 8, k 2q, 2q+1)      j3 -> a[3] (row g + 8, k 2q+8, 2q+9)
 // Scale pair: low byte = scale of row g, high byte = scale of row g + 8.
 //
-// Scale contract (T1 reference, plan F2 / G7 / G8):
+// Scale contract (FlashInfer reference):
 //   E4M3   0x00-0x7E as float8_e4m3fn, 0x7F NaN; 0x80-0xFF signed like the FI reference
 //          (0x80 = -0.0, 0xFF NaN). The sign never leaks into the exponent.
 //   UE8M0  1-254 = 2^(e-127), 0 = 2^-127, 255 = NaN. Exact for every e (no exponent-field add).
@@ -154,7 +154,47 @@ __device__ __forceinline__ float place_f32(uint32_t n) {
   return __uint_as_float(((n & 8u) << 28) | ((n & 7u) << 22));
 }
 
+// FP16 -> FP32 of one 16-bit half (exact).
+__device__ __forceinline__ float f16_to_f32(uint32_t h) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(uint16_t(h)));
+  return f;
+}
+
+// Four E4M3 bytes -> four FP32 values (exact; sign and NaN kept). A scale byte is metadata: the
+// decode widens the scale to the FP32 domain of the post-MMA accumulation, it restores no operand.
+__device__ __forceinline__ void e4m3x4_to_f32(uint32_t w, float (&f)[4]) {
+  const uint32_t lo = cvt_e4m3x2_f16x2(w & 0xFFFFu);
+  const uint32_t hi = cvt_e4m3x2_f16x2(w >> 16);
+  f[0] = f16_to_f32(lo);
+  f[1] = f16_to_f32(lo >> 16);
+  f[2] = f16_to_f32(hi);
+  f[3] = f16_to_f32(hi >> 16);
+}
+
 }  // namespace dq
+
+// Raw-code A operand of one k16 step (Cfg::kRaw): the nibbles are placed into FP16 as they are
+// (E2M1 * 2^-14, exact, e = 0 lands on the subnormal); no scale is applied. The scales are applied
+// to the FP32 partial of the step instead. Register order as apply_pair.
+__device__ __forceinline__ void dq_raw(uint32_t w8, uint32_t (&a)[4]) {
+  a[0] = dq::place2<true>(w8 << 12);
+  a[2] = dq::place2<true>(w8 << 8);
+  a[1] = dq::place2<true>(w8 << 4);
+  a[3] = dq::place2<true>(w8);
+}
+
+// Raw e4m3 A operand of one k32 step (Cfg::kQ8): the FP4 codes embedded into e4m3 as they are,
+// (s << 7) | ((nib & 7) << 2) = E2M1 * 2^-6 (exact for all 16 codes), no conversion instruction
+// and no scale. w is the 4-byte word q of a 16-byte weight chunk: byte i holds the K values
+// 8 q + 2 i (low nibble) and 8 q + 2 i + 1 (high nibble); the low nibbles become the bytes of
+// the a0 / a1 registers (slots 4 q + i), the high nibbles those of a2 / a3 (slots 16 + 4 q + i).
+__device__ __forceinline__ uint32_t dq_raw8_lo(uint32_t w) {
+  return ((w << 2) & 0x1C1C1C1Cu) | ((w << 4) & 0x80808080u);
+}
+__device__ __forceinline__ uint32_t dq_raw8_hi(uint32_t w) {
+  return ((w >> 2) & 0x1C1C1C1Cu) | (w & 0x80808080u);
+}
 
 // log2 of the factor the GEMM applies to its accumulators for each dequantization variant.
 template <SfKind K, bool F16, int DQ>

@@ -56,6 +56,8 @@ class XFmt(IntEnum):
     NVFP4_LINEAR = 2
     NVFP4_SWZ128X4 = 3
     MXFP4_SWZ128X4 = 4
+    #: e4m3 bytes [T, K] with UE8M0 scales per 32 (128x4-swizzled): the raw MXFP4-weight path only
+    MXFP8_SWZ128X4 = 5
 
 
 class Fq(IntEnum):

@@ -27,7 +27,7 @@
 //          ((rho >> 1) & 7)) << 4. Tile row rho = a_smem_row(r) is the TMA fill order (TRTLLM rows
 //          are loaded in logical order through a 5D view of the row permutation).
 //   scales CTA_M * 8 bytes. Row r's scales of this K tile at r * 8 (E4M3: 8 bytes, UE8M0: 4).
-//   (n2)   the producer re-stages the above into 64-row blocks of 4608 bytes (plan 3-3 layout):
+//   (n2)   the producer re-stages the above into 64-row blocks of 4608 bytes (blocked layout):
 //          [0, 4096) codes: warp w at w * 1024, plane p at + p * 512, lane l at + l * 16, word i
 //          = W8 of k16 step 4p + i; [4096, 4608) scales: warp w at + w * 128, group g at + g * 16,
 //          bytes 2s / 2s + 1 = scale of rows g / g + 8 for k16 step s (UE8M0: 32-block s).

@@ -54,8 +54,12 @@ template <class Cfg>
 struct SmemPlan {
   static constexpr bool kN2 = Cfg::kAPath == APath::kN2;
   static constexpr int kBOff = ASmem<Cfg>::kBytes;
-  static constexpr int kBBytes = Cfg::kN * 256;
-  static constexpr int kStageBytes = (kBOff + kBBytes + 1023) / 1024 * 1024;
+  static constexpr int kBBytes = Cfg::kN * (Cfg::kQ8 ? 128 : 256);
+  // Cfg::kRaw: the compact activation scales of the K tile (b_sa_byte layout, Cfg::kQ8:
+  // b_sa_byte8) follow B.
+  static constexpr int kSaOff = kBOff + kBBytes;
+  static constexpr int kSaBytes = Cfg::kQ8 ? Cfg::kN * 9 : (Cfg::kRaw ? Cfg::kN * 8 : 0);
+  static constexpr int kStageBytes = (kBOff + kBBytes + kSaBytes + 1023) / 1024 * 1024;
   static constexpr int kStagingOff = Cfg::kStages * kStageBytes;
   static constexpr int kBarsPerStage = kN2 ? 3 : 2;
   static constexpr int kBarBytes = Cfg::kStages * kBarsPerStage * 8;
@@ -69,7 +73,11 @@ struct SmemPlan {
 // and barrier bytes) fits kSmemLimit; 0 when none fits.
 template <class C>
 struct EpiCfg : C {
-  static constexpr float kAccScale = float(1u << dq_fold_log2_fmt<C::kAFmt, C::kF16, 0>());
+  // Raw path: the partials hold products of two FP16-embedded codes, E2M1 * E2M1 * 2^-28. Q8: the
+  // accumulators hold the values (the scales are applied as exact powers of two per k32 step).
+  static constexpr float kAccScale =
+      C::kQ8 ? 1.f
+             : (C::kRaw ? float(1u << 28) : float(1u << dq_fold_log2_fmt<C::kAFmt, C::kF16, 0>()));
   static constexpr int pick_staging_n() {
     constexpr int kWgCols = epi_gated(C::kEpi) ? C::kCtaM / 4 : C::kCtaM / 2;
     for (int nc = 32; nc >= 8; nc /= 2) {
@@ -186,7 +194,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
   const bool a_halves = cmode == ACodeLoad::kTmaHalves;
   const bool b_bulk = g.b.tiled != 0;
   const uint32_t tx =
-      (a_tma ? uint32_t(Cfg::kCtaM * 64) : 0u) + (b_bulk ? uint32_t(P::kBBytes) : 0u);
+      (a_tma ? uint32_t(Cfg::kCtaM * 64) : 0u) + (b_bulk ? uint32_t(P::kBBytes + P::kSaBytes) : 0u);
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + 127) / 128;
   const int b_k_tiles = (g.b.k + 127) / 128;
@@ -215,8 +223,14 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
         if (a_tma) a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
         if (b_bulk) {
           const uint8_t* src = static_cast<const uint8_t*>(g.b.x) +
-                               b_tile_byte(ti.t, b_k_tiles, kt, 0, Cfg::kN, 0, 0);
+                               (Cfg::kQ8 ? b_tile_byte8(ti.t, b_k_tiles, kt, Cfg::kN, 0, 0)
+                                         : b_tile_byte(ti.t, b_k_tiles, kt, 0, Cfg::kN, 0, 0));
           ptx::bulk_g2s(st + uint32_t(P::kBOff), src, uint32_t(P::kBBytes), full);
+          if constexpr (Cfg::kRaw) {
+            ptx::bulk_g2s(st + uint32_t(P::kSaOff),
+                          g.b.sa + (int64_t(ti.t) * b_k_tiles + kt) * P::kSaBytes,
+                          uint32_t(P::kSaBytes), full);
+          }
         }
       }
       if (!a_tma) a_codes_cp_async<Cfg>(g.a, st, ti.e, ti.m0, kt, tid);
@@ -253,8 +267,8 @@ __device__ __forceinline__ void producer_loop(const GemmArgs& g, const CUtensorM
 // Consumer
 // ---------------------------------------------------------------------------------------------
 template <class Cfg>
-__device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, const Bars& bars,
-                                              int wg, int warp, int lane) {
+__device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t smem,
+                                                  const Bars& bars, int wg, int warp, int lane) {
   using P = SmemPlan<Cfg>;
   using Epi = Epilogue<EpiCfg<Cfg>>;
   constexpr AFmt kF = Cfg::kAFmt;
@@ -353,6 +367,414 @@ __device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, 
       ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
     }
     Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw-code consumer (Cfg::kRaw)
+// ---------------------------------------------------------------------------------------------
+// Per k16 step: A = the FP4 codes of the weights placed into FP16 (no scale), B = the FP4 codes of
+// the tokens as FP16 (prep), wgmma with scale-d 0 gives the independent partial P of the step, and
+//   acc[row, token] += P[row, token] * (sw[row, step] * sa[token, step])      (FFMA, FP32)
+// with sw / sa the E4M3 scale bytes of the weight row and the token, widened to FP32. The
+// accumulators carry value * 2^-28 (EpiCfg::kAccScale). The A operand of step s + 1 and the scale
+// decode of step s are prepared while the wgmma of step s runs; wait_group 0 retires every step, so
+// a stage is released at the end of its K tile.
+template <class Cfg>
+__device__ __forceinline__ void consumer_loop_raw(const GemmArgs& g, uint32_t smem,
+                                                  const Bars& bars, int wg, int warp, int lane) {
+  using P = SmemPlan<Cfg>;
+  using Epi = Epilogue<EpiCfg<Cfg>>;
+  constexpr AFmt kF = Cfg::kAFmt;
+  constexpr int kN = Cfg::kN;
+  constexpr int kM64 = Cfg::kM64PerWarpGroup;
+  constexpr int kAcc = Cfg::kAccPerThread;
+  using Mma = ptx::WgmmaRS<kN, true>;
+  static_assert(Cfg::kRaw && sf_kind(kF) == SfKind::kE4M3, "raw consumer: NVFP4 weights");
+
+  AFragRows fr[kM64];
+#pragma unroll
+  for (int mi = 0; mi < kM64; ++mi) {
+    fr[mi] = a_frag_init<Cfg>(g.a.pair, g.a.pair_g, wg * kM64 + mi, warp, lane);
+  }
+  const uint32_t selq = sel_q(lane & 3);
+  const uint32_t staging = smem + uint32_t(P::kStagingOff);
+  const uint32_t sa_lane = uint32_t(P::kSaOff + (lane & 3) * (kN / 4));
+  const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
+  const int k_tiles = (g.a.k + 127) / 128;
+  const int total = sched_n_tiles(g.sched) * m_tiles;
+
+  float acc[kAcc];
+  float part[kAcc];
+  uint32_t areg[2][kM64][4];
+#pragma unroll
+  for (int i = 0; i < kAcc; ++i) part[i] = 0.f;
+  ptx::fence_operands(part);
+  int it = 0;
+#pragma unroll 1
+  for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+    const TileInfo ti = tile_info<Cfg>(g, tile, m_tiles);
+#pragma unroll
+    for (int i = 0; i < kAcc; ++i) acc[i] = 0.f;
+    ptx::fence_operands(acc);
+#pragma unroll 1
+    for (int kt = 0; kt < k_tiles; ++kt, ++it) {
+      const int s_stage = it % Cfg::kStages;
+      const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
+      const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
+      ptx::mbar_wait(bars.full + 8u * s_stage, ph);
+      if constexpr (P::kN2) ptx::mbar_wait(bars.full2 + 8u * s_stage, ph);
+      ptx::fence_proxy_async_smem();
+      const uint32_t b_st = st + uint32_t(P::kBOff);
+
+      uint32_t sf[kM64][4];
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi]);
+
+      uint4 cw[kM64][2];
+      uint4 ch[2][kM64][2];
+      if constexpr (P::kN2) {
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) {
+          cw[mi][0] = ptx::lds128(st + fr[mi].c0);
+          cw[mi][1] = ptx::lds128(st + fr[mi].c1);
+        }
+      } else {
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+      }
+
+      // A registers of step S (raw codes of the 8 nibbles of this thread).
+      auto make_a = [&](auto step) {
+        constexpr int S = decltype(step)::value;
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) {
+          uint32_t w8;
+          if constexpr (P::kN2) {
+            w8 = u4_word(cw[mi][S >> 2], S & 3);
+          } else {
+            w8 = w8_from_rows(ch[(S >> 1) & 1][mi][0], ch[(S >> 1) & 1][mi][1], (S & 1) * 2, selq);
+          }
+          dq_raw(w8, areg[S & 1][mi]);
+        }
+      };
+
+      static_for<0, 8>([&](auto step) {
+        constexpr int s = decltype(step)::value;
+        if constexpr (s == 0) make_a(step);
+        if constexpr (!P::kN2 && (s & 1) == 0 && s < 6) {
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            a_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
+                         ch[((s >> 1) + 1) & 1][mi][1]);
+          }
+        }
+        const uint64_t desc = ptx::b_desc<kN>(b_st, s);
+        ptx::wgmma_fence();
+        Mma::template run<0, kAcc, 0>(part, areg[s & 1][0], desc);
+        if constexpr (kM64 == 2) {
+          Mma::template run<kN / 2, kAcc, 0>(part, areg[s & 1][kM64 - 1], desc);
+        }
+        ptx::wgmma_commit();
+        if constexpr (s < 7) make_a(std::integral_constant<int, s + 1>{});
+
+        // Scales of the step, widened to FP32 while the wgmma runs.
+        float sw[kM64][2];
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) {
+          const uint32_t z = dq::cvt_e4m3x2_f16x2(sf_pair<kF>(sf[mi], s));
+          sw[mi][0] = dq::f16_to_f32(z);
+          sw[mi][1] = dq::f16_to_f32(z >> 16);
+        }
+        uint32_t saw[kN / 16];
+        const uint32_t sa_addr = st + sa_lane + uint32_t(s * kN);
+        if constexpr (kN == 16) {
+          saw[0] = ptx::lds32(sa_addr);
+        } else if constexpr (kN == 32) {
+          const uint2 v = ptx::lds64(sa_addr);
+          saw[0] = v.x;
+          saw[1] = v.y;
+        } else {
+#pragma unroll
+          for (int c = 0; c < kN / 64; ++c) {
+            const uint4 v = ptx::lds128(sa_addr + uint32_t(16 * c));
+            saw[4 * c + 0] = v.x;
+            saw[4 * c + 1] = v.y;
+            saw[4 * c + 2] = v.z;
+            saw[4 * c + 3] = v.w;
+          }
+        }
+        float sa[kN / 4];
+#pragma unroll
+        for (int w = 0; w < kN / 16; ++w) {
+          float f[4];
+          dq::e4m3x4_to_f32(saw[w], f);
+#pragma unroll
+          for (int c = 0; c < 4; ++c) sa[4 * w + c] = f[c];
+        }
+
+        ptx::wgmma_wait<0>();
+        ptx::fence_operands(part);
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) {
+#pragma unroll
+          for (int i = 0; i < kN / 8; ++i) {
+#pragma unroll
+            for (int jr = 0; jr < 2; ++jr) {
+#pragma unroll
+              for (int jc = 0; jc < 2; ++jc) {
+                const int o = mi * (kN / 2) + 4 * i + 2 * jr + jc;
+                acc[o] = __fmaf_rn(part[o], __fmul_rn(sw[mi][jr], sa[2 * i + jc]), acc[o]);
+              }
+            }
+          }
+        }
+      });
+      // Every wgmma of this stage has retired (wait_group 0 per step) and its scales are in
+      // registers; the wait is .sync.aligned but the shared reads are plain, so fence the warp.
+      __syncwarp();
+      if (lane == 0) ptx::mbar_arrive(bars.empty + 8u * s_stage);
+    }
+    Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Q8 consumer (Cfg::kQ8): MXFP4 weights x {MXFP8, MXFP4} activations, e4m3 wgmma m64nNk32
+// ---------------------------------------------------------------------------------------------
+// Per k32 step: A = the weight codes embedded into e4m3 as they are (E2M1 * 2^-6, no scale), B =
+// the activation e4m3 bytes of prep (MXFP8 unchanged, MXFP4 embedded the same way), wgmma with
+// scale-d 0 gives the independent partial P of the step. With e_w, e_a the UE8M0 bytes of the
+// weight row and the token and c = BSrc::q8_c the step contributes P * 2^(e_w + e_a + c - 254):
+//   fast (every e_w in [17, 231] and every e_a of the K tile in [1, 254]; one warp vote per K
+//   tile):
+//     t = P * 2^(e_w - 127 + c); acc = fma(t, 2^(e_a - 127), acc)    (t and both factors normal)
+//   slow (any other byte in the warp): E = e_w + e_a + c - 254 is split into two normal powers of
+//     two, 2^d1 for P and 2^d2 for the fma; acc is NaN for e_w or e_a == 255 (also for P == 0).
+// The accumulators hold the values (EpiCfg::kAccScale 1). The wgmma issue code is outside every
+// branch: the vote is taken by all 32 lanes before the first step of the K tile, and each branch
+// below is uniform per warp and reconverges before the next wgmma of the warpgroup.
+template <class Cfg>
+__device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t smem, const Bars& bars,
+                                                 int wg, int warp, int lane) {
+  using P = SmemPlan<Cfg>;
+  using Epi = Epilogue<EpiCfg<Cfg>>;
+  constexpr int kN = Cfg::kN;
+  constexpr int kM64 = Cfg::kM64PerWarpGroup;
+  constexpr int kAcc = Cfg::kAccPerThread;
+  constexpr int kTok = kN / 4;  // tokens (accumulator columns) per thread
+  using Mma = ptx::WgmmaRS8<kN>;
+  static_assert(Cfg::kQ8 && !P::kN2, "q8 consumer: MXFP4 weights on the native A path");
+
+  AFragRows fr[kM64];
+#pragma unroll
+  for (int mi = 0; mi < kM64; ++mi) {
+    fr[mi] = a_frag_init<Cfg>(g.a.pair, g.a.pair_g, wg * kM64 + mi, warp, lane);
+  }
+  const uint32_t staging = smem + uint32_t(P::kStagingOff);
+  const uint32_t q4 = uint32_t(lane & 3) * 4u;
+  // u16 scales of this thread's tokens (kN / 4 per step, kN / 2 bytes), then its flag bytes.
+  const uint32_t sa_lane = uint32_t(P::kSaOff + (lane & 3) * (kN / 2));
+  const uint32_t fl_lane = uint32_t(P::kSaOff + 8 * kN + (lane & 3) * (kN / 4));
+  const uint32_t cexp = uint32_t(g.b.q8_c) << 23;
+  const int cbias = int(g.b.q8_c) - 254;
+  const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
+  const int k_tiles = (g.a.k + 127) / 128;
+  const int total = sched_n_tiles(g.sched) * m_tiles;
+
+  float acc[kAcc];
+  float part[kAcc];
+  uint32_t areg[2][kM64][4];
+  uint32_t wv[kM64][2];  // raw weight words (rows g, g + 8) of the step being prepared
+#pragma unroll
+  for (int i = 0; i < kAcc; ++i) part[i] = 0.f;
+  ptx::fence_operands(part);
+  int it = 0;
+#pragma unroll 1
+  for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+    const TileInfo ti = tile_info<Cfg>(g, tile, m_tiles);
+#pragma unroll
+    for (int i = 0; i < kAcc; ++i) acc[i] = 0.f;
+    ptx::fence_operands(acc);
+#pragma unroll 1
+    for (int kt = 0; kt < k_tiles; ++kt, ++it) {
+      const int s_stage = it % Cfg::kStages;
+      const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
+      const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
+      ptx::mbar_wait(bars.full + 8u * s_stage, ph);
+      ptx::fence_proxy_async_smem();
+      const uint32_t b_st = st + uint32_t(P::kBOff);
+
+      // UE8M0 weight scales of the four k32 steps (byte s) of rows g (uw) and g + 8 (vw).
+      uint32_t uw[kM64], vw[kM64];
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) {
+        uw[mi] = ptx::lds32(st + fr[mi].sf0);
+        vw[mi] = ptx::lds32(st + fr[mi].sf1);
+      }
+
+      // One vote per K tile: any weight scale outside [17, 231] or any token flag (an activation
+      // scale of 0 or 255 in one of the four steps) of any lane takes the whole warp to the slow
+      // path for the four steps.
+      uint32_t ext = 0;
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) {
+        ext |= __vcmpltu4(uw[mi], 0x11111111u) | __vcmpgtu4(uw[mi], 0xE7E7E7E7u);
+        ext |= __vcmpltu4(vw[mi], 0x11111111u) | __vcmpgtu4(vw[mi], 0xE7E7E7E7u);
+      }
+      if constexpr (kN == 16) {
+        ext |= ptx::lds32(st + fl_lane);
+      } else if constexpr (kN == 32) {
+        const uint2 v = ptx::lds64(st + fl_lane);
+        ext |= v.x | v.y;
+      } else {
+#pragma unroll
+        for (int c = 0; c < kN / 64; ++c) {
+          const uint4 v = ptx::lds128(st + fl_lane + uint32_t(16 * c));
+          ext |= v.x | v.y | v.z | v.w;
+        }
+      }
+      const bool slow = __any_sync(0xFFFFFFFFu, ext != 0u) != 0;
+
+      auto load_w = [&](auto step) {
+        constexpr int S = decltype(step)::value;
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) {
+          wv[mi][0] = ptx::lds32(st + a_chunk_offset(fr[mi], 0, S) + q4);
+          wv[mi][1] = ptx::lds32(st + a_chunk_offset(fr[mi], 1, S) + q4);
+        }
+      };
+      // A registers of one k32 step, a0 / a1: low nibbles (K 8 q + 2 i) of rows g / g + 8, a2 / a3:
+      // high nibbles (K 8 q + 2 i + 1).
+      auto make_a = [&](auto step) {
+        constexpr int S = decltype(step)::value;
+#pragma unroll
+        for (int mi = 0; mi < kM64; ++mi) {
+          areg[S & 1][mi][0] = dq_raw8_lo(wv[mi][0]);
+          areg[S & 1][mi][1] = dq_raw8_lo(wv[mi][1]);
+          areg[S & 1][mi][2] = dq_raw8_hi(wv[mi][0]);
+          areg[S & 1][mi][3] = dq_raw8_hi(wv[mi][1]);
+        }
+      };
+
+      load_w(std::integral_constant<int, 0>{});
+      make_a(std::integral_constant<int, 0>{});
+      static_for<0, 4>([&](auto step) {
+        constexpr int s = decltype(step)::value;
+        if constexpr (s < 3) load_w(std::integral_constant<int, s + 1>{});
+        const uint64_t desc = ptx::b_desc<kN>(b_st, s);
+        ptx::wgmma_fence();
+        Mma::template run<0, kAcc, 0>(part, areg[s & 1][0], desc);
+        if constexpr (kM64 == 2) {
+          Mma::template run<kN / 2, kAcc, 0>(part, areg[s & 1][kM64 - 1], desc);
+        }
+        ptx::wgmma_commit();
+        if constexpr (s < 3) make_a(std::integral_constant<int, s + 1>{});
+
+        // u16 activation scales (e_a << 7) of this thread's tokens for the step, loaded while the
+        // wgmma runs; word i holds the tokens of columns 2 i (low half) and 2 i + 1.
+        uint32_t saw[kN / 8];
+        const uint32_t sa_addr = st + sa_lane + uint32_t(s * kN * 2);
+        if constexpr (kN == 16) {
+          const uint2 v = ptx::lds64(sa_addr);
+          saw[0] = v.x;
+          saw[1] = v.y;
+        } else {
+#pragma unroll
+          for (int c = 0; c < kN / 32; ++c) {
+            const uint4 v = ptx::lds128(sa_addr + uint32_t(16 * c));
+            saw[4 * c + 0] = v.x;
+            saw[4 * c + 1] = v.y;
+            saw[4 * c + 2] = v.z;
+            saw[4 * c + 3] = v.w;
+          }
+        }
+
+        ptx::wgmma_wait<0>();
+        ptx::fence_operands(part);
+        if (slow) {
+          int ewc[kM64][2];
+          bool wnan[kM64][2];
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            const int eu = int((uw[mi] >> (8 * s)) & 0xFFu), ev = int((vw[mi] >> (8 * s)) & 0xFFu);
+            ewc[mi][0] = eu + cbias;
+            ewc[mi][1] = ev + cbias;
+            wnan[mi][0] = eu == 255;
+            wnan[mi][1] = ev == 255;
+          }
+          int ea[kTok];
+#pragma unroll
+          for (int w = 0; w < kN / 8; ++w) {
+            ea[2 * w] = int((saw[w] >> 7) & 0xFFu);
+            ea[2 * w + 1] = int(saw[w] >> 23);
+          }
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+#pragma unroll
+            for (int i = 0; i < kN / 8; ++i) {
+#pragma unroll
+              for (int jr = 0; jr < 2; ++jr) {
+#pragma unroll
+                for (int jc = 0; jc < 2; ++jc) {
+                  const int o = mi * (kN / 2) + 4 * i + 2 * jr + jc;
+                  const int e = ewc[mi][jr] + ea[2 * i + jc];
+                  const int d1 = min(max(e >> 1, -100), 100);
+                  const int d2 = min(max(e - d1, -126), 127);
+                  const float t = __fmul_rn(part[o], __uint_as_float(uint32_t(d1 + 127) << 23));
+                  const float r = __fmaf_rn(t, __uint_as_float(uint32_t(d2 + 127) << 23), acc[o]);
+                  acc[o] = (wnan[mi][jr] || ea[2 * i + jc] == 255) ? __int_as_float(0x7FC00000) : r;
+                }
+              }
+            }
+          }
+        } else {
+          float fw[kM64][2];
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            fw[mi][0] = __uint_as_float(((uw[mi] >> (8 * s)) & 0xFFu) * 0x800000u + cexp);
+            fw[mi][1] = __uint_as_float(((vw[mi] >> (8 * s)) & 0xFFu) * 0x800000u + cexp);
+          }
+          float fa[kTok];
+#pragma unroll
+          for (int w = 0; w < kN / 8; ++w) {
+            fa[2 * w] = __uint_as_float(saw[w] << 16);
+            fa[2 * w + 1] = __uint_as_float(saw[w] & 0xFFFF0000u);
+          }
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+#pragma unroll
+            for (int i = 0; i < kN / 8; ++i) {
+#pragma unroll
+              for (int jr = 0; jr < 2; ++jr) {
+#pragma unroll
+                for (int jc = 0; jc < 2; ++jc) {
+                  const int o = mi * (kN / 2) + 4 * i + 2 * jr + jc;
+                  acc[o] = __fmaf_rn(__fmul_rn(part[o], fw[mi][jr]), fa[2 * i + jc], acc[o]);
+                }
+              }
+            }
+          }
+        }
+      });
+      // Every wgmma of this stage has retired (wait_group 0 per step) and its scales are in
+      // registers; the wait is .sync.aligned but the shared reads are plain, so fence the warp.
+      __syncwarp();
+      if (lane == 0) ptx::mbar_arrive(bars.empty + 8u * s_stage);
+    }
+    Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
+  }
+}
+
+template <class Cfg>
+__device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, const Bars& bars,
+                                              int wg, int warp, int lane) {
+  if constexpr (Cfg::kQ8) {
+    consumer_loop_q8<Cfg>(g, smem, bars, wg, warp, lane);
+  } else if constexpr (Cfg::kRaw) {
+    consumer_loop_raw<Cfg>(g, smem, bars, wg, warp, lane);
+  } else {
+    consumer_loop_std<Cfg>(g, smem, bars, wg, warp, lane);
   }
 }
 

@@ -31,7 +31,7 @@ FP4_DENSE_SM90_A_FMTS = {
 FP4_DENSE_SM90_PARTS = 22
 
 
-def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
+def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str, raw: bool = False) -> JitSpec:
     """SM90 (wgmma) dense FP4 GEMM (``csrc/fp4_dense_sm90.cu``), sm_90a only.
 
     One module per weight (wgmma A operand) format ``a_fmt`` (a name of
@@ -39,6 +39,16 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
     BF16; MXFP4 weights are BF16 only, their E8M0 scales overflow FP16). The output type is a
     runtime argument. The FP4 activation dequantization of the prep kernel runs in software
     (FLASHINFER_FP4_SW_CVT, as the SM90 quantizers).
+
+    ``raw`` builds the raw-code variant for NVFP4 weights x NVFP4 x (FP16 operands): both operands
+    enter the tensor core as their FP4 codes placed into FP16 bits (no value is restored), each
+    k16 step gives an independent partial, and the E4M3 block scales of the weight row and of the
+    token are applied to the FP32 partial. The module name and the defines differ, so it has its
+    own JIT cache entry next to the value-restoring module.
+
+    ``raw`` with MXFP4 weights (BF16 operand type, no FP16) is the e4m3 variant: the weight codes
+    and an MXFP8 or MXFP4 x enter the tensor core as e4m3 bytes (k32 wgmma, no value restored and
+    no conversion), and the UE8M0 scales of both sides are applied to the FP32 partial.
     """
     if a_fmt not in FP4_DENSE_SM90_A_FMTS:
         raise ValueError(
@@ -49,7 +59,12 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
         raise ValueError(
             "SM90 dense MXFP4 weights need the BF16 wgmma operand (E8M0 scales overflow FP16)"
         )
-    name = f"fp4_dense_sm90_{a_fmt}" + ("_f16" if f16 else "")
+    if raw and not (f16 if a_fmt.startswith("nvfp4") else not f16):
+        raise ValueError(
+            "the SM90 raw-code dense module is NVFP4 weights with FP16 operands or MXFP4 weights "
+            "with e4m3 operands (f16 False)"
+        )
+    name = f"fp4_dense_sm90_{a_fmt}" + ("_f16" if f16 else "") + ("_raw" if raw else "")
     defines = [
         "ENABLE_BF16",
         "ENABLE_FP8",
@@ -60,6 +75,7 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
         "FP4_SM90_ACT=9",  # ActivationType.Identity: the epilogue skips the run-time switch
         f"FP4_DENSE_SM90_AFMT={FP4_DENSE_SM90_A_FMTS[a_fmt]}",
         f"FP4_DENSE_SM90_F16={int(f16)}",
+        f"FP4_DENSE_SM90_RAW={int(raw)}",
     ]
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / name
     parts = []
@@ -75,4 +91,9 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
         [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm90.cu", *parts],
         extra_cuda_cflags=sm90a_nvcc_flags + [f"-D{d}" for d in defines],
         extra_include_paths=[nv_internal, nv_internal / "include"],
+        # The MXFP4 raw (Q8) per-step ``fmaf`` must be a single non-FTZ RN
+        # FFMA: its product may land in the FP32 subnormal range and the
+        # model relies on gradual underflow.  ``-use_fast_math`` would turn
+        # every FFMA/FMUL into ``.FTZ``.
+        use_fast_math=not (raw and a_fmt.startswith("mxfp4")),
     )

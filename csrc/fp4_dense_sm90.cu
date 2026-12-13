@@ -32,6 +32,9 @@
 #if !defined(FP4_DENSE_SM90_AFMT) || !defined(FP4_DENSE_SM90_F16)
 #error "fp4_dense_sm90.cu is built by gen_fp4_dense_sm90_module (module defines missing)"
 #endif
+#if !defined(FP4_DENSE_SM90_RAW)
+#define FP4_DENSE_SM90_RAW 0
+#endif
 
 namespace flashinfer {
 namespace fp4_sm90 {
@@ -39,6 +42,14 @@ namespace dense {
 
 constexpr AFmt kModuleAFmt = static_cast<AFmt>(FP4_DENSE_SM90_AFMT);
 constexpr bool kModuleF16 = FP4_DENSE_SM90_F16 != 0;
+// Raw-code module (Cfg::kRaw): NVFP4 weights x NVFP4 x as FP16 k16 partials with FP32 scales.
+// With MXFP4 weights (UE8M0 SF) it is the Q8 module (Cfg::kQ8): e4m3 k32 partials with FP32
+// scales, x is MXFP8 or MXFP4, B is not FP16.
+constexpr bool kModuleRaw = FP4_DENSE_SM90_RAW != 0;
+constexpr bool kModuleQ8 = kModuleRaw && sf_kind(kModuleAFmt) == SfKind::kUE8M0;
+static_assert(
+    !kModuleRaw || (kModuleQ8 ? !kModuleF16 : kModuleF16),
+    "the raw-code path is the FP16 path (NVFP4 weights) or the e4m3 path (MXFP4 weights)");
 constexpr int kEpi = epi_code(Fq::kNone, 0, false, false);
 constexpr int kActIdentity = 9;  // ActivationType.Identity
 constexpr int kMaxStages = 32;
@@ -52,14 +63,22 @@ constexpr Shape kShapes[] = {{128, 8}, {128, 16}, {128, 32}, {128, 64}, {128, 12
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr int kNumParts = kNumShapes * 2;  // x APath; FP4_DENSE_SM90_PARTS in Python
 
+// The raw path keeps one k16 partial next to the accumulators: <= 64 accumulators per thread, and
+// N >= 16 (the scale tile of a k16 step is read in 16-byte pieces per thread quad).
+constexpr bool raw_shape_ok(int cta_m, int n) { return n >= 16 && (cta_m / 128) * n / 2 <= 64; }
+
+template <int I, int S, APath AP>
+using ShapeCfg =
+    Cfg<kShapes[I].cta_m, kShapes[I].n, S, kModuleAFmt, kModuleF16, kEpi, AP, false, kModuleRaw>;
+
 // Largest stage count whose shared memory fits; 0 when fewer than 2 fit (shape dropped).
 template <int I, APath AP, int S = kMaxStages>
 constexpr int max_stages() {
-  if constexpr (S < 2) {
+  // Q8 has no n2 A path (the weight fragment is read by the consumer, not a second GEMM half).
+  if constexpr (S < 2 || (kModuleRaw && !raw_shape_ok(kShapes[I].cta_m, kShapes[I].n)) ||
+                (kModuleQ8 && AP == APath::kN2)) {
     return 0;
-  } else if constexpr (fp4_sm90_gemm_smem_bytes<Cfg<kShapes[I].cta_m, kShapes[I].n, S, kModuleAFmt,
-                                                    kModuleF16, kEpi, AP>>() <=
-                       size_t(kSmemLimit)) {
+  } else if constexpr (fp4_sm90_gemm_smem_bytes<ShapeCfg<I, S, AP>>() <= size_t(kSmemLimit)) {
     return S;
   } else {
     return max_stages<I, AP, S - 1>();
@@ -75,8 +94,7 @@ template <int I, APath AP>
 int run_gemm_one(const GemmArgs& args, int num_sms, cudaStream_t stream) {
   constexpr int S = max_stages<I, AP>();
   if constexpr (S >= 2) {
-    launch_fp4_sm90_gemm<Cfg<kShapes[I].cta_m, kShapes[I].n, S, kModuleAFmt, kModuleF16, kEpi, AP>>(
-        args, num_sms, stream);
+    launch_fp4_sm90_gemm<ShapeCfg<I, S, AP>>(args, num_sms, stream);
   }
   return S;
 }
@@ -137,10 +155,25 @@ bool is_fp4_x(int64_t x_fmt) {
          x_fmt == int64_t(XFmt::kMxfp4Swz128x4);
 }
 
-// B tiles written by prep for an FP4 x (dense: ceil(M / n) n-tiles x ceil(K / 128) K tiles).
+// An x that prep turns into B tiles: FP4 codes, or MXFP8 bytes (Q8 module only).
+bool is_prep_x(int64_t x_fmt) { return is_fp4_x(x_fmt) || x_fmt == int64_t(XFmt::kMxfp8Swz128x4); }
+
+// B tiles written by prep for such an x (dense: ceil(M / n) n-tiles x ceil(K / 128) K tiles; a
+// row of a K tile is 256 bytes of 16-bit values, or 128 e4m3 bytes in the Q8 module).
 size_t x_tiles_bytes(int64_t m, int64_t k, int64_t n) {
   const size_t tiles = size_t((m + n - 1) / n);
-  return tiles * size_t((k + 127) / 128) * size_t(n) * 256;
+  return tiles * size_t((k + 127) / 128) * size_t(n) * (kModuleQ8 ? 128 : 256);
+}
+
+// Compact scale bytes of those tiles (raw module), after the B tiles: n * 8 per (n-tile, K tile)
+// (E4M3 bytes of 8 k16 steps), or n * 9 in the Q8 module (4 u16 scales per token and a flag byte).
+size_t x_sa_bytes(int64_t m, int64_t k, int64_t n) {
+  const size_t tiles = size_t((m + n - 1) / n);
+  return tiles * size_t((k + 127) / 128) * size_t(n) * (kModuleQ8 ? 9 : 8);
+}
+
+size_t workspace_bytes(int64_t m, int64_t k, int64_t n) {
+  return align_up(x_tiles_bytes(m, k, n)) + (kModuleRaw ? align_up(x_sa_bytes(m, k, n)) : 0);
 }
 
 }  // namespace dense
@@ -153,7 +186,7 @@ using namespace flashinfer::fp4_sm90::dense;
 // Bytes of the workspace of one call: the B tiles of an FP4 x (0 for a 16-bit x).
 int64_t fp4_dense_sm90_workspace_bytes(int64_t m, int64_t k, int64_t x_fmt, int64_t n) {
   TVM_FFI_ICHECK(valid_n(n)) << "n must be a power of two in [8, 256]";
-  return is_fp4_x(x_fmt) ? static_cast<int64_t>(align_up(x_tiles_bytes(m, k, n))) : 0;
+  return is_prep_x(x_fmt) ? static_cast<int64_t>(workspace_bytes(m, k, n)) : 0;
 }
 
 // Tactics (cta_m, n, stages) of this module's weight format whose kernel holds 2 or more stages.
@@ -225,6 +258,8 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   TVM_FFI_ICHECK(a.pair == Pair::kNone) << "a dense weight takes no gate/up pairing";
 
   const bool fp4_x = is_fp4_x(x_fmt);
+  const bool mx8_x = x_fmt == int64_t(XFmt::kMxfp8Swz128x4);
+  const bool prep_x = fp4_x || mx8_x;
   const int m = static_cast<int>(x.size(0));
   const int k = static_cast<int>(fp4_x ? 2 * x.size(1) : x.size(1));
   TVM_FFI_ICHECK_EQ(a.k, k) << "x has K = " << k << " but the weight K = " << a.k;
@@ -232,8 +267,17 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   TVM_FFI_ICHECK_EQ(out.size(1), a.rows) << "out must be [M, N] with N = the weight rows";
   TVM_FFI_ICHECK_EQ(out.stride(1), 1) << "out rows must be contiguous";
   TVM_FFI_ICHECK(x.stride(1) == 1) << "x rows must be contiguous";
-  if (fp4_x) {
-    TVM_FFI_ICHECK(x.dtype() == dl_uint8 && x_sf.has_value()) << "an FP4 x is uint8 codes + scales";
+  if (kModuleQ8) {
+    TVM_FFI_ICHECK(x_fmt == int64_t(XFmt::kMxfp4Swz128x4) || mx8_x)
+        << "the MXFP4-weight raw module takes an MXFP4 or MXFP8 x (codes + UE8M0 scales)";
+  } else if (kModuleRaw) {
+    TVM_FFI_ICHECK(x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4))
+        << "the raw-code module takes an NVFP4 x (codes + E4M3 scales)";
+  }
+  TVM_FFI_ICHECK(!mx8_x || kModuleQ8) << "an MXFP8 x is taken by the raw MXFP4-weight module only";
+  if (prep_x) {
+    TVM_FFI_ICHECK(x.dtype() == dl_uint8 && x_sf.has_value())
+        << "an FP4 / MXFP8 x is uint8 codes + scales";
     CHECK_CUDA(x_sf.value());
     CHECK_DEVICE(x_sf.value(), x);
   } else {
@@ -283,9 +327,10 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   g.b.tokens = m;
   g.b.k = k;
   g.sched.max_tiles = (m + static_cast<int>(n) - 1) / static_cast<int>(n);  // dense: expert 0
-  if (fp4_x) {
+  if (prep_x) {
     // prep restores the FP4 activations to exact BF16/FP16 values in expert-order B tiles
-    const size_t need = x_tiles_bytes(m, k, n);
+    // (raw modules: raw codes + scales, Q8: e4m3 bytes)
+    const size_t need = workspace_bytes(m, k, n);
     TVM_FFI_ICHECK_GE(static_cast<size_t>(workspace.numel()), need)
         << "workspace must hold " << need << " bytes";
     TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % kAlign, 0u)
@@ -298,15 +343,24 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
     prep.num_local_experts = 1;
     prep.x = x.data_ptr();
     prep.x_sf = static_cast<const uint8_t*>(x_sf.value().data_ptr());
-    prep.x_ld = x.stride(0);  // bytes of an FP4 row
-    prep.x_sf_cols =
-        static_cast<int>(2 * x.size(1) / (x_fmt == int64_t(XFmt::kMxfp4Swz128x4) ? 32 : 16));
+    prep.x_ld = x.stride(0);  // bytes of an FP4 / MXFP8 row
+    prep.x_sf_cols = k / (x_fmt == int64_t(XFmt::kMxfp4Swz128x4) || mx8_x ? 32 : 16);
     prep.k = k;
     prep.x_fmt = static_cast<XFmt>(x_fmt);
     prep.f16 = kModuleF16;
     prep.n = static_cast<int>(n);
     prep.max_tiles = g.sched.max_tiles;
     prep.x_tiles = workspace.data_ptr();
+    if (kModuleRaw) {
+      uint8_t* const sa =
+          static_cast<uint8_t*>(workspace.data_ptr()) + align_up(x_tiles_bytes(m, k, n));
+      prep.raw = 1;
+      prep.x_sa_tiles = sa;
+      g.b.sa = sa;
+      // log2 of the e4m3 embedding of the weights (E2M1 * 2^-6) and of the x codes: MXFP8 bytes
+      // are exact (+0 beyond the weights' 6), an FP4 x is E2M1 * 2^-6 too (+12 in all).
+      if (kModuleQ8) g.b.q8_c = mx8_x ? 6 : 12;
+    }
     launch_fp4_sm90_prep(prep, stream);
     g.b.x = workspace.data_ptr();
     g.b.tiled = 1;

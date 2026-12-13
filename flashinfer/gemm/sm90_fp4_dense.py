@@ -69,24 +69,27 @@ _ACT_LAYOUTS = {
 
 
 @functools.cache
-def get_fp4_dense_sm90_module(f16: bool, a_fmt: AFmt):
+def get_fp4_dense_sm90_module(f16: bool, a_fmt: AFmt, raw: bool = False):
     if a_fmt not in _DENSE_A_FMTS:
         raise ValueError(f"SM90 dense FP4 has no weight format {a_fmt!r}")
-    return gen_fp4_dense_sm90_module(f16, _DENSE_A_FMTS[a_fmt]).build_and_load()
+    return gen_fp4_dense_sm90_module(f16, _DENSE_A_FMTS[a_fmt], raw).build_and_load()
 
 
 @functools.cache
 def _module_tactics(
-    f16: bool, a_fmt: AFmt, a_path: int
+    f16: bool, a_fmt: AFmt, a_path: int, raw: bool = False
 ) -> Tuple[Tuple[int, int, int], ...]:
-    flat = list(get_fp4_dense_sm90_module(f16, a_fmt).fp4_dense_sm90_tactics(a_path))
+    flat = list(
+        get_fp4_dense_sm90_module(f16, a_fmt, raw).fp4_dense_sm90_tactics(a_path)
+    )
     return tuple(tuple(flat[i : i + 3]) for i in range(0, len(flat), 3))
 
 
-def default_sm90_dense_tactic(m: int) -> Tuple[int, int, int]:
-    """Untuned tactic: CTA_M 128, n the smallest power of two in [8, 256] at least M."""
-    n = 8
-    while n < m and n < 256:
+def default_sm90_dense_tactic(m: int, raw: bool = False) -> Tuple[int, int, int]:
+    """Untuned tactic: CTA_M 128, n the smallest power of two in [8, 256] at least M
+    ([16, 128] for the raw-code module, the n of its shapes)."""
+    n, n_max = (16, 128) if raw else (8, 256)
+    while n < m and n < n_max:
         n *= 2
     return (128, n, 0)
 
@@ -218,10 +221,38 @@ def _run(
     tactic: Tuple[int, int, int],
     a_layout: str,
     a_path: int,
+    raw: bool = False,
 ) -> None:
     m = a.shape[0]
     block_mx = w.a_fmt == AFmt.MXFP4_SWZ128X4
-    if a.dtype in (torch.bfloat16, torch.float16):
+    mx8 = raw and block_mx and a.dtype == torch.float8_e4m3fn
+    if raw and not (a.dtype == torch.uint8 or mx8):
+        raise ValueError(
+            "the raw-code path takes an NVFP4 activation for NVFP4 weights, and an MXFP4 "
+            "(uint8 codes) or MXFP8 (float8_e4m3fn) activation for MXFP4 weights, each "
+            "with block scales"
+        )
+    if mx8:  # e4m3 bytes [M, K] with UE8M0 scales per 32 (raw MXFP4-weight path)
+        if a_sf is None or a_layout != "128x4":
+            raise ValueError(
+                "an MXFP8 activation takes 128x4-swizzled UE8M0 block scales"
+            )
+        if not a.is_contiguous() or not a_sf.is_contiguous():
+            raise ValueError(
+                "MXFP8 activation bytes and block scales must be contiguous"
+            )
+        k = a.shape[1]
+        f16 = False
+        x_fmt, block = XFmt.MXFP8_SWZ128X4, 32
+        need = _pad(m, 128) * _pad(-(-k // block), 4)
+        if a_sf.numel() * a_sf.element_size() < need:
+            raise ValueError(
+                f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
+                f"bytes, expected at least {need} for the 128x4 layout"
+            )
+        x_sf = _flat_bytes(a_sf, need)
+        a = a.view(torch.uint8)
+    elif a.dtype in (torch.bfloat16, torch.float16):
         if a_sf is not None:
             raise ValueError("a 16-bit activation takes no scales")
         f16 = a.dtype == torch.float16
@@ -264,7 +295,9 @@ def _run(
     if out.shape != (m, w.rows) or out.stride(-1) != 1:
         raise ValueError(f"out must be [{m}, {w.rows}] with contiguous rows")
     alpha_s, tok = _alpha_args(alpha, m, a.device)
-    module = get_fp4_dense_sm90_module(f16, w.a_fmt)
+    # raw: both operands enter the tensor core as FP4 codes placed into FP16 bits (NVFP4 weights)
+    # or as e4m3 bytes (MXFP4 weights, BF16 module type slot unused)
+    module = get_fp4_dense_sm90_module(f16 or (raw and not block_mx), w.a_fmt, raw)
     cta_m, n, stages = tactic
     workspace = torch.empty(
         module.fp4_dense_sm90_workspace_bytes(m, k, int(x_fmt), n),
@@ -300,6 +333,7 @@ def sm90_fp4_dense(
     out: Optional[torch.Tensor] = None,
     a_layout: str = "128x4",
     a_path: int = 0,
+    raw: bool = False,
 ) -> torch.Tensor:
     """``out[M, N] = (a @ dequant(w)^T) * alpha`` on SM90 (wgmma, weights are the A operand).
 
@@ -326,6 +360,13 @@ def sm90_fp4_dense(
         ``"128x4"`` or ``"linear"``: the NVFP4 activation scale layout.
     a_path: int
         0 or 1: the internal A path of the kernel.
+    raw: bool
+        NVFP4 weights x NVFP4 ``a``: the FP4 codes of both operands enter the FP16 tensor core as
+        they are and the E4M3 block scales are applied to the FP32 partial of each k16 step (no
+        operand value is restored). MXFP4 weights x MXFP4 (uint8 codes) or MXFP8 (float8_e4m3fn)
+        ``a``: both operands enter the e4m3 tensor core (k32) as they are and the UE8M0 block
+        scales are applied to the FP32 partial of each k32 step. Its tactics are the shapes of
+        the module.
 
     Returns
     -------
@@ -345,8 +386,8 @@ def sm90_fp4_dense(
     elif out.dtype != out_dtype:
         raise TypeError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
     if tactic is None or tactic == -1:
-        tactic = default_sm90_dense_tactic(a.shape[0])
-    _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, a_path)
+        tactic = default_sm90_dense_tactic(a.shape[0], raw)
+    _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, a_path, raw)
     return out
 
 
@@ -371,28 +412,43 @@ class Sm90Fp4DenseRunner(TunableRunner):
         out_index: int,
         out_dtype_index: int,
         a_path: int = 0,
+        raw: bool = False,
     ):
         self.key = key
         self.unpack = unpack
         self.out_index, self.out_dtype_index = out_index, out_dtype_index
         self.a_path = a_path
+        self.raw = raw
 
     def __hash__(self) -> int:
+        if self.raw:
+            return hash((self.key, self.a_path, True))
         return hash((self.key, self.a_path))
 
     def get_cache_key_extras(self, inputs) -> tuple:
-        return (self.key, inputs[0].dtype, inputs[self.out_dtype_index])
+        extras = (self.key, inputs[0].dtype, inputs[self.out_dtype_index])
+        if self.raw:
+            return extras + ("raw",)
+        return extras
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile):
         a, _, w, _, _ = self.unpack(inputs)
-        return list(_module_tactics(a.dtype == torch.float16, w.a_fmt, self.a_path))
+        return list(
+            _module_tactics(
+                a.dtype == torch.float16
+                or (self.raw and w.a_fmt != AFmt.MXFP4_SWZ128X4),
+                w.a_fmt,
+                self.a_path,
+                self.raw,
+            )
+        )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, a_sf, w, alpha, a_layout = self.unpack(inputs)
         if tactic is None or tactic == -1:
-            tactic = default_sm90_dense_tactic(a.shape[0])
+            tactic = default_sm90_dense_tactic(a.shape[0], self.raw)
         out = inputs[self.out_index]
-        _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, self.a_path)
+        _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, self.a_path, self.raw)
         return out
 
 
@@ -505,11 +561,14 @@ def sm90_mm_fp4(
     *,
     backends: List[str],
     tuning_config,
+    raw: bool = False,
 ) -> torch.Tensor:
     """``mm_fp4`` on SM90, after the requirement check of every name in ``backends``. All
     names of one call compute the same product on the same operands here, so a call is one
     candidate, the first name's. The operands are the
-    ``fp4_gemm`` inputs of ``mm_fp4`` (``tuning_config`` indexes them)."""
+    ``fp4_gemm`` inputs of ``mm_fp4`` (``tuning_config`` indexes them). ``raw``: the
+    raw-code kernels (``sm90_fp4_dense``'s), a runner of its own cache keys; ``mm_fp4`` does
+    not pass it."""
     backend = backends[0]
 
     def unpack(inputs):
@@ -523,7 +582,7 @@ def sm90_mm_fp4(
         )
 
     _mm_fp4_view(backend, b, b_descale, use_nvfp4)  # operand check before tuning
-    runner = Sm90Fp4DenseRunner(("mm_fp4", use_nvfp4), unpack, 6, 5)
+    runner = Sm90Fp4DenseRunner(("mm_fp4", use_nvfp4), unpack, 6, 5, raw=raw)
     inputs = [
         a,
         b,

@@ -298,6 +298,9 @@ FP4_MOE_SM90_PARTS = 12
 #: The parts the W4A16 SwiGLU module adds: the TRT-LLM MXFP4 weight variants (GEMM1, GEMM2)
 #: of ``trtllm_fp4_block_scale_moe``'s MxE2m1 x BF16.
 FP4_MOE_SM90_MXFP4_PARTS = 2
+# The e4m3 raw-code module (q8): four more parts after the twelve of the NVFP4 table (variants 8-11,
+# kN1 only; the table's own twelve are not built in it).
+FP4_MOE_SM90_Q8_PARTS = 4
 
 
 def fp4_sm90_recipe_bits(recipe) -> int:
@@ -325,6 +328,8 @@ def gen_fp4_moe_sm90_module(
     act: Optional[int] = None,
     f16: bool = False,
     w4a16: bool = False,
+    raw: bool = False,
+    q8: bool = False,
 ) -> JitSpec:
     """SM90 (wgmma) FP4 MoE: prep, the two GEMMs, row quantization and finalize
     (``csrc/fp4_moe_sm90.cu``), sm_90a only. A module per NVFP4 ``recipe`` (an
@@ -333,6 +338,13 @@ def gen_fp4_moe_sm90_module(
     ``w4a16`` builds the BF16-activation x NVFP4-weight module (``fp4_moe_sm90_run_w4a16``
     instead of ``fp4_moe_sm90_run``; SwiGLU, SiTU, GeGLU-tanh and ReLU2, no recipe, exact or
     f16 variant, not ahead of time); its SwiGLU module also takes TRT-LLM's MXFP4 weights.
+    ``raw`` builds the raw-code module (``fp4_moe_sm90_run_raw_g1`` / ``_g2``, FP16 wgmma
+    operands, no recipe, exact or w4a16 variant, not ahead of time): two independent routed
+    GEMMs of pre-quantized NVFP4 activations whose FP4 codes enter the tensor core as they are
+    (``sm90/raw.py``). ``q8`` (with ``raw``) builds the MXFP4-weight module: UE8M0 block-32 FP4
+    weights times MXFP8 or MXFP4 activations in the e4m3 k32 wgmma (``fp4_moe_sm90_run_raw_g1`` /
+    ``_g2`` as the NVFP4 raw module, built without ``-use_fast_math`` so the FP32 post-scale
+    keeps subnormals).
     The FP4 quantizers run in software
     (FLASHINFER_FP4_SW_CVT). Numeric flags as the SM100 MoE modules and the "90" quantization
     module: ``-use_fast_math`` (``gen_jit_spec``'s
@@ -344,7 +356,20 @@ def gen_fp4_moe_sm90_module(
     if act is None:
         raise ValueError("gen_fp4_moe_sm90_module needs the activation type")
     act_type = ActivationType(act)
-    if w4a16:
+    if q8 and not raw:
+        raise ValueError(
+            "the SM90 e4m3 (q8) MoE module is a raw-code module: q8 needs raw=True"
+        )
+    if raw:
+        if recipe is not None or exact or f16 or w4a16:
+            raise ValueError(
+                "the SM90 raw-code MoE module takes no recipe, exact, f16 or w4a16 option, got "
+                f"recipe={recipe}, exact={exact}, f16={f16}, w4a16={w4a16}"
+            )
+        # NVFP4 codes enter as FP16-embedded operands; the MXFP4 module's are e4m3 bytes
+        f16 = not q8
+        name = f"fp4_moe_sm90_{'q8' if q8 else 'raw'}_act{int(act_type)}"
+    elif w4a16:
         w4a16_acts = (
             ActivationType.Swiglu,
             ActivationType.Situ,
@@ -379,10 +404,20 @@ def gen_fp4_moe_sm90_module(
         defines.append("FP4_SM90_W4A16=1")
     if mxfp4:
         defines.append("FP4_SM90_MXFP4=1")
+    if raw:
+        defines.append("FP4_SM90_RAW=1")
+    if q8:
+        defines.append("FP4_SM90_Q8=1")
     # Each part instantiates one (GEMM variant, APath) of the kernel table.
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / name
     parts = []
-    for part in range(FP4_MOE_SM90_PARTS + (FP4_MOE_SM90_MXFP4_PARTS if mxfp4 else 0)):
+    if q8:
+        part_ids = range(FP4_MOE_SM90_PARTS, FP4_MOE_SM90_PARTS + FP4_MOE_SM90_Q8_PARTS)
+    else:
+        part_ids = range(
+            FP4_MOE_SM90_PARTS + (FP4_MOE_SM90_MXFP4_PARTS if mxfp4 else 0)
+        )
+    for part in part_ids:
         path = gen_directory / f"fp4_moe_sm90_part{part}.cu"
         write_if_different(
             path, f'#define FP4_MOE_SM90_PART {part}\n#include "fp4_moe_sm90.cu"\n'
@@ -394,6 +429,7 @@ def gen_fp4_moe_sm90_module(
         [jit_env.FLASHINFER_CSRC_DIR / "fp4_moe_sm90.cu", *parts],
         extra_cuda_cflags=sm90a_nvcc_flags + [f"-D{d}" for d in defines],
         extra_include_paths=[nv_internal, nv_internal / "include"],
+        use_fast_math=not q8,
     )
 
 

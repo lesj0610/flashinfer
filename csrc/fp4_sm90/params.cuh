@@ -96,6 +96,9 @@ enum class XFmt : uint8_t {
   kNvfp4Linear = 2,    // codes [T, K/2], E4M3 SF linear [T, K/16]
   kNvfp4Swz128x4 = 3,  // codes [T, K/2], E4M3 SF 128x4-swizzled
   kMxfp4Swz128x4 = 4,  // codes [T, K/2], UE8M0 SF (32 values) 128x4-swizzled
+  // MXFP8 (E4M3 values, UE8M0 SF per 32) for the raw MXFP4 weight path only (Cfg::kQ8): codes
+  // [T, K] bytes, UE8M0 SF 128x4-swizzled. Not a dequantized-value format.
+  kMxfp8Swz128x4 = 5,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -158,6 +161,14 @@ struct BSrc {
   int k;
   int64_t x_ld;   // elements between rows of x (tiled == 0)
   uint8_t tiled;  // 1: x is written by prep / row_quant in expert order as SW128 tiles
+  // Cfg::kQ8: log2 correction of the e4m3 embeddings, 6 (MXFP8 activations: weights are
+  // E2M1 * 2^-6) or 12 (MXFP4 activations: both operands are E2M1 * 2^-6).
+  uint8_t q8_c;
+  // Cfg::kRaw: x holds raw FP16-embedded FP4 codes and sa the compact E4M3 scale tiles of prep
+  // (b_sa_byte layout), one (kN * 8)-byte block per (n-tile, K tile). Cfg::kQ8: x holds e4m3
+  // bytes (b_tile_byte8 layout) and sa the u16 scale + flag blocks of b_sa_byte8, (kN * 9) bytes
+  // per (n-tile, K tile). Null otherwise.
+  const uint8_t* sa;
 };
 
 struct EpiArgs {
@@ -230,6 +241,40 @@ __host__ __device__ constexpr int64_t b_tile_byte(int t, int k_tiles, int kt, in
          (c % 8) * 2;
 }
 
+// B tile layout of the Q8 path (Cfg::kQ8): one stage is a K tile of 128 e4m3 bytes per row, kN *
+// 128 contiguous bytes, one wgmma K-major 128B-swizzle atom row per token r; k32 step s of the tile
+// is bytes [32 s, 32 s + 32) of the row (descriptor offset 32 s). Slot c of a step holds the K
+// index 8 q + 2 i + h of the step for c = 16 h + 4 q + i (the permutation the weight registers
+// use).
+__host__ __device__ constexpr int64_t b_tile_byte8(int t, int k_tiles, int kt, int n, int r,
+                                                   int c) {
+  return (int64_t(t) * k_tiles + kt) * n * 128 + r * 128 + (((c / 16) ^ (r % 8)) * 16) + (c % 16);
+}
+
+// Compact activation scale blocks of the Q8 path, (kN * 9) bytes per (n-tile t, K tile kt): four
+// k32 steps of kN u16 (the bf16 bit pattern e_a << 7 of 2^(e_a - 127)), then kN flag bytes (1: an
+// activation scale byte of the token's four steps is 0 or 255). The token-slot order of a step is
+// that of b_sa_byte: pos(r) = ((r >> 1) & 3) * (n / 4) + (r >> 3) * 2 + (r & 1).
+__host__ __device__ constexpr int b_sa_pos8(int n, int r) {
+  return ((r >> 1) & 3) * (n / 4) + (r >> 3) * 2 + (r & 1);
+}
+__host__ __device__ constexpr int64_t b_sa_byte8(int t, int k_tiles, int kt, int n, int r,
+                                                 int step) {
+  return (int64_t(t) * k_tiles + kt) * n * 9 + (step * n + b_sa_pos8(n, r)) * 2;
+}
+__host__ __device__ constexpr int64_t b_sa_flag8(int t, int k_tiles, int kt, int n, int r) {
+  return (int64_t(t) * k_tiles + kt) * n * 9 + n * 8 + b_sa_pos8(n, r);
+}
+
+// Compact activation scale tiles of the raw FP16 path, one block of n * 8 bytes per (n-tile t,
+// K tile kt): the E4M3 scale of token row r (column r of the wgmma tile), k16 step kb of the K
+// tile sits at kb * n + q * (n / 4) + i * 2 + j with r = 8 i + 2 q + j (q = lane % 4 of the
+// accumulator fragment). A thread of quad lane q reads its n / 4 bytes of step kb contiguously.
+__host__ __device__ constexpr int64_t b_sa_byte(int t, int k_tiles, int kt, int n, int r, int kb) {
+  return (int64_t(t) * k_tiles + kt) * n * 8 + kb * n + ((r >> 1) & 3) * (n / 4) + (r >> 3) * 2 +
+         (r & 1);
+}
+
 // GEMM1 of a MoE call whose GEMMs differ in n (Cfg::kCrossN): the epilogue writes GEMM2's B tiles,
 // n2 = 1 << n2_shift rows each, directly. Output row p of expert e is row off = p -
 // expert_offset[e] of the expert: row off % n2 of n2-tile expert_tile_base2[e] + off / n2.
@@ -269,7 +314,15 @@ struct PrepArgs {
   uint8_t per_token;      // 1: per-token global scale (written to tok_scale)
   uint8_t recipe;         // kRecipe* bits
   uint8_t f16;            // B element type FP16 (else BF16)
-  int n;                  // kN of the GEMMs (n-tile size)
+  // 1: an NVFP4 x is written as raw FP16-embedded codes (E2M1 * 2^-14, no scale applied) with its
+  // E4M3 scales in x_sa_tiles (b_sa_byte layout) instead of dequantized values (Cfg::kRaw).
+  uint8_t raw;
+  uint8_t* x_sa_tiles;
+  // 1 (MoE only): the routing schedule in expert_offset / permuted_src / tile_* is already built
+  // by an earlier call; build the B tiles from it and run no routing launch. x rows are then
+  // indexed by permuted_src as is (pass top_k 1, tokens = expanded rows).
+  uint8_t tiles_only;
+  int n;  // kN of the GEMMs (n-tile size)
   int max_tiles;
   uint8_t x_global_per_expert;  // 1: x_global per local expert (per tensor, MoE only)
   // outputs
@@ -359,8 +412,15 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 
 // CROSS_N_: GEMM1 writes GEMM2's B tiles of another n (CrossN); a separate instance, so that a
 // call whose GEMMs share n runs the kernels without it.
+// RAW_: the raw-code path (NVFP4 weights x NVFP4 activations). The wgmma operands are the FP4 codes
+// embedded into FP16 as they are (E2M1 * 2^-14, no scale applied, F16_ true); every k16 step is an
+// independent partial P (scale-d 0) that the FP32 accumulators take as acc += P * sw * sa, with sw
+// the weight scale of the row and sa the activation scale of the token.
+// With MXFP4 weights (UE8M0 SF) RAW_ is the Q8 path (kQ8, F16_ false): MXFP8 or MXFP4 activations,
+// e4m3 wgmma m64nNk32 on codes embedded as they are (E2M1 * 2^-6, MXFP8 activation bytes
+// unchanged), every k32 step an independent partial P, acc += P * 2^(e_w + e_a + c - 254).
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
-          bool CROSS_N_ = false>
+          bool CROSS_N_ = false, bool RAW_ = false>
 struct Cfg {
   static constexpr int kCtaM = CTA_M_;
   static constexpr int kN = N_;
@@ -370,6 +430,8 @@ struct Cfg {
   static constexpr int kEpi = EPI_;
   static constexpr APath kAPath = AP_;
   static constexpr bool kCrossN = CROSS_N_;
+  static constexpr bool kRaw = RAW_;
+  static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
   static constexpr int kTileK = 128;  // 8 x k16 per stage
   static constexpr int kConsumerWarpGroups = 2;
@@ -385,6 +447,10 @@ struct Cfg {
                 "N must be a power of two in [8, 256]");
   static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
   static_assert(kStages >= 2, "at least two stages");
+  static_assert(!kRaw || ((kQ8 ? !kF16 : kF16) && !kCrossN && kN >= 16 && kAccPerThread <= 64),
+                "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
+                "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
+                "again)");
   static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 65536, "register file");
 };
 

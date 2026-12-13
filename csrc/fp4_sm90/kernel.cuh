@@ -147,6 +147,20 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
     TVM_FFI_CHECK(g.sched.expert_offset == nullptr, ValueError)
         << "SM90 FP4 GEMM: row-major activations take a single expert";
   }
+  if constexpr (Cfg::kRaw) {
+    TVM_FFI_CHECK(b.tiled == 1 && b.sa != nullptr && (reinterpret_cast<uintptr_t>(b.sa) & 15) == 0,
+                  ValueError)
+        << "SM90 FP4 GEMM: the raw-code path takes tiled activations with 16-byte aligned "
+           "activation scales";
+  }
+  if constexpr (Cfg::kQ8) {
+    static_assert(Cfg::kAPath == APath::kN1, "the Q8 path reads the native A stage");
+    TVM_FFI_CHECK(b.q8_c == 6 || b.q8_c == 12, ValueError)
+        << "SM90 FP4 GEMM: the Q8 correction must be 6 (MXFP8 x) or 12 (MXFP4 x), got "
+        << int(b.q8_c);
+    TVM_FFI_CHECK(a.k % 32 == 0, ValueError)
+        << "SM90 FP4 GEMM: the Q8 path needs K % 32 == 0, got " << a.k;
+  }
   if constexpr (Cfg::kCrossN) {
     static_assert(!epi_gemm2(Cfg::kEpi) && epi_fq(Cfg::kEpi) == Fq::kNvfp4,
                   "cross n is the NVFP4 GEMM1 epilogue");
