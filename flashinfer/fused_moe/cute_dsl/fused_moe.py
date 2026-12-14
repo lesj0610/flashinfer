@@ -1504,7 +1504,8 @@ class CuteDslMoEWrapper:
     parameter or `autotune()` context.
 
     Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM80 to SM90 run the SM80 path of :func:`cute_dsl_fused_moe`.
+    limited to SM100 and SM103. SM80 to SM90 run the SM80 path of :func:`cute_dsl_fused_moe`;
+    SM90 runs the SM100 weights on its SM90 path (``flashinfer.fused_moe.sm90``).
 
     Attributes:
         num_experts: Total number of experts.
@@ -1993,7 +1994,7 @@ class CuteDslMoEWrapper:
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
         if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
-            # Below SM100: the functional API's SM80 path under this configuration.
+            # Below SM100: the functional API's SM90 or SM80 path under this configuration.
             return cute_dsl_fused_moe(
                 x, x_sf, token_selected_experts, token_final_scales, w1_weight, w1_weight_sf,
                 w1_alpha, fc2_input_scale, w2_weight, w2_weight_sf, w2_alpha, self.num_experts,
@@ -2003,8 +2004,10 @@ class CuteDslMoEWrapper:
                 swiglu_limit=self.swiglu_limit, situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta, quant_mode=self.quant_mode,
                 per_token_scale=per_token_scale, tactic=tactic, nvfp4_4over6=nvfp4_4over6,
+                use_fused_finalize=self.use_fused_finalize,
                 clamped_relu2_limit=self.clamped_relu2_limit,
                 routing_weights_before_fc2=self.routing_weights_before_fc2,
+                swap_ab=self.swap_ab,
             )  # fmt: skip
         validate_pre_fc2_options(
             self.routing_weights_before_fc2,
@@ -2117,7 +2120,9 @@ class CuteDslMoEWrapper:
         return runner(inputs, tactic=best_tactic, **runner_kwargs, **recipe_kwargs)
 
     def get_valid_tactics(self) -> list:
-        """Return list of valid tactics for this MoE configuration."""
+        """Return list of valid tactics for this MoE configuration. Below SM100 (SM90 included)
+        these are the SM80 tactics of the packed weights; the SM100 weights on SM90 take the
+        tactics of ``flashinfer.fused_moe.sm90`` (``SM90_FP4_TACTICS``) instead."""
         cuda = torch.cuda.is_available()
         if (
             cuda and torch.cuda.get_device_capability(self.device)[0] < 10
@@ -2338,7 +2343,9 @@ def cute_dsl_fused_moe(
     Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
     limited to SM100 and SM103. SM80 to SM90 run W4A4 and W4A16 on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
-    those of :func:`prepare_sm80_mxfp4_weights` (their global scales in the alphas).
+    those of :func:`prepare_sm80_mxfp4_weights` (their global scales in the alphas). SM90 runs
+    the SM100 weights on ``flashinfer.fused_moe.sm90`` instead, W4A4 with per-token activation
+    scales and a 4over6 recipe included.
     This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
 

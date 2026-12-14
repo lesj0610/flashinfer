@@ -4,7 +4,8 @@
 ``csrc/w4a16_moe_sm80.cu`` module loader, the epilogue extensions, the tactic runner, the SM80 W4A16
 MoE and the routing and gate bodies of ``trtllm_fp4_block_scale_moe``,
 ``trtllm_fp4_block_scale_routed_moe`` and ``cutlass_fused_moe`` that ``core`` delegates to on these
-architectures.
+architectures. On SM90 the weights decide: the SM100 weights run on ``flashinfer.fused_moe.sm90``
+(wgmma), the packed weights of ``prepare_sm80_*`` on the SM80 kernels (``_sm90_native_weights``).
 """
 
 import functools
@@ -39,7 +40,7 @@ from ..tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
     RoutingMethodType,
 )
-from ..utils import device_support_pdl
+from ..utils import device_support_pdl, get_compute_capability
 from dataclasses import dataclass, replace
 from typing import Any, List, Optional, Sequence, Tuple
 from .core import (
@@ -816,6 +817,33 @@ def _trtllm_fp4_sm80_moe(
     return res + ([act_out] if lora is not None else [])
 
 
+def _sm90_native_weights(*tensors) -> bool:
+    """SM90 runs the SM100 weights (E4M3 or int32 block scales) on ``sm90.driver``; the packed
+    weights of ``prepare_sm80_*`` (uint8 bytes holding codes and block scales) run the SM80
+    kernels there, as below SM90."""
+    return not any(
+        isinstance(t, torch.Tensor) and t.dim() == 2 and t.dtype == torch.uint8
+        for t in tensors
+    )
+
+
+def _sm90_native_cute_dsl_scales(
+    w1_weight_sf, w2_weight_sf, hidden: int, intermediate_size: int, gated: bool
+) -> bool:
+    """``_sm90_native_weights`` for the CuTe DSL entry, whose SM100 scales may also be flat uint8
+    bytes ``[E, padded scale bytes]`` (``sm90/weights.py``): dtype alone does not tell them from
+    the packed weights. Those hold the codes with the scales, the per-expert bytes of
+    ``_w4a16_sm80_geometry``, always more than the scales alone."""
+    sizes = (
+        _w4a16_sm80_geometry(intermediate_size * (2 if gated else 1), hidden, gated)[3],
+        _w4a16_sm80_geometry(hidden, intermediate_size, False)[3],
+    )
+    return not any(
+        sf.dim() == 2 and sf.dtype == torch.uint8 and sf.shape[1] == size
+        for sf, size in zip((w1_weight_sf, w2_weight_sf), sizes, strict=True)
+    )
+
+
 def _cutlass_fused_moe_sm80(a):
     activation_type = a["activation_type"]
     cluster_size = a["cluster_size"]
@@ -864,6 +892,19 @@ def _cutlass_fused_moe_sm80(a):
             and fc1_expert_weights.dtype == torch.uint8
         )
     )
+    if (
+        major == 9
+        and (is_nvfp4 or mxfp4)
+        and _sm90_native_weights(*(quant_scales or ()))
+    ):
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver); MXFP4 is not yet.
+        if not is_nvfp4:
+            raise NotImplementedError(
+                "cutlass_fused_moe MXFP4 is not implemented on SM90 yet."
+            )
+        from .sm90.driver import cutlass_fp4_sm90_moe
+
+        return [cutlass_fp4_sm90_moe(a, resolve_nvfp4_4over6(nvfp4_4over6))]
     if major < 10 and (is_nvfp4 or mxfp4):
         # NVFP4 (prepare_sm80_nvfp4_weights): quant_scales is [a1, w1 packed weights, alpha1, a2,
         # w2 packed weights, alpha2], the 16-bit input quantized as it is routed (or NVFP4 input
@@ -1032,10 +1073,17 @@ def _trtllm_fp4_block_scale_sm80(a):
             "routing_logits must be [num_tokens, num_experts], routing_bias BF16 or FP32 "
             "[num_experts]."
         )
+    # SM90 runs the SM100 tuples on the native weights (sm90.driver), with the ids; the packed
+    # weights of prepare_sm80_* run the SM80 kernels.
+    major = get_compute_capability(hidden_states.device)[0]
+    sm90 = major == 9 and _sm90_native_weights(
+        a["gemm1_weights_scale"], a["gemm2_weights_scale"]
+    )
     # The SM80 kernels look each slot's expert up as they route, unless the ids are replayed,
     # local to an EP rank (fewer local experts than routed) or returned unfinalized.
     gather = (
-        routing_replay_out is not None
+        sm90
+        or routing_replay_out is not None
         or local_expert_offset
         or local_num_experts != routing_logits.shape[1]
         or not do_finalize
@@ -1044,7 +1092,12 @@ def _trtllm_fp4_block_scale_sm80(a):
         routing_logits, routing_bias, routing_method_type, top_k, n_group, topk_group,
         routed_scaling_factor, norm_topk_prob, enable_pdl, _nfse, bool(gather),
     )  # fmt: skip
-    res = _trtllm_fp4_sm80_moe(a, ids, weights, *slot_experts)
+    if sm90:
+        from .sm90.driver import trtllm_fp4_sm90_moe
+
+        res = trtllm_fp4_sm90_moe(a, ids, weights)
+    else:
+        res = _trtllm_fp4_sm80_moe(a, ids, weights, *slot_experts)
     if routing_replay_out is not None:  # a call that runs
         routing_replay_out[: ids.shape[0]].copy_(ids[:, :top_k])
     return res
@@ -1076,4 +1129,11 @@ def _trtllm_fp4_block_scale_routed_sm80(a):
         shared = (shared + num_experts).to(ids.dtype).expand(ids.shape[0], -1)
         ids = torch.cat((ids, shared), 1)
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
+    if get_compute_capability(hidden_states.device)[0] == 9 and _sm90_native_weights(
+        a["gemm1_weights_scale"], a["gemm2_weights_scale"]
+    ):
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver).
+        from .sm90.driver import trtllm_fp4_sm90_moe
+
+        return trtllm_fp4_sm90_moe(a, ids, weights)
     return _trtllm_fp4_sm80_moe(a, ids, weights)

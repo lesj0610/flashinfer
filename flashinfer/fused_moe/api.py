@@ -597,8 +597,9 @@ _CUTILE_SUPPORTED_ACTIVATIONS = (
 
 # NVFP4 CUTLASS fused MoE matches the flat-API skip: SM100/SM110/SM12x.
 # Major 10/11/12 covers SM100/103/107, SM110, and SM120/121. SM8x runs
-# ``grouped_gemm_runners_sm8x``.
-_CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
+# ``grouped_gemm_runners_sm8x``. SM90 runs its per-tensor 4over6
+# configurations through flashinfer.fused_moe.sm90.
+_CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # Per-tensor FP8 follows the dense CUTLASS architecture list; SM80/86/87, which
 # the CUTLASS module has no FP8 kernel for, run ``grouped_gemm_runners_sm8x``.
@@ -640,12 +641,13 @@ class TrtllmFp4Config:
     ``supported(arch)`` reflects the routed-MoE cubin manifest. Variant-specific
     restrictions are applied by ``TrtllmFp4RoutedRunner.check_support()``:
     NVFP4/MXFP4 support SM100/SM103/SM107, while W4A16 supports SM100/SM107
-    and remains disabled on SM103.
+    and remains disabled on SM103. SM90 runs NVFP4 x NVFP4 per-token 4over6
+    on the same view (``flashinfer.fused_moe.sm90``).
     """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _TRTLLM_ROUTED_ARCHS
+        return arch in _TRTLLM_ROUTED_ARCHS or arch == 90
 
     @staticmethod
     def prepare_weights(
@@ -2306,7 +2308,8 @@ class CutlassNvfp4Config:
     ``TrtllmFp4Config.prepare_activations``.
 
     This config is not in the default backend search list. Select it
-    explicitly with ``BackendOptions((CutlassNvfp4Config(),))``.
+    explicitly with ``BackendOptions((CutlassNvfp4Config(),))``. SM90 runs
+    its per-tensor 4over6 configurations (``flashinfer.fused_moe.sm90``).
     """
 
     @classmethod
@@ -2742,15 +2745,17 @@ class CuteDslConfig:
     ``prepare_weights`` is static: even when called through a config instance,
     pass ``swap_ab=True`` explicitly to select that layout.
     W4A16 always uses activations on B; False selects its in-kernel transpose
-    for compatibility with the original 64-row layout.
+    for compatibility with the original 64-row layout. SM90 runs W4A4
+    per-token 4over6 on the same view (``flashinfer.fused_moe.sm90``).
     """
 
     swap_ab: bool = False
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        # SM100, SM103 (Blackwell) + SM107 (Rubin) — tighten when CuteDSL adds more targets
-        return arch in (100, 103, 107)
+        # SM100, SM103 (Blackwell) + SM107 (Rubin) — tighten when CuteDSL adds more targets;
+        # SM90 through flashinfer.fused_moe.sm90.
+        return arch in (100, 103, 107) or arch == 90
 
     @staticmethod
     def prepare_weights(

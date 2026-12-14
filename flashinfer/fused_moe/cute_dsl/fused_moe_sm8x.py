@@ -3,7 +3,9 @@
 """CuTe-DSL fused MoE below SM100 (SM80 to SM90): the SM80 body of ``cute_dsl_fused_moe``.
 
 ``cute_dsl_fused_moe`` delegates here on these architectures; the SM80 W4A16 MoE itself lives in
-``w4a16_moe_sm80``.
+``w4a16_moe_sm80``. On SM90 the weights decide: the SM100 weights run on
+``flashinfer.fused_moe.sm90``, the packed weights of ``prepare_sm80_*`` (told apart by their
+per-expert bytes, as the SM100 scales may be flat uint8 too) on the SM80 kernels.
 """
 
 import torch
@@ -11,7 +13,7 @@ import torch
 from ...quantization.nvfp4_quantization_utils import _UNSET, resolve_nvfp4_4over6
 from ...tllm_enums import ActivationType
 from ...utils import check_shape_dtype_device
-from .fused_moe import _check_gemm2_input_scale
+from .fused_moe import _check_clamped_relu2_supported, _check_gemm2_input_scale
 from .moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_clamped_relu2_config,
@@ -55,21 +57,57 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     # W4A8 prepare_sm80_mxfp4_weights, their global scales in the alphas), which hold
     # the weights too, in the weight-scale slots: the weights give only shapes.
     # localized_* (per-domain copies of these weights) only steer the SM100 kernels.
-    if swap_ab:  # SM100 and SM103 only, as SM100's check below
+    from ..w4a16_moe_sm80 import _sm90_native_cute_dsl_scales
+
+    activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
+    sm90_arch = torch.cuda.get_device_capability(x.device)[0] == 9
+    sm90 = sm90_arch and _sm90_native_cute_dsl_scales(
+        w1_weight_sf, w2_weight_sf, w2_weight.shape[1], w2_weight.shape[2] * 2, gated
+    )
+    # swap_ab: SM100 and SM103, and SM90 on the native weights, as SM100's check below
+    if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size
 
+        if sm90_arch and not sm90:  # the packed weights have no swap_ab layout
+            raise ValueError(
+                "CuTe DSL MoE swap_ab=True requires SM100 or SM103, or the SM100 weights on SM90"
+            )
         _cute_dsl_gated_weight_group_size(x.device, swap_ab)
-    activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
     validate_cute_dsl_moe_clamped_relu2_config(
         activation, clamped_relu2_limit, x.device
     )
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
     w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
     w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
+    if sm90:  # SM90's W4A16 has SM100's ClampedRelu2 rejection, at SM100's place
+        _check_clamped_relu2_supported(activation, quant_mode, x.device)
     validate_pre_fc2_routing(
         routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab,
         per_token_scale=pt, localized_weights=localized_weights is not None,
     )  # fmt: skip
+    if sm90:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver).
+        from ..sm90.driver import cute_dsl_fp4_sm90_moe
+        from ..w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+
+        if isinstance(tactic, (tuple, list)) and tuple(tactic) in W4A16_SM80_TACTICS:
+            raise ValueError(  # the driver would read its (row tile, ...) as (cta_m, n, stages)
+                f"CuTe DSL MoE on the SM100 weights takes an SM90 tactic, not the SM80 {tactic}"
+            )
+        if quant_mode == "w4a16":  # its checks, in SM100's order, are the driver's
+            return cute_dsl_fp4_sm90_moe(a, activation, swap_ab)
+        shape = (x.shape[0], w2_weight.shape[1])
+        if moe_output is None:
+            moe_output = x.new_empty(shape, dtype=output_dtype)
+        else:
+            check_shape_dtype_device(
+                moe_output, shape, output_dtype, x.device, "moe_output"
+            )
+        if pt and nvfp4_4over6 is not _UNSET:  # as on SM100
+            recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+            _check_gemm2_input_scale(fc2_input_scale, recipe)
+        a["moe_output"] = moe_output  # the driver reads the allocated output
+        return cute_dsl_fp4_sm90_moe(a, activation, swap_ab)
     x16 = (torch.bfloat16, torch.float16)
     if quant_mode == "w4a16" and (x_sf is not None or fc2_input_scale is not None):
         raise ValueError(  # as on SM100

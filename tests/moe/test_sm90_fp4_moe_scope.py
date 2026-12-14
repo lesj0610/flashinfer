@@ -1,0 +1,802 @@
+"""CPU-only tests of the SM90 FP4 MoE entry points' input checks.
+
+Each entry point of ``flashinfer.fused_moe.sm90`` checks its inputs as the SM100 op does, in the
+same order and with the same exception type and wording, before it launches anything. These
+tests reach only those checks, with CPU tensors, so they run without a GPU.
+
+Copyright (c) 2026 by FlashInfer team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+"""
+
+import pytest
+import torch
+
+from flashinfer.fused_moe import core, w4a16_moe_sm80
+from flashinfer.fused_moe.cute_dsl.fused_moe import _check_clamped_relu2_supported
+from flashinfer.fused_moe.sm90 import driver
+from flashinfer.tllm_enums import (
+    DEFAULT_SWIGLU_ALPHA,
+    DEFAULT_SWIGLU_BETA,
+    DEFAULT_SWIGLU_LIMIT,
+    ActivationType,
+)
+
+_TOKENS, _HIDDEN, _TOP_K = 4, 128, 2
+
+
+def _trtllm_args(**overrides):
+    """``trtllm_fp4_sm90_moe``'s arguments up to its output check (CPU tensors)."""
+    ones = torch.ones(8, dtype=torch.float32)
+    args = dict(
+        hidden_states=torch.zeros(_TOKENS, _HIDDEN // 2, dtype=torch.uint8),
+        hidden_states_scale=torch.zeros(_TOKENS * (_HIDDEN // 16), dtype=torch.uint8),
+        per_token_scale=None,
+        activation_type=int(ActivationType.Relu2),
+        output1_scale_scalar=ones,
+        output1_scale_gate_scalar=ones,
+        output2_scale_scalar=ones,
+        nvfp4_4over6=None,
+        gemm1_weights=torch.zeros(8, 256, _HIDDEN // 2, dtype=torch.uint8),
+        intermediate_size=256,
+        local_num_experts=8,
+        num_experts=8,
+        do_finalize=True,
+        output=None,
+    )
+    args.update(overrides)
+    return args
+
+
+def _trtllm_call(**overrides):
+    ids = torch.zeros(_TOKENS, _TOP_K, dtype=torch.int32)
+    weights = torch.ones(_TOKENS, _TOP_K, dtype=torch.bfloat16)
+    return driver.trtllm_fp4_sm90_moe(_trtllm_args(**overrides), ids, weights)
+
+
+def _cute_dsl_args(**overrides):
+    """``cute_dsl_fp4_sm90_moe``'s arguments (CPU tensors), per tensor."""
+    args = dict(
+        x=torch.zeros(_TOKENS, _HIDDEN // 2, dtype=torch.uint8),
+        x_sf=torch.zeros(_TOKENS * (_HIDDEN // 16), dtype=torch.uint8),
+        per_token_scale=None,
+        nvfp4_4over6=None,
+        swiglu_alpha=DEFAULT_SWIGLU_ALPHA,
+        swiglu_beta=DEFAULT_SWIGLU_BETA,
+        swiglu_limit=DEFAULT_SWIGLU_LIMIT,
+        output_dtype=torch.bfloat16,
+        quant_mode="w4a4",
+        fc2_input_scale=torch.ones(1, dtype=torch.float32),
+        situ_beta=None,
+        clamped_relu2_limit=None,
+        routing_weights_before_fc2=False,
+        localized_weights=None,
+    )
+    args.update(overrides)
+    return args
+
+
+class TestLocalizedWeights:
+    def test_routing_metadata_is_rejected_first(self, monkeypatch):
+        """core.py's check of the SM100 op comes before every other localized check."""
+        monkeypatch.setattr(
+            core, "_flatten_localized_moe_args", lambda *_: ([torch.zeros(1)], [1], 1)
+        )
+        with pytest.raises(
+            ValueError, match="localized_weights does not support routing_metadata"
+        ):
+            driver._check_localized(
+                {"routing_metadata": object(), "workspace_buffer": object()},
+                torch.zeros(1, dtype=torch.uint8),
+            )
+
+
+class TestTrtllmOutput:
+    """``output`` of a finalized call, checked as core.py's SM100 op does."""
+
+    def test_dtype(self):
+        output = torch.zeros(_TOKENS, _HIDDEN, dtype=torch.float16)
+        with pytest.raises(ValueError, match="Invalid dtype of output"):
+            _trtllm_call(output=output)
+
+    def test_rows(self):
+        output = torch.zeros(_TOKENS + 1, _HIDDEN, dtype=torch.bfloat16)
+        with pytest.raises(
+            AssertionError,
+            match=rf"output.shape\[0\]={_TOKENS + 1} must be equal to {_TOKENS}",
+        ):
+            _trtllm_call(output=output)
+
+    def test_columns(self):
+        output = torch.zeros(_TOKENS, _HIDDEN + 1, dtype=torch.bfloat16)
+        with pytest.raises(
+            AssertionError,
+            match=rf"output.shape\[1\]={_HIDDEN + 1} must be less than or equal to "
+            rf"{_HIDDEN}",
+        ):
+            _trtllm_call(output=output)
+
+    def test_dtype_is_checked_before_rows(self):
+        output = torch.zeros(_TOKENS + 1, _HIDDEN, dtype=torch.float16)
+        with pytest.raises(ValueError, match="Invalid dtype of output"):
+            _trtllm_call(output=output)
+
+
+class TestTrtllmIgnoredActivationParameters:
+    """Non-gated activations ignore gemm1_alpha, gemm1_beta and gemm1_clamp_limit."""
+
+    @pytest.mark.parametrize(
+        "activation", [ActivationType.Relu2, ActivationType.Identity]
+    )
+    @pytest.mark.parametrize("name", ["gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit"])
+    def test_not_rejected_as_unsupported(self, activation, name):
+        # The call stops at the output check, past the check that rejects parameters.
+        output = torch.zeros(_TOKENS, _HIDDEN, dtype=torch.float16)
+        with pytest.raises(ValueError, match="Invalid dtype of output"):
+            _trtllm_call(
+                activation_type=int(activation),
+                output=output,
+                **{name: torch.ones(8, dtype=torch.float32)},
+            )
+
+    @pytest.mark.parametrize("name", ["gemm1_bias", "gemm2_bias"])
+    def test_biases_are_unchanged(self, name):
+        output = torch.zeros(_TOKENS, _HIDDEN, dtype=torch.float16)
+        with pytest.raises(ValueError, match="Invalid dtype of output"):
+            _trtllm_call(output=output, **{name: torch.ones(8, 256)})
+
+    def test_other_unsupported_input_is_still_rejected(self):
+        with pytest.raises(NotImplementedError, match="routing_metadata"):
+            _trtllm_call(routing_metadata=object())
+
+
+class TestCuteDslW4A4Checks:
+    """W4A4 inputs, checked in SM100's order (TypeError, then the two ValueErrors)."""
+
+    def _call(self, **overrides):
+        return driver.cute_dsl_fp4_sm90_moe(
+            _cute_dsl_args(**overrides), ActivationType.Swiglu, False
+        )
+
+    def test_packed_input(self):
+        x = torch.zeros(_TOKENS, _HIDDEN, dtype=torch.bfloat16)
+        with pytest.raises(
+            TypeError, match="quant_mode='w4a4' requires packed uint8 input"
+        ):
+            self._call(x=x)
+
+    def test_input_scale(self):
+        with pytest.raises(ValueError, match="x_sf is required for block-scaled MoE"):
+            self._call(x_sf=None)
+
+    def test_fc2_input_scale(self):
+        with pytest.raises(
+            ValueError, match="fc2_input_scale is required when quant_mode='w4a4'"
+        ):
+            self._call(fc2_input_scale=None)
+
+    def test_order(self):
+        x = torch.zeros(_TOKENS, _HIDDEN, dtype=torch.bfloat16)
+        with pytest.raises(TypeError):
+            self._call(x=x, x_sf=None, fc2_input_scale=None)
+        with pytest.raises(ValueError, match="x_sf is required"):
+            self._call(x_sf=None, fc2_input_scale=None)
+
+    @pytest.mark.parametrize(
+        "per_token", [False, True], ids=["per-tensor", "per-token"]
+    )
+    def test_empty_fc2_input_scale(self, per_token):
+        """An empty scale fails in ``reshape(1)``, as SM100's per-token quantizer's does
+        (SM100's per-tensor path has no check of its own)."""
+        pt = torch.ones(_TOKENS, dtype=torch.float32) if per_token else None
+        with pytest.raises(
+            RuntimeError, match=r"shape '\[1\]' is invalid for input of size 0"
+        ):
+            self._call(fc2_input_scale=torch.ones(0), per_token_scale=pt)
+
+    @pytest.mark.parametrize(
+        "scale",
+        [1.0, torch.ones(1, dtype=torch.bfloat16), torch.ones(1, dtype=torch.float64)],
+        ids=["float", "bf16", "fp64"],
+    )
+    def test_per_tensor_fc2_input_scale_type(self, scale):
+        """Per tensor, SM100 reads a float32 pointer: no float, no other dtype."""
+        with pytest.raises(TypeError, match="must be a float32 tensor"):
+            self._call(fc2_input_scale=scale)
+
+    def test_per_tensor_fc2_input_scale_device(self):
+        with pytest.raises(ValueError, match="must be on the input device"):
+            self._call(fc2_input_scale=torch.ones(1, device="meta"))
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float8_e4m3fn])
+    def test_intermediate_dtype(self, dtype):
+        with pytest.raises(
+            ValueError,
+            match="supports only torch.float16 and torch.bfloat16 intermediate dtypes",
+        ):
+            self._call(output_dtype=dtype)
+
+    @pytest.mark.parametrize("name", ["situ_beta", "clamped_relu2_limit"])
+    def test_unsupported_params_are_not_implemented(self, name):
+        with pytest.raises(NotImplementedError, match="SM90 FP4 MoE"):
+            self._call(**{name: 1.0})
+
+
+_INTER, _EXPERTS = 256, 8
+_LOG2E = 1.4426950408889634
+
+
+def _w4a16_args(**overrides):
+    """``cute_dsl_fp4_sm90_moe``'s arguments for ``quant_mode="w4a16"`` (CPU tensors): BF16 ``x``
+    and no activation scales, up to the checks the CPU reaches (before the weight views)."""
+    args = _cute_dsl_args(
+        x=torch.zeros(_TOKENS, _HIDDEN, dtype=torch.bfloat16),
+        x_sf=None,
+        fc2_input_scale=None,
+        quant_mode="w4a16",
+        situ_linear_beta=None,
+        token_selected_experts=torch.zeros(_TOKENS, _TOP_K, dtype=torch.int32),
+        token_final_scales=torch.ones(_TOKENS, _TOP_K, dtype=torch.float32),
+        w1_weight=torch.zeros(_EXPERTS, 2 * _INTER, _HIDDEN // 2, dtype=torch.uint8),
+        w2_weight=torch.zeros(_EXPERTS, _HIDDEN, _INTER // 2, dtype=torch.uint8),
+        moe_output=None,
+        num_experts=_EXPERTS,
+        num_local_experts=None,
+        local_expert_offset=0,
+        tactic=None,
+        use_fused_finalize=True,
+    )
+    args.update(overrides)
+    return args
+
+
+class TestCuteDslW4A16Checks:
+    """W4A16 inputs, checked in SM100's order and wording (``cute_dsl_fused_moe``'s)."""
+
+    def _call(self, activation=ActivationType.Swiglu, **overrides):
+        return driver.cute_dsl_fp4_sm90_moe(_w4a16_args(**overrides), activation, False)
+
+    def test_localized_weights(self):
+        with pytest.raises(
+            NotImplementedError,
+            match="locality-domain localization is implemented for the W4A4 path only",
+        ):
+            self._call(localized_weights=object())
+
+    @pytest.mark.parametrize(
+        "name,value",
+        [
+            ("x_sf", torch.zeros(_TOKENS, dtype=torch.uint8)),
+            ("fc2_input_scale", torch.ones(1, dtype=torch.float32)),
+            ("per_token_scale", torch.ones(_TOKENS, dtype=torch.float32)),
+        ],
+    )
+    def test_activation_scales(self, name, value):
+        with pytest.raises(
+            ValueError,
+            match="x_sf, fc2_input_scale, and per_token_scale must be None "
+            "when quant_mode='w4a16'",
+        ):
+            self._call(**{name: value})
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    def test_output_dtype(self, dtype):
+        with pytest.raises(ValueError, match="W4A16 only supports BF16 output"):
+            self._call(output_dtype=dtype)
+
+    def test_fp16_input(self):
+        with pytest.raises(TypeError, match="W4A16 requires x.dtype=torch.bfloat16"):
+            self._call(x=torch.zeros(_TOKENS, _HIDDEN, dtype=torch.float16))
+
+    def test_packed_input(self):
+        with pytest.raises(TypeError, match="W4A16 requires x.dtype=torch.bfloat16"):
+            self._call(x=torch.zeros(_TOKENS, _HIDDEN // 2, dtype=torch.uint8))
+
+    def test_token_final_scales_dtype(self):
+        with pytest.raises(
+            TypeError, match="W4A16 requires token_final_scales.dtype=torch.float32"
+        ):
+            self._call(
+                token_final_scales=torch.ones(_TOKENS, _TOP_K, dtype=torch.bfloat16)
+            )
+
+    def test_input_shape(self):
+        with pytest.raises(ValueError, match="x must have shape"):
+            self._call(x=torch.zeros(_TOKENS, _HIDDEN // 2, dtype=torch.bfloat16))
+
+    def test_output_shape(self):
+        with pytest.raises(ValueError, match="moe_output must have shape"):
+            self._call(
+                moe_output=torch.zeros(_TOKENS, _HIDDEN // 2, dtype=torch.bfloat16)
+            )
+
+    @pytest.mark.parametrize(
+        "activation,rows",
+        [
+            (ActivationType.Swiglu, _INTER),
+            (ActivationType.GegluTanh, _INTER),
+            (ActivationType.Relu2, 2 * _INTER),
+        ],
+    )
+    def test_gemm1_rows(self, activation, rows):
+        """The last check the CPU reaches: GEMM1's rows follow the activation's gating."""
+        w1 = torch.zeros(_EXPERTS, rows, _HIDDEN // 2, dtype=torch.uint8)
+        with pytest.raises(ValueError, match="w1_weight dim 1 must be"):
+            self._call(activation, w1_weight=w1)
+
+    def test_order(self):
+        """localization, scales, output dtype, ``x`` dtype, then the routing weights' dtype."""
+        bad = dict(
+            localized_weights=object(),
+            x_sf=torch.zeros(1, dtype=torch.uint8),
+            output_dtype=torch.float16,
+            x=torch.zeros(_TOKENS, _HIDDEN, dtype=torch.float16),
+            token_final_scales=torch.ones(_TOKENS, _TOP_K, dtype=torch.bfloat16),
+        )
+        for name, error in [
+            ("localized_weights", NotImplementedError),
+            ("x_sf", ValueError),
+            ("output_dtype", ValueError),
+            ("x", TypeError),
+            ("token_final_scales", TypeError),
+        ]:
+            with pytest.raises(error):
+                self._call(**bad)
+            del bad[name]
+
+    def test_clamped_relu2(self):
+        """The hook's rejection, ahead of every check above (SM100's place and wording)."""
+        with pytest.raises(
+            ValueError,
+            match="ActivationType.ClampedRelu2 is not supported when quant_mode='w4a16'",
+        ):
+            _check_clamped_relu2_supported(
+                ActivationType.ClampedRelu2, "w4a16", torch.device("cpu")
+            )
+
+    def test_clamped_relu2_is_not_a_w4a16_activation(self):
+        assert not driver.sm90_fp4_moe_supports(
+            "cute_dsl",
+            per_token=False,
+            activation_type=int(ActivationType.ClampedRelu2),
+            w4a16=True,
+        )
+
+
+class TestW4A16Constants:
+    """``Sm90W4A16``: SM100's FP32 activation constants (host double) and flags."""
+
+    def _epilogue(self, activation=ActivationType.Swiglu, **overrides):
+        args = _w4a16_args(**overrides)
+        return driver._w4a16_epilogue(activation, args)
+
+    def test_swiglu_default(self):
+        """The plain SwiGLU reads no constants."""
+        act, w4a16 = self._epilogue()
+        assert act == ActivationType.Swiglu and w4a16 == driver.Sm90W4A16(None, 0)
+
+    @pytest.mark.parametrize(
+        "name,value",
+        [("swiglu_alpha", 1.702), ("swiglu_beta", 1.0), ("swiglu_limit", 7.0)],
+    )
+    def test_swiglu_parameters(self, name, value):
+        act, w4a16 = self._epilogue(**{name: value})
+        assert act == ActivationType.Swiglu
+        assert w4a16.flags == driver.W4A16_FLAG_SWIGLU_PARAMS
+        alpha = value if name == "swiglu_alpha" else DEFAULT_SWIGLU_ALPHA
+        assert w4a16.consts[0] == -alpha * _LOG2E
+
+    @pytest.mark.parametrize(
+        "activation", [ActivationType.GegluTanh, ActivationType.Relu2]
+    )
+    def test_no_constants(self, activation):
+        act, w4a16 = self._epilogue(activation, swiglu_alpha=1.702)
+        assert act == activation
+        assert w4a16 == driver.Sm90W4A16(None, 0)
+
+    def test_situ(self):
+        act, w4a16 = self._epilogue(situ_beta=4.0, swiglu_alpha=1.702)
+        assert (
+            act == ActivationType.Situ
+        )  # SiTU is Swiglu with situ_beta; swiglu_* unread
+        assert w4a16 == driver.Sm90W4A16((4.0, 1.0 / 4.0, 0.0, 0.0), 0)
+
+    def test_situ_linear_beta(self):
+        act, w4a16 = self._epilogue(situ_beta=4.0, situ_linear_beta=25.0)
+        assert act == ActivationType.Situ
+        assert w4a16 == driver.Sm90W4A16(
+            (4.0, 1.0 / 4.0, 25.0, 1.0 / 25.0), driver.W4A16_FLAG_SITU_LINEAR_BETA
+        )
+
+    @pytest.mark.parametrize("use_fused_finalize", [False, True])
+    def test_fused_finalize_flag(self, monkeypatch, use_fused_finalize):
+        """``use_fused_finalize`` (SM100's default) sets flag bit 2 beside the activation's."""
+        seen = {}
+        monkeypatch.setattr(driver, "sm90_weight_view", lambda *_, **__: None)
+        monkeypatch.setattr(driver, "sm90_fp4_moe", lambda *_, **kw: seen.update(kw))
+        args = _w4a16_args(
+            use_fused_finalize=use_fused_finalize,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+            w1_weight_sf=None,
+            w2_weight_sf=None,
+            w1_alpha=None,
+            w2_alpha=None,
+        )
+        driver._cute_dsl_w4a16_sm90_moe(args, ActivationType.Swiglu, False)
+        fused = driver.W4A16_FLAG_FUSED_FINALIZE if use_fused_finalize else 0
+        assert seen["w4a16"] == driver.Sm90W4A16(
+            (4.0, 1.0 / 4.0, 25.0, 1.0 / 25.0),
+            driver.W4A16_FLAG_SITU_LINEAR_BETA | fused,
+        )
+
+    def test_constants_tensor(self):
+        t = driver._w4a16_consts_tensor((-_LOG2E, 0.0, 7.0, 0.0))
+        assert t.device.type == "cpu" and t.dtype == torch.float32
+        assert t.shape == (4,) and t.is_contiguous()
+        assert t[0].item() == torch.tensor(-_LOG2E, dtype=torch.float32).item()
+
+    @pytest.mark.parametrize(
+        "activation,expected",
+        [
+            (ActivationType.Swiglu, True),
+            (ActivationType.Situ, True),
+            (ActivationType.GegluTanh, True),
+            (ActivationType.Relu2, True),
+            (ActivationType.ClampedRelu2, False),
+            (ActivationType.Geglu, False),
+        ],
+    )
+    def test_supports(self, activation, expected):
+        # CuTe DSL NVFP4 x BF16 runs its activations; TRT-LLM MxE2m1 x BF16 runs SwiGLU only.
+        want = {
+            "trtllm": activation == ActivationType.Swiglu,
+            "cutlass": False,
+            "cute_dsl": expected,
+        }
+        for entry, ok in want.items():
+            assert (
+                driver.sm90_fp4_moe_supports(
+                    entry, per_token=False, activation_type=int(activation), w4a16=True
+                )
+                is ok
+            )
+
+
+class _Args(dict):
+    """The arguments of a gate body, the unset ones None."""
+
+    def __missing__(self, key):
+        return None
+
+
+class TestSm90DispatchByWeightFormat:
+    """On SM90 the SM100 weights run ``sm90.driver``; the packed weights of ``prepare_sm80_*``
+    (uint8 bytes in the block-scale slots) run the SM80 kernels, as they do below SM90."""
+
+    _E, _TOKENS_N = 8, 4
+
+    @staticmethod
+    def _scales(packed):
+        if packed:
+            return torch.zeros(8, 64, dtype=torch.uint8), torch.zeros(
+                8, 64, dtype=torch.uint8
+            )
+        return torch.zeros(8, 4, 16, dtype=torch.float8_e4m3fn), torch.zeros(
+            8, 4, 16, dtype=torch.float8_e4m3fn
+        )
+
+    @staticmethod
+    def _targets(monkeypatch):
+        seen = []
+        monkeypatch.setattr(
+            w4a16_moe_sm80, "get_compute_capability", lambda _device: (9, 0)
+        )
+        monkeypatch.setattr(w4a16_moe_sm80, "_check_sm80_device", lambda *_: None)
+        monkeypatch.setattr(
+            w4a16_moe_sm80,
+            "_trtllm_routing_sm80",
+            lambda logits, *_: (
+                torch.zeros(logits.shape[0], 2, dtype=torch.int32),
+                torch.ones(logits.shape[0], 2, dtype=torch.bfloat16),
+            ),
+        )
+        monkeypatch.setattr(
+            driver,
+            "trtllm_fp4_sm90_moe",
+            lambda *_, **__: seen.append("sm90") or ["sm90"],
+        )
+        monkeypatch.setattr(
+            w4a16_moe_sm80,
+            "_trtllm_fp4_sm80_moe",
+            lambda *_, **__: seen.append("sm80") or ["sm80"],
+        )
+        return seen
+
+    def _routed_args(self, packed):
+        s1, s2 = self._scales(packed)
+        return _Args(
+            _nfse=0,
+            activation_type=int(ActivationType.Relu2),
+            hidden_states=torch.zeros(self._TOKENS_N, _HIDDEN // 2, dtype=torch.uint8),
+            num_experts=self._E,
+            top_k=2,
+            topk_ids_tensor=torch.zeros(self._TOKENS_N, 2, dtype=torch.int32),
+            topk_weights=torch.ones(self._TOKENS_N, 2, dtype=torch.bfloat16),
+            gemm1_weights_scale=s1,
+            gemm2_weights_scale=s2,
+        )
+
+    def _flat_args(self, packed):
+        s1, s2 = self._scales(packed)
+        return _Args(
+            _nfse=0,
+            activation_type=int(ActivationType.Relu2),
+            hidden_states=torch.zeros(self._TOKENS_N, _HIDDEN // 2, dtype=torch.uint8),
+            local_expert_offset=0,
+            local_num_experts=self._E,
+            num_experts=self._E,
+            routing_logits=torch.zeros(self._TOKENS_N, self._E),
+            top_k=2,
+            do_finalize=True,
+            gemm1_weights_scale=s1,
+            gemm2_weights_scale=s2,
+        )
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_routed(self, monkeypatch, packed):
+        seen = self._targets(monkeypatch)
+        w4a16_moe_sm80._trtllm_fp4_block_scale_routed_sm80(self._routed_args(packed))
+        assert seen == ["sm80" if packed else "sm90"]
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_flat(self, monkeypatch, packed):
+        seen = self._targets(monkeypatch)
+        w4a16_moe_sm80._trtllm_fp4_block_scale_sm80(self._flat_args(packed))
+        assert seen == ["sm80" if packed else "sm90"]
+
+    def test_cutlass_weight_format(self):
+        f32 = torch.zeros(8, dtype=torch.float32)
+        native = torch.zeros(8, 128, 4, dtype=torch.int32)
+        packed = torch.zeros(8, 4096, dtype=torch.uint8)
+        native_w4a4 = [f32, native, f32, f32, native, f32]
+        assert w4a16_moe_sm80._sm90_native_weights(*native_w4a4)
+        assert not w4a16_moe_sm80._sm90_native_weights(
+            f32, packed, f32, f32, packed, f32
+        )
+        assert not w4a16_moe_sm80._sm90_native_weights(packed, f32, packed, f32)
+        assert w4a16_moe_sm80._sm90_native_weights()
+
+
+class TestSm90Nvfp44Over6Validation:
+    """The recipe check of the flat FP4 MoE APIs: on SM90 the packed weights of ``prepare_sm80_*``
+    run the SM80 kernels, which quantize BF16 hidden states per token (as below SM90); the SM100
+    weights run ``sm90.driver``, which does not."""
+
+    @staticmethod
+    def _code(monkeypatch, arch, scale, hidden_dtype=torch.bfloat16, per_token=True):
+        monkeypatch.setattr(core, "get_compute_capability", lambda _device: arch)
+        return core._trtllm_fp4_nvfp4_4over6_code(
+            core.NVFP44Over6Config(),
+            torch.ones(4) if per_token else None,
+            torch.zeros(4, _HIDDEN, dtype=hidden_dtype),
+            scale,
+        )
+
+    _PACKED = torch.zeros(8, 64, dtype=torch.uint8)
+    _NATIVE = torch.zeros(8, 4, 16, dtype=torch.float8_e4m3fn)
+
+    def test_sm90_packed_bf16(self, monkeypatch):
+        assert self._code(monkeypatch, (9, 0), self._PACKED) != 0
+
+    def test_sm90_native_bf16_is_rejected(self, monkeypatch):
+        with pytest.raises(ValueError, match="nvfp4_4over6 requires per_token_scale"):
+            self._code(monkeypatch, (9, 0), self._NATIVE)
+
+    def test_sm90_native_uint8(self, monkeypatch):
+        assert (
+            self._code(monkeypatch, (9, 0), self._NATIVE, hidden_dtype=torch.uint8) != 0
+        )
+
+    @pytest.mark.parametrize("scale", ["packed", "native"])
+    def test_below_sm90_bf16(self, monkeypatch, scale):
+        scale = self._PACKED if scale == "packed" else self._NATIVE
+        assert self._code(monkeypatch, (8, 0), scale) != 0
+
+    def test_sm90_packed_without_per_token_scale_is_rejected(self, monkeypatch):
+        with pytest.raises(ValueError, match="nvfp4_4over6 requires per_token_scale"):
+            self._code(monkeypatch, (9, 0), self._PACKED, per_token=False)
+
+    @pytest.mark.parametrize("recipe", [core.NVFP44Over6Config(), None])
+    def test_uint8_meta_hidden_states_skip_the_capability_lookup(self, recipe):
+        """The routing-tile query takes meta tensors: a uint8 one needs no device capability."""
+        hidden = torch.empty(4, _HIDDEN, dtype=torch.uint8, device="meta")
+        core._trtllm_fp4_nvfp4_4over6_code(recipe, torch.ones(4), hidden, self._NATIVE)
+
+
+class TestSm90CuteDslFlatDispatch:
+    """``cute_dsl_fused_moe``'s SM8x body on SM90: the SM100 weights run ``sm90.driver``, the
+    packed weights of ``prepare_sm80_*`` the SM80 kernels."""
+
+    _E = 8
+
+    @staticmethod
+    def _targets(monkeypatch):
+        seen = []
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
+        monkeypatch.setattr(
+            driver,
+            "cute_dsl_fp4_sm90_moe",
+            lambda *_, **__: seen.append("sm90") or "sm90",
+        )
+        monkeypatch.setattr(
+            w4a16_moe_sm80,
+            "_sm80_moe",
+            lambda *_, **__: seen.append("sm80") or "sm80",
+        )
+        return seen
+
+    # The weights of _args: Relu2 (not gated), K = _HIDDEN and intermediate size 128.
+    _PACKED_BYTES = (9216, 9216)  # _w4a16_sm80_geometry(128, 128, False)[3], twice
+    _NATIVE_BYTES = (128 * 8, 128 * 8)  # pad128(rows) * pad4(K / 16)
+
+    def _args(self, packed, flat=False, **overrides):
+        """``packed``: prepare_sm80_* bytes; else the SM100 weights, ``flat`` their uint8 bytes."""
+        if packed or flat:
+            sizes = self._PACKED_BYTES if packed else self._NATIVE_BYTES
+            w1_sf = torch.zeros(self._E, sizes[0], dtype=torch.uint8)
+            w2_sf = torch.zeros(self._E, sizes[1], dtype=torch.uint8)
+        else:
+            w1_sf = torch.zeros(self._E, 4, 16, dtype=torch.float8_e4m3fn)
+            w2_sf = torch.zeros(self._E, 4, 16, dtype=torch.float8_e4m3fn)
+        args = _Args(
+            activation_type=int(ActivationType.Relu2),
+            local_expert_offset=0,
+            num_experts=self._E,
+            output_dtype=torch.bfloat16,
+            quant_mode="w4a16",
+            routing_weights_before_fc2=False,
+            swap_ab=False,
+            swiglu_alpha=DEFAULT_SWIGLU_ALPHA,
+            swiglu_beta=DEFAULT_SWIGLU_BETA,
+            swiglu_limit=DEFAULT_SWIGLU_LIMIT,
+            token_final_scales=torch.ones(_TOKENS, _TOP_K),
+            token_selected_experts=torch.zeros(_TOKENS, _TOP_K, dtype=torch.int32),
+            top_k=_TOP_K,
+            w1_weight_sf=w1_sf,
+            w2_weight=torch.zeros(self._E, _HIDDEN, 64, dtype=torch.uint8),
+            w2_weight_sf=w2_sf,
+            x=torch.zeros(_TOKENS, _HIDDEN, dtype=torch.bfloat16),
+        )
+        args.update(overrides)
+        return args
+
+    @staticmethod
+    def _run(args):
+        from flashinfer.fused_moe.cute_dsl.fused_moe_sm8x import (
+            sm8x_cute_dsl_fused_moe_nvfp4,
+        )
+
+        return sm8x_cute_dsl_fused_moe_nvfp4(args)
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_weight_format(self, monkeypatch, packed):
+        seen = self._targets(monkeypatch)
+        self._run(self._args(packed))
+        assert seen == ["sm80" if packed else "sm90"]
+
+    def test_native_flat_uint8_scales(self, monkeypatch):
+        """Flat uint8 scale bytes of the SM100 weights are 2D uint8 too, but not the packed ones."""
+        assert (
+            w4a16_moe_sm80._w4a16_sm80_geometry(128, 128, False)[3]
+            == (self._PACKED_BYTES[0])
+        )
+        seen = self._targets(monkeypatch)
+        self._run(self._args(False, flat=True))
+        assert seen == ["sm90"]
+
+    def test_packed_and_native_bytes_differ(self):
+        """The per-expert bytes tell the two 2D uint8 formats apart for every shape."""
+
+        def native(rows, k):
+            return -(-rows // 128) * 128 * (-(-(k // 16) // 4) * 4)
+
+        geometry = w4a16_moe_sm80._w4a16_sm80_geometry
+        for gated in (False, True):
+            for inter in range(16, 2049, 16):
+                for hidden in range(16, 2049, 16):
+                    rows1 = inter * (2 if gated else 1)
+                    assert geometry(rows1, hidden, gated)[3] != native(rows1, hidden)
+                    assert geometry(hidden, inter, False)[3] != native(hidden, inter)
+
+    def test_sm80_tactic_on_native_is_rejected(self, monkeypatch):
+        from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+
+        seen = self._targets(monkeypatch)
+        with pytest.raises(ValueError, match="takes an SM90 tactic"):
+            self._run(self._args(False, tactic=W4A16_SM80_TACTICS[3]))
+        assert seen == []
+
+    @pytest.mark.parametrize(
+        ("packed", "tactic"),
+        [(False, (128, 8, 0)), (False, None), (True, (64, 0, 0)), (True, None)],
+    )
+    def test_tactic_of_the_weight_format(self, monkeypatch, packed, tactic):
+        from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+
+        assert packed is False or tactic is None or tactic in W4A16_SM80_TACTICS
+        seen = self._targets(monkeypatch)
+        self._run(self._args(packed, tactic=tactic))
+        assert seen == ["sm80" if packed else "sm90"]
+
+    def test_wrapper_tactics_on_sm90_are_the_packed_ones(self, monkeypatch):
+        """``get_valid_tactics`` has no weights: on SM90 it keeps the SM80 tactics (as SM80)."""
+        from types import SimpleNamespace
+
+        from flashinfer.fused_moe.cute_dsl.fused_moe import CuteDslMoEWrapper
+        from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
+        wrapper = SimpleNamespace(device="cuda", quant_mode="w4a16")
+        assert CuteDslMoEWrapper.get_valid_tactics(wrapper) == list(W4A16_SM80_TACTICS)
+
+    def test_packed_swap_ab_is_rejected(self, monkeypatch):
+        seen = self._targets(monkeypatch)
+        with pytest.raises(ValueError, match="swap_ab=True requires SM100 or SM103"):
+            self._run(self._args(True, swap_ab=True))
+        assert seen == []
+
+    def test_native_swap_ab(self, monkeypatch):
+        from flashinfer.fused_moe import prepare
+
+        seen = self._targets(monkeypatch)
+        monkeypatch.setattr(prepare, "get_compute_capability", lambda _device: (9, 0))
+        self._run(self._args(False, swap_ab=True))
+        assert seen == ["sm90"]
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_clamped_relu2(self, monkeypatch, packed):
+        """W4A16 ClampedRelu2 is rejected where ``sm90.driver`` runs, not on the SM80 kernels."""
+        seen = self._targets(monkeypatch)
+        args = self._args(
+            packed,
+            activation_type=int(ActivationType.ClampedRelu2),
+            clamped_relu2_limit=torch.ones(1, dtype=torch.float32),
+        )
+        if packed:
+            self._run(args)
+            assert seen == ["sm80"]
+        else:
+            with pytest.raises(ValueError, match="not supported when quant_mode"):
+                self._run(args)
+            assert seen == []
+
+
+class TestSm80ConfigsOnSm90:
+    """The SM80 configs are supported on SM80 to SM90 (the packed weights of ``prepare_sm80_*``)."""
+
+    @pytest.mark.parametrize("arch", [80, 86, 87, 89, 90])
+    @pytest.mark.parametrize(
+        "name", ["Sm80Nvfp4Bf16Config", "Sm80Nvfp4Config", "Sm80Mxfp4Config"]
+    )
+    def test_supported(self, name, arch):
+        from flashinfer.fused_moe import api
+
+        assert getattr(api, name).supported(arch)
+
+    @pytest.mark.parametrize("arch", [75, 100, 103, 120])
+    def test_unsupported(self, arch):
+        from flashinfer.fused_moe import api
+
+        assert not api.Sm80Nvfp4Bf16Config.supported(arch)
