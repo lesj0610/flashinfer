@@ -3,9 +3,9 @@
 """CuTe-DSL fused MoE below SM100 (SM80 to SM90): the SM80 body of ``cute_dsl_fused_moe``.
 
 ``cute_dsl_fused_moe`` delegates here on these architectures; the SM80 W4A16 MoE itself lives in
-``w4a16_moe_sm80``. On SM90 the weights decide: the SM100 weights run on
-``flashinfer.fused_moe.sm90``, the packed weights of ``prepare_sm80_*`` (told apart by their
-per-expert bytes, as the SM100 scales may be flat uint8 too) on the SM80 kernels.
+``w4a16_moe_sm80``. SM90 runs the SM100 weights on ``flashinfer.fused_moe.sm90`` and rejects the
+packed weights of ``prepare_sm80_*`` (told apart by their per-expert bytes, as the SM100 scales
+may be flat uint8 too).
 """
 
 import torch
@@ -60,18 +60,18 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     from ..w4a16_moe_sm80 import _sm90_native_cute_dsl_scales
 
     activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
-    sm90_arch = torch.cuda.get_device_capability(x.device)[0] == 9
-    sm90 = sm90_arch and _sm90_native_cute_dsl_scales(
+    sm90 = torch.cuda.get_device_capability(x.device)[0] == 9
+    if sm90 and not _sm90_native_cute_dsl_scales(
         w1_weight_sf, w2_weight_sf, w2_weight.shape[1], w2_weight.shape[2] * 2, gated
-    )
+    ):
+        raise NotImplementedError(
+            "SM90 runs the SM100 weights on flashinfer.fused_moe.sm90 (wgmma); the packed "
+            "weights of prepare_sm80_* run on SM80 to SM89 only."
+        )
     # swap_ab: SM100 and SM103, and SM90 on the native weights, as SM100's check below
     if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size
 
-        if sm90_arch and not sm90:  # the packed weights have no swap_ab layout
-            raise ValueError(
-                "CuTe DSL MoE swap_ab=True requires SM100 or SM103, or the SM100 weights on SM90"
-            )
         _cute_dsl_gated_weight_group_size(x.device, swap_ab)
     validate_cute_dsl_moe_clamped_relu2_config(
         activation, clamped_relu2_limit, x.device

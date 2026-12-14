@@ -119,6 +119,19 @@ from .utils import (
 )
 
 
+#: The W4A8 activations of ``flashinfer.fused_moe.sm90`` (``sm90.driver._W4A8_ACTIVATIONS``): the
+#: ones that read no per-expert parameter.
+_SM90_W4A8_ACTIVATIONS: tuple[type[ActivationConfig], ...] = (
+    SwiGLU,
+    GeGLU,
+    GeGLUTanh,
+    GELU,
+    ReLU,
+    SiLU,
+    ReLU2,
+    Identity,
+)
+
 _CUTLASS_SEMANTIC_ACTIVATIONS: tuple[type[ActivationConfig], ...] = (
     SwiGLU,
     SwiGLUStep,
@@ -611,6 +624,7 @@ def _check_sm90_fp4_moe(
     any_params: bool = False,
     shared_experts: bool = False,
     w4a16: bool = False,
+    w4a8: bool = False,
     weight_fmt: QuantFormat = QuantFormat.NVFP4,
 ) -> None:
     """Reject on SM90 what ``flashinfer.fused_moe.sm90`` does not run yet: anything but
@@ -619,7 +633,9 @@ def _check_sm90_fp4_moe(
     any with ``any_params``, and with fused shared experts only when ``shared_experts``."""
     config = runner.config
     quant, activation = config.quant, config.activation
-    act_fmt = QuantFormat.BF16 if w4a16 else QuantFormat.NVFP4
+    act_fmt = (
+        QuantFormat.BF16 if w4a16 else QuantFormat.MXFP8 if w4a8 else QuantFormat.NVFP4
+    )
     if (
         quant.pair != (weight_fmt, act_fmt)
         or (per_token is not None and bool(quant.per_token_scale) != per_token)
@@ -3386,6 +3402,84 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
             inputs[7].view(torch.int32),
             inputs[9],
         ]
+
+    # SM90 runs flashinfer.fused_moe.sm90 (W4A8 on e4m3 wgmma) on the same inputs; no CUTLASS module.
+    def _check_support(self) -> None:
+        super()._check_support()
+        if self._device_arch == 90:
+            _check_sm90_fp4_moe(
+                self,
+                None,
+                _SM90_W4A8_ACTIVATIONS,
+                w4a8=True,
+                weight_fmt=QuantFormat.MXFP4,
+            )
+
+    def _build(self) -> None:
+        if self._device_arch != 90:
+            super()._build()
+            return
+        self._activation_params = _cutlass_activation_params(
+            self.config.activation, self.config.routing.num_experts, self.device
+        )
+        self._config_activation_params = dict(self._activation_params)
+
+    def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
+        if self._device_arch != 90:  # SM90 allocates its own workspace per call
+            super()._ensure_workspace(num_tokens, hidden_size)
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], _profile: Any) -> List[Any]:
+        self._require_built()
+        if self._device_arch != 90:
+            return super().get_valid_tactics(inputs, _profile)
+        self._validate_input_count(inputs)
+        return [-1]  # the raw GEMMs take their tactics from the autotuner's cache
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if self._device_arch != 90:
+            return super().forward(inputs, tactic, do_preparation, **kwargs)
+        from .sm90.driver import cutlass_mxfp4_mxfp8_sm90_moe
+
+        self._validate_input_count(inputs)
+        if do_preparation:
+            return inputs[0]
+        # _pack_weight_inputs checks the scales by element count, so a flat 1-D pack passes;
+        # SM90 takes each expert's scale bytes from the leading axis.
+        num_experts = self.config.routing.num_experts
+        w1_sf, a1_scale, w2_sf, a2_scale = self._quant_scales(inputs)
+        cutlass_mxfp4_mxfp8_sm90_moe(
+            dict(
+                self._activation_params,
+                input=inputs[1],
+                token_selected_experts=inputs[2],
+                token_final_scales=inputs[3],
+                fc1_expert_weights=inputs[4],
+                fc2_expert_weights=inputs[5],
+                quant_scales=[
+                    w1_sf.reshape(num_experts, -1),
+                    a1_scale,
+                    w2_sf.reshape(num_experts, -1),
+                    a2_scale,
+                ],
+                input_sf=self._input_sf(inputs).view(
+                    torch.uint8
+                ),  # E4M3-typed or uint8
+                swizzled_input_sf=self._swizzled_act_sf,
+                use_mxfp8_act_scaling=True,
+                output=inputs[0],
+                output_dtype=torch.bfloat16,
+                activation_type=self.config.activation.type,
+                tune_max_num_tokens=self.config.execution.tune_max_num_tokens,
+            )
+        )
+        return inputs[0]
 
     @staticmethod
     def _sm8x_body_class() -> Any:

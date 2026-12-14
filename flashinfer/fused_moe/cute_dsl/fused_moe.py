@@ -1504,7 +1504,7 @@ class CuteDslMoEWrapper:
     parameter or `autotune()` context.
 
     Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM80 to SM90 run the SM80 path of :func:`cute_dsl_fused_moe`;
+    limited to SM100 and SM103. SM80 to SM89 run the SM80 path of :func:`cute_dsl_fused_moe`;
     SM90 runs the SM100 weights on its SM90 path (``flashinfer.fused_moe.sm90``).
 
     Attributes:
@@ -2120,13 +2120,16 @@ class CuteDslMoEWrapper:
         return runner(inputs, tactic=best_tactic, **runner_kwargs, **recipe_kwargs)
 
     def get_valid_tactics(self) -> list:
-        """Return list of valid tactics for this MoE configuration. Below SM100 (SM90 included)
-        these are the SM80 tactics of the packed weights; the SM100 weights on SM90 take the
-        tactics of ``flashinfer.fused_moe.sm90`` (``SM90_FP4_TACTICS``) instead."""
+        """Return list of valid tactics for this MoE configuration. Below SM90 these are the SM80
+        tactics of the packed weights; SM90 takes those of ``flashinfer.fused_moe.sm90``
+        (``SM90_FP4_TACTICS``)."""
         cuda = torch.cuda.is_available()
-        if (
-            cuda and torch.cuda.get_device_capability(self.device)[0] < 10
-        ):  # SM80 W4A16 path
+        major = torch.cuda.get_device_capability(self.device)[0] if cuda else 0
+        if major == 9:
+            from ..sm90.driver import SM90_FP4_TACTICS
+
+            return list(SM90_FP4_TACTICS)
+        if cuda and major < 9:  # SM80 W4A16 path
             from ..w4a16_moe_sm80 import _W4A16_SM80_PER_TOKEN_TACTICS
             from ..w4a16_prepare_sm80 import W4A16_SM80_TACTICS
 
@@ -2341,11 +2344,11 @@ def cute_dsl_fused_moe(
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
     Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM80 to SM90 run W4A4 and W4A16 on the packed weights of
+    limited to SM100 and SM103. SM80 to SM89 run W4A4 and W4A16 on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
     those of :func:`prepare_sm80_mxfp4_weights` (their global scales in the alphas). SM90 runs
     the SM100 weights on ``flashinfer.fused_moe.sm90`` instead, W4A4 with per-token activation
-    scales and a 4over6 recipe included.
+    scales and a 4over6 recipe included, and rejects the packed weights.
     This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
 

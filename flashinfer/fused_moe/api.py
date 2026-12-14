@@ -612,7 +612,7 @@ _CUTLASS_FP8_BLOCK_ARCHS = (90,)
 # MXFP8 x MXFP8: ``capability[0] not in [10, 11, 12]`` (SM100/103/107, SM110,
 # SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``. SM8x runs
 # ``grouped_gemm_runners_sm8x``.
-_CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
+_CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # MXFP8 x MXFP8 follows the narrower flat skip: ``capability[0] not in [10]``
 # (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x. SM8x runs
@@ -2517,7 +2517,8 @@ def _mxfp8_activation_quant(
 
 @dataclass(frozen=True)
 class CutlassMxfp8Mxfp4Config:
-    """CUTLASS MXFP8-activation x MXFP4-weight backend for SM100 / SM110 / SM12x.
+    """CUTLASS MXFP8-activation x MXFP4-weight backend for SM80 to SM89, SM90 (W4A8 on
+    ``flashinfer.fused_moe.sm90``'s e4m3 wgmma) and SM100 / SM110 / SM12x.
 
     Activations follow the TRTLLM canonical MXFP8 pack (E4M3 ``[M, H]`` plus a
     linear E8M0 block scale ``[M, H // 32]``), so one ``MoEActivationPack``
@@ -3259,12 +3260,12 @@ class B12xW4A16Config:
         return "B12xW4A16Config()"
 
 
-_SM80_NVFP4_ARCHS = (80, 86, 87, 89, 90)
+_SM80_NVFP4_ARCHS = (80, 86, 87, 89)
 
 
 @dataclass(frozen=True)
 class Sm80Nvfp4Bf16Config:
-    """SM80 to SM90 NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
+    """SM80 to SM89 NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
 
     Packed weights hold each expert's E2M1 codes and block scales together in the
     MMA fragment order of the BF16 ``mma.sync`` kernels
@@ -3334,7 +3335,7 @@ class Sm80Nvfp4Bf16Config:
 
 @dataclass(frozen=True)
 class Sm80Nvfp4Config(Sm80Nvfp4Bf16Config):
-    """SM80 to SM90 NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
+    """SM80 to SM89 NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
 
     The W4A4 peer of :class:`Sm80Nvfp4Bf16Config` over the same view, with
     :class:`TrtllmFp4Config`'s NVFP4 x NVFP4 support: its routing modes,
@@ -3355,7 +3356,7 @@ class Sm80Nvfp4Config(Sm80Nvfp4Bf16Config):
 
 @dataclass(frozen=True)
 class Sm80Mxfp4Config:
-    """SM80 to SM90 MXFP4-weight backend on the SM80 W4A16 kernels.
+    """SM80 to SM89 MXFP4-weight backend on the SM80 W4A16 kernels.
 
     :class:`TrtllmFp4Config`'s MXFP4 x MXFP8 and MXFP4 x BF16 support, and
     :class:`CuTileMxfp4Config`'s MXFP4 x MXFP4 (BF16 hidden states, packed

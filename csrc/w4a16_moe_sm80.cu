@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Weight-only NVFP4 MoE for SM80 to SM90 with BF16 activations. NVFP4 weights are converted once
+// Weight-only NVFP4 MoE for SM80 to SM89 with BF16 activations. NVFP4 weights are converted once
 // into packed weights (flashinfer.fused_moe.prepare_sm80_nvfp4_weights): per expert, 128 output
 // columns and 128 k, 8192 B of E2M1 codes in MMA fragment order, then 1024 B of block scales (the
 // E4M3 magnitude as a 5-bit exponent and 3-bit mantissa; the sign moves into the codes); a K tail

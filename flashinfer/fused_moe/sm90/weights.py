@@ -136,9 +136,10 @@ def sm90_weight_view(
         - ``"trtllm"``: ``trtllm_fp4_block_scale_moe``; codes uint8 ``[E, rows, k / 2]`` with
           the TRT-LLM row shuffle (gated: w3/w1 interleave first), scales float8_e4m3fn with
           ``pad128(rows) * pad4(k / block)`` bytes per expert (128x4 on the shuffled rows).
-        - ``"cutlass"``: ``cutlass_fused_moe`` NVFP4; codes int64 ``[E, rows, k / 16]`` (or
-          their uint8 view), gated rows ``[up; gate]``; scales int32
-          ``[E, pad128(rows), pad64(k) / 64]`` (128x4).
+        - ``"cutlass"``: ``cutlass_fused_moe`` NVFP4 or MXFP4; codes int64 ``[E, rows, k / 16]``
+          (or their uint8 view), gated rows ``[up; gate]``; scales int32, 128x4: NVFP4
+          ``[E, pad128(rows), pad64(k) / 64]``, MXFP4 (UE8M0 of 32) ``pad128(rows) * pad4(k / 32)``
+          bytes per expert in any contiguous shape with E in dim 0.
         - ``"cute_dsl"``: CuTe DSL MoE; codes uint8 ``[E, rows, k / 2]``, gated rows interleaved
           by groups of ``pair_g`` (64, or 16 for ``swap_ab``); scales the
           ``convert_sf_to_mma_layout`` view, or the same bytes contiguous with E in dim 0.
@@ -214,31 +215,30 @@ def sm90_weight_view(
         fmt = AFmt.MXFP4_TRTLLM_SHUFFLED if mx else AFmt.NVFP4_TRTLLM_SHUFFLED
         pair, g = (Pair.TRTLLM_W31 if gated else Pair.NONE), 0
     elif entry == "cutlass":
-        if mx:
-            raise NotImplementedError(
-                _err(
-                    entry,
-                    "MXFP4 cutlass_fused_moe weights are not supported on SM90 yet",
-                )
-            )
         _check_dtype(entry, "codes", codes, (torch.int64, torch.uint8))
         per_row = k // 16 if codes.dtype == torch.int64 else k // 2
         _check_shape(entry, "codes", codes, (experts, rows, per_row))
         _check_dtype(entry, "scales", sf, (torch.int32,))
-        if not sf.is_contiguous():
-            raise ValueError(_err(entry, "scales must be contiguous"))
-        # The SM100+ kernels step experts by pad128(rows) * pad64(k) / 16 bytes; a non-gated
-        # GEMM1 of rows % 128 in (0, 64] (binding shape pad64(rows)) has no such layout.
-        _check_shape(
-            entry,
-            "scales",
-            sf,
-            (experts, _pad(rows, 128), _pad(k, 64) // 64),
-            "experts are pad128(rows) * pad64(k) / 16 bytes apart; pad the rows to 128",
-        )
-        sf_bytes = sf.view(torch.uint8).reshape(experts, -1)
+        if mx:
+            # SM100's MXFP4 x MXFP8: the quantizer's 128x4 scales of one expert, viewed as int32
+            sf_bytes = _expert_bytes(
+                entry, "scales", sf, experts, _swz_bytes(rows, sf_cols)
+            )
+        else:
+            if not sf.is_contiguous():
+                raise ValueError(_err(entry, "scales must be contiguous"))
+            # The SM100+ kernels step experts by pad128(rows) * pad64(k) / 16 bytes; a non-gated
+            # GEMM1 of rows % 128 in (0, 64] (binding shape pad64(rows)) has no such layout.
+            _check_shape(
+                entry,
+                "scales",
+                sf,
+                (experts, _pad(rows, 128), _pad(k, 64) // 64),
+                "experts are pad128(rows) * pad64(k) / 16 bytes apart; pad the rows to 128",
+            )
+            sf_bytes = sf.view(torch.uint8).reshape(experts, -1)
         fmt, pair, g = (
-            AFmt.NVFP4_SWZ128X4,
+            AFmt.MXFP4_SWZ128X4 if mx else AFmt.NVFP4_SWZ128X4,
             (Pair.UP_GATE_HALVES if gated else Pair.NONE),
             0,
         )

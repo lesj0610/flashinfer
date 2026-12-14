@@ -266,13 +266,26 @@ _W4A16_ACTIVATIONS = (
 
 
 def sm90_fp4_moe_supports(
-    entry: str, *, per_token: bool, activation_type: int, w4a16: bool = False
+    entry: str,
+    *,
+    per_token: bool,
+    activation_type: int,
+    w4a16: bool = False,
+    w4a8: bool = False,
 ) -> bool:
     """Whether SM90 runs this NVFP4 x NVFP4 tuple of ``entry`` (``"trtllm"``, ``"cutlass"`` or
     ``"cute_dsl"``): per-tensor activation scales for CUTLASS, either for TRT-LLM and CuTe DSL,
     and an activation the entry runs on SM90. With ``w4a16`` the NVFP4 x BF16 tuple (no
     activation scales) of CuTe DSL, or TRT-LLM's MxE2m1 x BF16 (its MXFP4 weights, SwiGLU).
-    The entry points reject the rest on SM90 with ``NotImplementedError``."""
+    With ``w4a8`` the MXFP4 x MXFP8 tuple of CUTLASS (``cutlass_mxfp4_mxfp8_sm90_moe``), at the
+    activations without parameters. The entry points reject the rest on SM90 with
+    ``NotImplementedError``."""
+    if w4a8:
+        return (
+            entry == "cutlass"
+            and not per_token
+            and ActivationType(activation_type) in _W4A8_ACTIVATIONS
+        )
     if w4a16:
         if entry == "trtllm":
             return ActivationType(activation_type) == ActivationType.Swiglu
@@ -1667,6 +1680,194 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
         # As SM100's unfused finalize: under all-to-all the rows without a local expert stay
         keep_unrouted=a.get("enable_alltoall", False) and ep_size > 1,
         workspace_buffer=a.get("workspace_buffer"),
+    )
+    return out
+
+
+#: Activations of the W4A8 GEMM1 (``sm90_fp4_moe_raw_g1``) that read no per-expert parameter.
+_W4A8_ACTIVATIONS = (
+    ActivationType.Swiglu,
+    ActivationType.Geglu,
+    ActivationType.GegluTanh,
+    ActivationType.Gelu,
+    ActivationType.Relu,
+    ActivationType.Silu,
+    ActivationType.Relu2,
+    ActivationType.Identity,
+)
+
+
+def cutlass_mxfp4_mxfp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
+    """``cutlass_fused_moe`` MXFP4 weights x MXFP8 activations (SM100's W4A8: e4m3 ``input`` with
+    its UE8M0 ``input_sf``, ``use_mxfp8_act_scaling``; ``quant_scales`` is
+    ``[fc1 scales, fc1 alpha, fc2 scales, fc2 alpha]``) on SM90's e4m3 wgmma.
+
+    Three launches: GEMM1 + activation (``sm90_fp4_moe_raw_g1``), the 16-bit activation rows in
+    flat (token, slot) order quantized to MXFP8 (``mxfp8_quantize``; SM100 quantizes them in
+    its GEMM1 epilogue, SM90's epilogue has no MXFP8 quantization), GEMM2 and the ordered top-k
+    sum (``sm90_fp4_moe_raw_g2``). The raw GEMMs allocate their workspaces and take their tactics
+    from the autotuner's cache or the built default (``tactic`` and ``profile_ids`` are SM100's
+    ids and are not read: only the default ``-1`` / None is accepted)."""
+    from ...quantization.fp8_quantization import mxfp8_quantize
+    from ...quantization.fp4_quantization import block_scale_interleave
+    from . import raw
+
+    qs, act = a["quant_scales"], ActivationType(a["activation_type"])
+    for i, t in enumerate(qs or ()):
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(
+                f"quant_scales[{i}] must be a tensor, not {type(t).__name__}"
+            )
+    if a.get("cluster_size", 1) != 1 or a.get("cluster_rank", 0) != 0:
+        raise RuntimeError("smart_router is supported in min_latency mode")
+    if qs is None or len(qs) != 4:
+        raise RuntimeError(
+            "Expecting 4 quant scales for MXFP4 weights x MXFP8 activations"
+        )
+    x, x_sf, out = a["input"], a.get("input_sf"), a["output"]
+    fc1, fc2 = a["fc1_expert_weights"], a["fc2_expert_weights"]
+    ids, weights = a["token_selected_experts"], a["token_final_scales"]
+    if (
+        x.dtype != torch.float8_e4m3fn
+        or x_sf is None
+        or x_sf.dtype != torch.uint8
+        or not a.get("use_mxfp8_act_scaling", False)
+    ):
+        raise _not_on_sm90(
+            "MXFP4 weights outside MXFP8 activations (e4m3 input, UE8M0 input_sf, "
+            "use_mxfp8_act_scaling)"
+        )
+    given = [
+        n
+        for n in (
+            "fc1_expert_biases",
+            "fc2_expert_biases",
+            "swiglu_alpha",
+            "swiglu_beta",
+            "swiglu_limit",
+            "situ_beta",
+            "situ_linear_beta",
+        )
+        if a.get(n) is not None
+    ]
+    if given:
+        raise _not_on_sm90(f"MXFP4 x MXFP8 with {', '.join(given)}")
+    modes = [n for n in ("use_wfp4afp8_humming", "use_w4_group_scaling") if a.get(n)]
+    if modes:
+        raise _not_on_sm90(f"MXFP4 x MXFP8 with {', '.join(modes)}")
+    if act not in _W4A8_ACTIVATIONS:
+        raise _not_on_sm90(f"MXFP4 x MXFP8 with activation {act.name}")
+    if a["output_dtype"] not in (torch.bfloat16, torch.float16):
+        raise _not_on_sm90("MXFP4 x MXFP8 with an output dtype other than BF16/FP16")
+    if (
+        a.get("profile_ids") is not None
+        or a.get("workspace_buffer") is not None
+        or a.get("tactic", -1) not in (-1, None)
+    ):
+        raise _not_on_sm90(
+            "MXFP4 x MXFP8 with SM100's tactic, profile_ids or workspace_buffer"
+        )
+    ep_size, ep_rank = a.get("ep_size", 1), a.get("ep_rank", 0)
+    gated = act.is_gated
+    experts, hidden = fc2.shape[0], fc2.shape[1]
+    inter = fc2.shape[2] * (16 if fc2.dtype == torch.int64 else 2)
+    if fc1.shape[0] != experts or fc1.shape[1] != inter * (2 if gated else 1):
+        raise ValueError(
+            "fc1_expert_weights must be [num_experts, (2 *) intermediate_size, ...] as "
+            "fc2_expert_weights."
+        )
+    if x.dim() != 2 or x.shape[1] != hidden or ids.shape != weights.shape:
+        raise ValueError(
+            "input must be [num_tokens, hidden_size] and token_selected_experts / "
+            "token_final_scales [num_tokens, top_k]"
+        )
+    tokens, top_k = ids.shape
+    if x.shape[0] != tokens:
+        raise ValueError("input and token_selected_experts must have the same rows")
+    w1 = sm90_weight_view(
+        "cutlass",
+        fc1.view(torch.uint8),
+        qs[0],
+        rows=fc1.shape[1],
+        k=hidden,
+        gated=gated,
+        scale_kind="mxfp4",
+    )
+    w2 = sm90_weight_view(
+        "cutlass",
+        fc2.view(torch.uint8),
+        qs[2],
+        rows=hidden,
+        k=inter,
+        gated=False,
+        scale_kind="mxfp4",
+    )
+    alpha1, alpha2 = _per_expert(qs[1], experts), _per_expert(qs[3], experts)
+    if tokens == 0:
+        return out
+    cols = hidden // 32
+    if a.get("swizzled_input_sf", True):
+        need = -(-tokens // 128) * 128 * cols  # 128x4 tiles of pad128(tokens) rows
+        if x_sf.numel() < need:
+            raise ValueError(
+                f"input_sf must hold the 128x4-swizzled block scales of {tokens} tokens of "
+                f"{cols}; got {tuple(x_sf.shape)}."
+            )
+    else:
+        # linear: a byte per block scale, the leading tokens' (as SM100 reads them) -> 128x4
+        if x_sf.numel() < tokens * cols:
+            raise ValueError(
+                f"input_sf must hold a byte per linear block scale, {tokens} tokens of "
+                f"{cols} at least; got {tuple(x_sf.shape)}."
+            )
+        x_sf = block_scale_interleave(
+            x_sf.reshape(-1)[: tokens * cols].view(tokens, cols)
+        )
+    tune = a.get("tune_max_num_tokens", 8192)
+    n_global, offset = experts * ep_size, experts * ep_rank
+    src = torch.empty(tokens * top_k, dtype=torch.int32, device=x.device)
+    rows = torch.empty(tokens * top_k, inter, dtype=a["output_dtype"], device=x.device)
+    raw.sm90_fp4_moe_raw_g1(
+        int(act),
+        x.view(torch.uint8),
+        x_sf,
+        XFmt.MXFP8_SWZ128X4,
+        ids,
+        n_global,
+        offset,
+        w1,
+        alpha1,
+        None,
+        src,
+        rows,
+        -1,
+        0,
+        tune,
+    )
+    # expanded (expert-sorted) rows back to flat (token, slot) order; a flat row of no local
+    # expert (src -1) reads row 0 and is never read by GEMM2
+    flat = rows.index_select(0, src.clamp(min=0))
+    codes, sf = mxfp8_quantize(flat, True, 32)
+    raw.sm90_fp4_moe_raw_g2(
+        int(ActivationType.Identity),
+        codes.view(torch.uint8).view(tokens, top_k, inter),
+        sf,
+        None,
+        ids,
+        weights,
+        n_global,
+        offset,
+        w2,
+        alpha2,
+        None,
+        src,
+        torch.empty(tokens * top_k, hidden, dtype=a["output_dtype"], device=x.device),
+        out,
+        -1,
+        0,
+        a.get("enable_alltoall", False) and ep_size > 1,
+        XFmt.MXFP8_SWZ128X4,
+        tune,
     )
     return out
 

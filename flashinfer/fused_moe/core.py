@@ -1621,13 +1621,14 @@ def cutlass_fused_moe(
             - gemm2 weights block scales
             - gemm2 dequant scale
 
-        On SM90 NVFP4 x NVFP4 per-tensor 4over6 runs on these SM100 weights
-        (``flashinfer.fused_moe.sm90``). FP4 below SM100 (SM80 to SM90) runs on packed weights passed
-        as the block scales, which hold the codes too, so the weight tensors give only shapes.
+        On SM90 NVFP4 x NVFP4 per-tensor 4over6 and MXFP4 x MXFP8 (W4A8, e4m3 wgmma) run on these
+        SM100 weights (``flashinfer.fused_moe.sm90``); the packed weights below raise there. FP4
+        below SM90 (SM80 to SM89) runs on packed weights passed as the block scales, which hold the
+        codes too, so the weight tensors give only shapes.
         NVFP4's weights block scales are the
         packed weights of :func:`prepare_sm80_nvfp4_weights`; the input is BF16, quantized as it is
         routed, or NVFP4 with ``input_sf``. Without the two activation global scales the activations
-        stay BF16 (W4A16). MXFP4 (int64-packed with MXFP8 or FP8 input; below SM90 also uint8 with
+        stay BF16 (W4A16). Below SM90 MXFP4 (int64-packed with MXFP8 or FP8 input, or uint8 with
         ``use_w4_group_scaling``) takes the packed weights of :func:`prepare_sm80_mxfp4_weights`
         with their global scales in the dequant scales: [gemm1 packed weights, gemm1 dequant scale,
         gemm2 packed weights, gemm2 dequant scale], FP8 per tensor input the gemm2 activation scale
@@ -1768,7 +1769,7 @@ def cutlass_fused_moe(
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
         the runner's combined tactic list; ``-1`` keeps the default tactic for that GEMM.
-        The SM80 W4A16 kernels below SM100 (see ``quant_scales``) reject it.
+        The SM80 W4A16 kernels below SM90 (see ``quant_scales``) and SM90's MXFP4 x MXFP8 path reject it.
 
     workspace_buffer : Optional[torch.Tensor]
         Pre-allocated scratch buffer reused across calls to eliminate per-call workspace
@@ -1792,8 +1793,9 @@ def cutlass_fused_moe(
         their own buffer. A buffer sized for the maximum token count is valid for all
         smaller counts on the same call.
 
-        The SM80 W4A16 kernels below SM100 (see ``quant_scales``) take no workspace buffer: they
-        reject one, and :func:`cutlass_fused_moe_workspace_size` does not apply to them.
+        The SM80 W4A16 kernels below SM90 (see ``quant_scales``) and SM90's FP4 kernels take no
+        workspace buffer: they reject one, and :func:`cutlass_fused_moe_workspace_size` does not
+        apply to them.
 
     backend : str
         ``"cutlass"`` preserves the existing backend. ``"cake"`` selects the
@@ -2041,9 +2043,9 @@ def cutlass_fused_moe_workspace_size(
     Allocate the returned number of bytes once at model-load time (as a 1-D
     ``torch.uint8`` tensor) and pass the buffer as ``workspace_buffer=`` on
     every :func:`cutlass_fused_moe` call to eliminate the per-call
-    multi-GiB scratch allocation. The SM80 W4A16 kernels below SM100 (see the
-    ``quant_scales`` of :func:`cutlass_fused_moe`) take no workspace buffer:
-    this size does not apply to them.
+    multi-GiB scratch allocation. The SM80 W4A16 kernels below SM90 (see the
+    ``quant_scales`` of :func:`cutlass_fused_moe`) and SM90's FP4 kernels take no workspace
+    buffer: this size does not apply to them.
 
     Parameters
     ----------
@@ -7424,14 +7426,8 @@ def _trtllm_fp4_nvfp4_4over6_code(
     resolved = resolve_nvfp4_4over6(nvfp4_4over6)
     quantized = hidden_states.dtype == torch.uint8
     if not quantized and hidden_states.dtype == torch.bfloat16:
-        # The SM80 W4A16 kernels also quantize BF16 hidden states per token: below SM90, and on
-        # SM90 for the packed weights of prepare_sm80_*, which run them there.
-        from .w4a16_moe_sm80 import _sm90_native_weights
-
-        major = get_compute_capability(hidden_states.device)[0]
-        quantized = major < 9 or (
-            major == 9 and not _sm90_native_weights(gemm1_weights_scale)
-        )
+        # The SM80 W4A16 kernels (below SM90) also quantize BF16 hidden states per token.
+        quantized = get_compute_capability(hidden_states.device)[0] < 9
     if resolved is not None and (per_token_scale is None or not quantized):
         raise ValueError(
             "nvfp4_4over6 requires per_token_scale with NVFP4 (uint8) "
@@ -7635,7 +7631,7 @@ def trtllm_fp4_block_scale_moe(
     r"""FP4 block-scaled MoE operation.
 
     SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
-    (``flashinfer.fused_moe.sm90``) and below SM100 (SM80 to SM90) NVFP4 runs on packed weights
+    (``flashinfer.fused_moe.sm90``) and below SM90 (SM80 to SM89) NVFP4 runs on packed weights
     as in :func:`trtllm_fp4_block_scale_routed_moe`, both routed by the TRT-LLM routing kernels.
 
     Parameters
@@ -8054,7 +8050,7 @@ def trtllm_fp4_block_scale_routed_moe(
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
 
     SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
-    (``flashinfer.fused_moe.sm90``). Below SM100 (SM80 to SM90) NVFP4 runs on the packed weights of
+    (``flashinfer.fused_moe.sm90``). Below SM90 (SM80 to SM89) NVFP4 runs on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``gemm1_weights_scale`` and
     ``gemm2_weights_scale``; the weights are not read. ``hidden_states`` is NVFP4 as
     below, BF16 quantized as it is routed under an FP32 [1] ``hidden_states_scale`` (per
@@ -8831,7 +8827,7 @@ def trtllm_fused_moe_workspace_size(
     tensor) and pass it as ``workspace_buffer=`` to ``trtllm_*_moe`` /
     ``trtllm_*_routed_moe``. The launch then carves its routing maps,
     intermediate GEMM outputs and batched-GEMM workspaces from that buffer
-    instead of allocating and freeing them on every call. FP4 below SM100 runs
+    instead of allocating and freeing them on every call. FP4 below SM90 runs
     on the SM80 W4A16 kernels, which take no workspace buffer: this size does not apply to
     them.
 

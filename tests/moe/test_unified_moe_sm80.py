@@ -1,4 +1,4 @@
-"""The unified MoELayer on the SM80 backends (SM80 to SM90): each FP4 pair, NVFP4 per
+"""The unified MoELayer on the SM80 backends (SM80 to SM89): each FP4 pair, NVFP4 per
 token and an activation beyond TRT-LLM's against the dequantized reference of
 tests/moe/test_sm80_nvfp4_moe.py."""
 
@@ -20,8 +20,8 @@ from tests.moe.utils import compute_reference_activation, powlu_ref
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda"))[0] not in (8, 9),
-    reason="SM80 W4A16 MoE runs on SM80 to SM90",
+    or get_compute_capability(torch.device("cuda"))[0] != 8,
+    reason="SM80 W4A16 MoE runs on SM80 to SM89",
 )
 
 QF = fm.QuantFormat

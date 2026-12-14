@@ -473,6 +473,48 @@ class TestW4A16Constants:
             )
 
 
+class TestW4A8Supports:
+    """``sm90_fp4_moe_supports(..., w4a8=True)``: MXFP4 x MXFP8 on CUTLASS, no parameters."""
+
+    @pytest.mark.parametrize("activation", driver._W4A8_ACTIVATIONS)
+    def test_cutlass_runs_the_parameter_free_activations(self, activation):
+        assert driver.sm90_fp4_moe_supports(
+            "cutlass", per_token=False, activation_type=int(activation), w4a8=True
+        )
+
+    @pytest.mark.parametrize(
+        "activation",
+        [
+            ActivationType.SwigluBias,
+            ActivationType.SwigluStep,
+            ActivationType.PowLU,
+            ActivationType.Situ,
+            ActivationType.ClampedRelu2,
+        ],
+    )
+    def test_cutlass_rejects_the_parameterized_ones(self, activation):
+        assert not driver.sm90_fp4_moe_supports(
+            "cutlass", per_token=False, activation_type=int(activation), w4a8=True
+        )
+
+    @pytest.mark.parametrize("entry", ["trtllm", "cute_dsl"])
+    def test_other_entries_have_no_w4a8(self, entry):
+        assert not driver.sm90_fp4_moe_supports(
+            entry,
+            per_token=False,
+            activation_type=int(ActivationType.Swiglu),
+            w4a8=True,
+        )
+
+    def test_w4a8_is_not_per_token(self):
+        assert not driver.sm90_fp4_moe_supports(
+            "cutlass",
+            per_token=True,
+            activation_type=int(ActivationType.Swiglu),
+            w4a8=True,
+        )
+
+
 class _Args(dict):
     """The arguments of a gate body, the unset ones None."""
 
@@ -482,7 +524,7 @@ class _Args(dict):
 
 class TestSm90DispatchByWeightFormat:
     """On SM90 the SM100 weights run ``sm90.driver``; the packed weights of ``prepare_sm80_*``
-    (uint8 bytes in the block-scale slots) run the SM80 kernels, as they do below SM90."""
+    (uint8 bytes in the block-scale slots) raise: they run the SM80 kernels below SM90 only."""
 
     _E, _TOKENS_N = 8, 4
 
@@ -553,17 +595,27 @@ class TestSm90DispatchByWeightFormat:
             gemm2_weights_scale=s2,
         )
 
-    @pytest.mark.parametrize("packed", [False, True])
-    def test_routed(self, monkeypatch, packed):
+    def test_routed(self, monkeypatch):
         seen = self._targets(monkeypatch)
-        w4a16_moe_sm80._trtllm_fp4_block_scale_routed_sm80(self._routed_args(packed))
-        assert seen == ["sm80" if packed else "sm90"]
+        w4a16_moe_sm80._trtllm_fp4_block_scale_routed_sm80(self._routed_args(False))
+        assert seen == ["sm90"]
 
-    @pytest.mark.parametrize("packed", [False, True])
-    def test_flat(self, monkeypatch, packed):
+    def test_flat(self, monkeypatch):
         seen = self._targets(monkeypatch)
-        w4a16_moe_sm80._trtllm_fp4_block_scale_sm80(self._flat_args(packed))
-        assert seen == ["sm80" if packed else "sm90"]
+        w4a16_moe_sm80._trtllm_fp4_block_scale_sm80(self._flat_args(False))
+        assert seen == ["sm90"]
+
+    def test_routed_packed_is_rejected(self, monkeypatch):
+        seen = self._targets(monkeypatch)
+        with pytest.raises(NotImplementedError, match="SM80 to SM89 only"):
+            w4a16_moe_sm80._trtllm_fp4_block_scale_routed_sm80(self._routed_args(True))
+        assert seen == []
+
+    def test_flat_packed_is_rejected(self, monkeypatch):
+        seen = self._targets(monkeypatch)
+        with pytest.raises(NotImplementedError, match="SM80 to SM89 only"):
+            w4a16_moe_sm80._trtllm_fp4_block_scale_sm80(self._flat_args(True))
+        assert seen == []
 
     def test_cutlass_weight_format(self):
         f32 = torch.zeros(8, dtype=torch.float32)
@@ -576,12 +628,14 @@ class TestSm90DispatchByWeightFormat:
         )
         assert not w4a16_moe_sm80._sm90_native_weights(packed, f32, packed, f32)
         assert w4a16_moe_sm80._sm90_native_weights()
+        with pytest.raises(NotImplementedError, match="SM80 to SM89 only"):
+            w4a16_moe_sm80._reject_packed_on_sm90(packed, f32, packed, f32)
+        w4a16_moe_sm80._reject_packed_on_sm90(*native_w4a4)
 
 
 class TestSm90Nvfp44Over6Validation:
-    """The recipe check of the flat FP4 MoE APIs: on SM90 the packed weights of ``prepare_sm80_*``
-    run the SM80 kernels, which quantize BF16 hidden states per token (as below SM90); the SM100
-    weights run ``sm90.driver``, which does not."""
+    """The recipe check of the flat FP4 MoE APIs: the SM80 kernels (below SM90) quantize BF16
+    hidden states per token; SM90 runs ``sm90.driver``, which does not."""
 
     @staticmethod
     def _code(monkeypatch, arch, scale, hidden_dtype=torch.bfloat16, per_token=True):
@@ -596,8 +650,9 @@ class TestSm90Nvfp44Over6Validation:
     _PACKED = torch.zeros(8, 64, dtype=torch.uint8)
     _NATIVE = torch.zeros(8, 4, 16, dtype=torch.float8_e4m3fn)
 
-    def test_sm90_packed_bf16(self, monkeypatch):
-        assert self._code(monkeypatch, (9, 0), self._PACKED) != 0
+    def test_sm90_packed_bf16_is_rejected(self, monkeypatch):
+        with pytest.raises(ValueError, match="nvfp4_4over6 requires per_token_scale"):
+            self._code(monkeypatch, (9, 0), self._PACKED)
 
     def test_sm90_native_bf16_is_rejected(self, monkeypatch):
         with pytest.raises(ValueError, match="nvfp4_4over6 requires per_token_scale"):
@@ -626,7 +681,7 @@ class TestSm90Nvfp44Over6Validation:
 
 class TestSm90CuteDslFlatDispatch:
     """``cute_dsl_fused_moe``'s SM8x body on SM90: the SM100 weights run ``sm90.driver``, the
-    packed weights of ``prepare_sm80_*`` the SM80 kernels."""
+    packed weights of ``prepare_sm80_*`` raise."""
 
     _E = 8
 
@@ -689,11 +744,16 @@ class TestSm90CuteDslFlatDispatch:
 
         return sm8x_cute_dsl_fused_moe_nvfp4(args)
 
-    @pytest.mark.parametrize("packed", [False, True])
-    def test_weight_format(self, monkeypatch, packed):
+    def test_weight_format(self, monkeypatch):
         seen = self._targets(monkeypatch)
-        self._run(self._args(packed))
-        assert seen == ["sm80" if packed else "sm90"]
+        self._run(self._args(False))
+        assert seen == ["sm90"]
+
+    def test_packed_is_rejected(self, monkeypatch):
+        seen = self._targets(monkeypatch)
+        with pytest.raises(NotImplementedError, match="SM80 to SM89 only"):
+            self._run(self._args(True))
+        assert seen == []
 
     def test_native_flat_uint8_scales(self, monkeypatch):
         """Flat uint8 scale bytes of the SM100 weights are 2D uint8 too, but not the packed ones."""
@@ -727,35 +787,23 @@ class TestSm90CuteDslFlatDispatch:
             self._run(self._args(False, tactic=W4A16_SM80_TACTICS[3]))
         assert seen == []
 
-    @pytest.mark.parametrize(
-        ("packed", "tactic"),
-        [(False, (128, 8, 0)), (False, None), (True, (64, 0, 0)), (True, None)],
-    )
-    def test_tactic_of_the_weight_format(self, monkeypatch, packed, tactic):
-        from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
-
-        assert packed is False or tactic is None or tactic in W4A16_SM80_TACTICS
+    @pytest.mark.parametrize("tactic", [(128, 8, 0), None])
+    def test_tactic_of_the_weight_format(self, monkeypatch, tactic):
         seen = self._targets(monkeypatch)
-        self._run(self._args(packed, tactic=tactic))
-        assert seen == ["sm80" if packed else "sm90"]
+        self._run(self._args(False, tactic=tactic))
+        assert seen == ["sm90"]
 
-    def test_wrapper_tactics_on_sm90_are_the_packed_ones(self, monkeypatch):
-        """``get_valid_tactics`` has no weights: on SM90 it keeps the SM80 tactics (as SM80)."""
+    def test_wrapper_tactics_on_sm90_are_the_sm90_ones(self, monkeypatch):
+        """``get_valid_tactics`` has no weights: on SM90 it lists ``SM90_FP4_TACTICS``."""
         from types import SimpleNamespace
 
         from flashinfer.fused_moe.cute_dsl.fused_moe import CuteDslMoEWrapper
-        from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+        from flashinfer.fused_moe.sm90.driver import SM90_FP4_TACTICS
 
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
         wrapper = SimpleNamespace(device="cuda", quant_mode="w4a16")
-        assert CuteDslMoEWrapper.get_valid_tactics(wrapper) == list(W4A16_SM80_TACTICS)
-
-    def test_packed_swap_ab_is_rejected(self, monkeypatch):
-        seen = self._targets(monkeypatch)
-        with pytest.raises(ValueError, match="swap_ab=True requires SM100 or SM103"):
-            self._run(self._args(True, swap_ab=True))
-        assert seen == []
+        assert CuteDslMoEWrapper.get_valid_tactics(wrapper) == list(SM90_FP4_TACTICS)
 
     def test_native_swap_ab(self, monkeypatch):
         from flashinfer.fused_moe import prepare
@@ -765,28 +813,24 @@ class TestSm90CuteDslFlatDispatch:
         self._run(self._args(False, swap_ab=True))
         assert seen == ["sm90"]
 
-    @pytest.mark.parametrize("packed", [False, True])
-    def test_clamped_relu2(self, monkeypatch, packed):
-        """W4A16 ClampedRelu2 is rejected where ``sm90.driver`` runs, not on the SM80 kernels."""
+    def test_clamped_relu2(self, monkeypatch):
+        """W4A16 ClampedRelu2 is rejected where ``sm90.driver`` runs."""
         seen = self._targets(monkeypatch)
         args = self._args(
-            packed,
+            False,
             activation_type=int(ActivationType.ClampedRelu2),
             clamped_relu2_limit=torch.ones(1, dtype=torch.float32),
         )
-        if packed:
+        with pytest.raises(ValueError, match="not supported when quant_mode"):
             self._run(args)
-            assert seen == ["sm80"]
-        else:
-            with pytest.raises(ValueError, match="not supported when quant_mode"):
-                self._run(args)
-            assert seen == []
+        assert seen == []
 
 
-class TestSm80ConfigsOnSm90:
-    """The SM80 configs are supported on SM80 to SM90 (the packed weights of ``prepare_sm80_*``)."""
+class TestSm80Configs:
+    """The SM80 configs are supported on SM80 to SM89 (the packed weights of ``prepare_sm80_*``);
+    SM90 runs the SM100 weights on ``flashinfer.fused_moe.sm90`` instead."""
 
-    @pytest.mark.parametrize("arch", [80, 86, 87, 89, 90])
+    @pytest.mark.parametrize("arch", [80, 86, 87, 89])
     @pytest.mark.parametrize(
         "name", ["Sm80Nvfp4Bf16Config", "Sm80Nvfp4Config", "Sm80Mxfp4Config"]
     )
@@ -795,7 +839,7 @@ class TestSm80ConfigsOnSm90:
 
         assert getattr(api, name).supported(arch)
 
-    @pytest.mark.parametrize("arch", [75, 100, 103, 120])
+    @pytest.mark.parametrize("arch", [75, 90, 100, 103, 120])
     def test_unsupported(self, arch):
         from flashinfer.fused_moe import api
 

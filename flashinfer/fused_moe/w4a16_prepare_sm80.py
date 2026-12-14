@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Packed weights for the SM80 to SM90 W4A16 MoE (``csrc/w4a16_moe_sm80.cu``): E2M1 codes in MMA
+"""Packed weights for the SM80 to SM89 W4A16 MoE (``csrc/w4a16_moe_sm80.cu``): E2M1 codes in MMA
 fragment order with their U5 block scales, from NVFP4 or MXFP4 weights.
 """
 
@@ -125,7 +125,7 @@ def prepare_sm80_nvfp4_weights(
     source_format: str = "modelopt",
     device: Optional[torch.device] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Build the packed-weight view of the SM80 to SM90 NVFP4 runners from checkpoint NVFP4 weights.
+    """Build the packed-weight view of the SM80 to SM89 NVFP4 runners from checkpoint NVFP4 weights.
 
     Takes packed E2M1 ``w1_fp4 [E, rows, H / 2]`` (``rows`` ``2 * I`` in ``[up, gate]`` order
     for a gated activation, else ``I``) and ``w2_fp4 [E, H, I / 2]``, their linear E4M3 block
@@ -231,7 +231,7 @@ def prepare_sm80_mxfp4_weights(
     activation_type: ActivationType = ActivationType.Swiglu,
     device: Optional[torch.device] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Build the packed-weight view of the SM80 to SM90 MXFP4 runners from checkpoint MXFP4 weights.
+    """Build the packed-weight view of the SM80 to SM89 MXFP4 runners from checkpoint MXFP4 weights.
 
     Takes packed E2M1 ``w1_fp4 [E, rows, H / 2]`` (``rows`` ``2 * I`` in ``[up, gate]`` order
     for a gated activation, else ``I``) and ``w2_fp4 [E, H, I / 2]`` with their linear E8M0 block
