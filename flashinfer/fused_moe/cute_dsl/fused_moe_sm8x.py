@@ -79,7 +79,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
     w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
     w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
-    if sm90:  # SM90's W4A16 has SM100's ClampedRelu2 rejection, at SM100's place
+    if sm90:  # SM90 has no W4A16: SM100's ClampedRelu2 rejection comes first, then the driver's
         _check_clamped_relu2_supported(activation, quant_mode, x.device)
     validate_pre_fc2_routing(
         routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab,
@@ -94,7 +94,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
             raise ValueError(  # the driver would read its (row tile, ...) as (cta_m, n, stages)
                 f"CuTe DSL MoE on the SM100 weights takes an SM90 tactic, not the SM80 {tactic}"
             )
-        if quant_mode == "w4a16":  # its checks, in SM100's order, are the driver's
+        if quant_mode == "w4a16":  # the driver rejects it: SM90 has no W4A16
             return cute_dsl_fp4_sm90_moe(a, activation, swap_ab)
         shape = (x.shape[0], w2_weight.shape[1])
         if moe_output is None:

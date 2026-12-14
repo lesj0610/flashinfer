@@ -5900,10 +5900,11 @@ class TestSm90Fp4RunnerGuards:
         ],
         ids=lambda a: repr(a),
     )
-    def test_cute_dsl_w4a16_accepts(self, activation):
-        """NVFP4 x BF16 with SM100's activations, SwiGLU at any parameters."""
+    def test_cute_dsl_w4a16_rejected_on_sm90(self, activation):
+        """BF16 activations x NVFP4 weights has no SM90 path at any activation."""
         runner = self._cute_dsl(self._w4a16_config(activation))
-        assert runner.check_support() is None
+        with pytest.raises(NotImplementedError):
+            runner.check_support()
 
     @pytest.mark.parametrize("activation", [SwiGLUStep(), GeGLU()])
     def test_cute_dsl_w4a16_still_rejects(self, activation):
@@ -5932,17 +5933,15 @@ class TestSm90Fp4RunnerGuards:
         with pytest.raises(NotImplementedError, match="fused shared experts"):
             self._cute_dsl(config).check_support()
 
-    def test_w4a16_swiglu_parameters_are_not_a_module(self):
-        """W4A16's module takes SwiGLU's parameters as run-time constants (one module, one
-        tactic list), W4A4's keys on ``SwigluBias``."""
+    def test_swiglu_parameters_are_the_swigluBias_module(self):
+        """SwiGLU at non-default parameters keys the module on ``SwigluBias`` (one module, one
+        tactic list per activation)."""
         from flashinfer.fused_moe.runners import _sm90_epilogue_activation
 
         swiglu = SwiGLU(alpha=1.7, beta=1.0, limit=7.0)
         assert _sm90_epilogue_activation(swiglu) == int(ActivationType.SwigluBias)
-        assert _sm90_epilogue_activation(swiglu, w4a16=True) == int(
-            ActivationType.Swiglu
-        )
-        assert _sm90_epilogue_activation(SiTU(), w4a16=True) == int(ActivationType.Situ)
+        assert _sm90_epilogue_activation(SwiGLU()) == int(ActivationType.Swiglu)
+        assert _sm90_epilogue_activation(SiTU()) == int(ActivationType.Situ)
 
     @staticmethod
     def _w4a8(activation, routing=None, **experts):

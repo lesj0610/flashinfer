@@ -623,19 +623,17 @@ def _check_sm90_fp4_moe(
     *,
     any_params: bool = False,
     shared_experts: bool = False,
-    w4a16: bool = False,
     w4a8: bool = False,
     weight_fmt: QuantFormat = QuantFormat.NVFP4,
 ) -> None:
     """Reject on SM90 what ``flashinfer.fused_moe.sm90`` does not run yet: anything but
-    ``weight_fmt`` x NVFP4 (x BF16 with ``w4a16``), ``per_token`` (None: per token or per
-    tensor), with ``activations`` (None: the runner's own) at their default parameters, or at
-    any with ``any_params``, and with fused shared experts only when ``shared_experts``."""
+    ``weight_fmt`` x NVFP4 (x MXFP8 with ``w4a8``) with FP4 codes straight into the wgmma (a
+    BF16-activation W4A16 has no SM90 path), ``per_token`` (None: per token or per tensor),
+    with ``activations`` (None: the runner's own) at their default parameters, or at any with
+    ``any_params``, and with fused shared experts only when ``shared_experts``."""
     config = runner.config
     quant, activation = config.quant, config.activation
-    act_fmt = (
-        QuantFormat.BF16 if w4a16 else QuantFormat.MXFP8 if w4a8 else QuantFormat.NVFP4
-    )
+    act_fmt = QuantFormat.MXFP8 if w4a8 else QuantFormat.NVFP4
     if (
         quant.pair != (weight_fmt, act_fmt)
         or (per_token is not None and bool(quant.per_token_scale) != per_token)
@@ -668,11 +666,10 @@ def _check_sm90_fp4_moe(
         )
 
 
-def _sm90_epilogue_activation(activation: ActivationConfig, w4a16: bool = False) -> int:
+def _sm90_epilogue_activation(activation: ActivationConfig) -> int:
     """The activation SM90's GEMM1 epilogue runs: SwiGLU at non-default parameters is its
-    ``SwigluBias`` (the module, and so the tactics, are keyed on it), except in W4A16, whose
-    module takes the parameters as run-time constants."""
-    if not w4a16 and isinstance(activation, SwiGLU) and activation != SwiGLU():
+    ``SwigluBias`` (the module, and so the tactics, are keyed on it)."""
+    if isinstance(activation, SwiGLU) and activation != SwiGLU():
         return int(ActivationType.SwigluBias)
     return int(activation.type)
 
@@ -5738,20 +5735,9 @@ class CuteDslRunner(MoERunner):
             )
         if getattr(self, "_sm90", False):
             # flashinfer.fused_moe.sm90 runs W4A4, per token or per tensor, with GeGLU-tanh,
-            # ReLU2 and SwiGLU at any alpha, beta and limit (its SM100 scalars), and W4A16
-            # (per tensor alphas) with SM100's activations: SwiGLU, GeGLU-tanh, ReLU2 and SiTU.
-            if self.config.quant.pair == (QuantFormat.NVFP4, QuantFormat.BF16):
-                _check_sm90_fp4_moe(
-                    self,
-                    False,
-                    (SwiGLU, GeGLUTanh, ReLU2, SiTU),
-                    any_params=True,
-                    w4a16=True,
-                )
-            else:
-                _check_sm90_fp4_moe(
-                    self, None, (SwiGLU, GeGLUTanh, ReLU2), any_params=True
-                )
+            # ReLU2 and SwiGLU at any alpha, beta and limit (its SM100 scalars). The BF16
+            # activations of W4A16 have no FP4 wgmma path, so they are rejected here.
+            _check_sm90_fp4_moe(self, None, (SwiGLU, GeGLUTanh, ReLU2), any_params=True)
         self._assert_rubin_cute_dsl_available()
 
     def _assert_rubin_cute_dsl_available(self) -> None:
@@ -5899,35 +5885,27 @@ class CuteDslRunner(MoERunner):
         if self._sm90:
             from .sm90.driver import sm90_fp4_valid_tactics
 
-            w4a16 = self.config.quant.pair == (QuantFormat.NVFP4, QuantFormat.BF16)
             per_token = bool(self.config.quant.per_token_scale)
             return sm90_fp4_valid_tactics(
                 "cute_dsl",
                 resolve_nvfp4_4over6(self.config.quant.nvfp4_4over6)
                 if per_token
                 else None,
-                _sm90_epilogue_activation(self.config.activation, w4a16),
-                per_token or w4a16,  # W4A16 runs the token-wise recipe's schedule
-                w4a16=w4a16,
+                _sm90_epilogue_activation(self.config.activation),
+                per_token,
             )
         return self._inner.get_valid_tactics(inputs, profile)
 
     def _forward_sm90(self, inputs: List[torch.Tensor], tactic: Any) -> torch.Tensor:
-        """SM90: the W4A4 list (per token with ``per_token_scale`` before the output), or the
-        W4A16 one (``[x, ids, weights, w1, w1_sf, w1_alpha, w2, w2_sf, w2_alpha, out]``, with
-        the config's ``use_fused_finalize``) through ``cute_dsl_fused_moe``'s SM90 branch."""
+        """SM90: the W4A4 list (per token with ``per_token_scale`` before the output) through
+        ``cute_dsl_fused_moe``'s SM90 branch."""
         from .cute_dsl.fused_moe import cute_dsl_fused_moe
         from .sm90.driver import default_sm90_fp4_tactic
 
         per_token = bool(self.config.quant.per_token_scale)
-        w4a16 = self.config.quant.pair == (QuantFormat.NVFP4, QuantFormat.BF16)
-        if w4a16:
-            x, ids, weights, w1, w1_sf, w1_alpha, w2, w2_sf, w2_alpha = inputs[:9]
-            x_sf = fc2_in = None
-        else:
-            x, x_sf, ids, weights, w1, w1_sf, w1_alpha, fc2_in, w2, w2_sf, w2_alpha = (
-                inputs[:11]
-            )
+        x, x_sf, ids, weights, w1, w1_sf, w1_alpha, fc2_in, w2, w2_sf, w2_alpha = (
+            inputs[:11]
+        )
         pt = inputs[11] if per_token else None
         out = inputs[-1]
         routing, experts = self.config.routing, self.config.experts
@@ -5946,8 +5924,8 @@ class CuteDslRunner(MoERunner):
             per_token_scale=pt,
             tactic=tactic,
             swap_ab=self.swap_ab,
-            quant_mode="w4a16" if w4a16 else "w4a4",
-            # SM100's finalize choice (W4A16's; the W4A4 path does not read it)
+            quant_mode="w4a4",
+            # SM100's finalize choice (the SM90 W4A4 path does not read it)
             use_fused_finalize=self.config.finalize.use_fused_finalize,
             **_cute_dsl_activation_kwargs(self.config.activation),
             **self._forward_kwargs,
@@ -6723,22 +6701,6 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
                     f"{type(self).__name__} does not support SiTU on SM107 with "
                     "the currently pinned Rubin BMM artifact."
                 )
-            if compute_capability == (9, 0) and pair == (
-                QuantFormat.MXFP4,
-                QuantFormat.BF16,
-            ):
-                # trtllm_fp4_sm90_moe's MxE2m1 x BF16: SM100's SwiGLU at any parameters, with
-                # fused shared experts
-                _check_sm90_fp4_moe(
-                    self,
-                    False,
-                    (SwiGLU,),
-                    any_params=True,
-                    shared_experts=True,
-                    w4a16=True,
-                    weight_fmt=QuantFormat.MXFP4,
-                )
-                return
             if compute_capability == (9, 0):
                 # flashinfer.fused_moe.sm90 runs NVFP4 x NVFP4 with the activations of
                 # trtllm_fp4_sm90_moe (per token: SwiGLU, SwiGLUStep and ReLU2) at any
@@ -6862,16 +6824,13 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
         if self._sm90:
             from .sm90.driver import sm90_fp4_valid_tactics
 
-            # MxE2m1 x BF16 runs in the W4A16 module, on the token-wise recipe's schedule
-            w4a16 = self.config.quant.pair == (QuantFormat.MXFP4, QuantFormat.BF16)
             return sm90_fp4_valid_tactics(
                 "trtllm",
                 resolve_nvfp4_4over6(self.config.quant.nvfp4_4over6)
                 if self._per_token
                 else None,
-                _sm90_epilogue_activation(self.config.activation, w4a16),
-                self._per_token or w4a16,
-                w4a16=w4a16,
+                _sm90_epilogue_activation(self.config.activation),
+                self._per_token,
             )
         # The inner runner reads num_tokens from inputs + its own instance key;
         # no launch kwargs are needed for tactic enumeration.
