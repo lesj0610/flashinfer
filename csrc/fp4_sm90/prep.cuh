@@ -34,12 +34,12 @@
 // Dense with num_tiles null: the GEMM walks max_tiles n-tiles, so prep writes all of them (zero
 // past the tokens).
 //
-// Build: FLASHINFER_FP4_SOFTWARE_CVT and ENABLE_BF16/FP8/FP4. The quantized bits are those of the "90"
-// quantization module when built as it is (-use_fast_math, no FLASHINFER_FP4_SOFTWARE_CVT_FFMA): the
-// fast-math products of the recipes flush subnormals. FP4_SM90_RECIPE (kRecipe* bits) and
-// FLASHINFER_FP4_SM90_EXACT (0/1), when defined, compile one quantizer instead of all of them;
-// otherwise the recipe is dispatched at run time and FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH is
-// read at launch, as in the SM100 quantizers.
+// Build: FLASHINFER_FP4_SOFTWARE_CVT and ENABLE_BF16/FP8/FP4. The quantized bits are those of the
+// "90" quantization module when built as it is (-use_fast_math, no
+// FLASHINFER_FP4_SOFTWARE_CVT_FFMA): the fast-math products of the recipes flush subnormals.
+// FP4_SM90_RECIPE (kRecipe* bits) and FLASHINFER_FP4_SM90_EXACT (0/1), when defined, compile one
+// quantizer instead of all of them; otherwise the recipe is dispatched at run time and
+// FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH is read at launch, as in the SM100 quantizers.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -287,6 +287,102 @@ __global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int tot
     for (int ee = threadIdx.x; ee < E; ee += kSortThreads) {
       int s = 0;
       for (int w = 0; w < kSortWarps; ++w) s += warp_cnt[w * E + ee];
+      run[ee] += s;
+    }
+    __syncthreads();
+  }
+}
+
+// Routing of at most kChunk entries in one CTA: what prep_count, prep_scan and prep_scatter do for
+// a single chunk, with the histogram and the tile bases kept in shared memory instead of the
+// workspace and global read-backs. Every output is bit for bit the three kernels' (an entry's row
+// is its expert's first row plus the number of earlier entries of that expert, whatever the round
+// size), so a small call pays one launch for the routing instead of three.
+constexpr int kRouteWarps = kScanThreads / 32;
+using RouteScan = cub::BlockScan<int, kScanThreads>;
+// The kernel's static shared memory (scan temporaries, carry) with slack for alignment: the 48 KB
+// opt-in has to cover it together with the dynamic part.
+constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 2 * sizeof(int) + 64;
+__global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
+  using Scan = RouteScan;
+  __shared__ typename Scan::TempStorage scan_tmp;
+  __shared__ int carry[2];
+  extern __shared__ int smem[];
+  int const E = a.num_local_experts, n = a.n;
+  int* const run = smem;               // [E] rows per expert, then the expert's first expanded row
+  int* const tile_base = smem + E;     // [E] first tile of each expert
+  int* const warp_cnt = smem + 2 * E;  // [kRouteWarps][E]
+  int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  for (int e = threadIdx.x; e < E; e += kScanThreads) run[e] = 0;
+  if (threadIdx.x == 0) carry[0] = carry[1] = 0;
+  __syncthreads();
+  for (int i = threadIdx.x; i < total; i += kScanThreads) {
+    int const e = local_expert(a, i);
+    if (e >= 0) atomicAdd(&run[e], 1);
+  }
+  __syncthreads();
+  for (int e0 = 0; e0 < E; e0 += kScanThreads) {
+    int const e = e0 + threadIdx.x;
+    int const cnt = e < E ? run[e] : 0;
+    int row0, rows, tile0, tiles;
+    Scan(scan_tmp).ExclusiveSum(cnt, row0, rows);
+    __syncthreads();
+    Scan(scan_tmp).ExclusiveSum((cnt + n - 1) / n, tile0, tiles);
+    row0 += carry[0];
+    tile0 += carry[1];
+    if (e < E) {
+      run[e] = row0;
+      tile_base[e] = tile0;
+      if (a.expert_offset) a.expert_offset[e] = row0;
+      if (a.expert_tile_base) a.expert_tile_base[e] = tile0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      carry[0] += rows;
+      carry[1] += tiles;
+    }
+    __syncthreads();
+  }
+  int const num_tiles = carry[1];
+  if (threadIdx.x == 0) {
+    if (a.expert_offset) a.expert_offset[E] = carry[0];
+    if (a.expert_tile_base) a.expert_tile_base[E] = num_tiles;
+    if (a.num_tiles) *a.num_tiles = num_tiles;
+  }
+  for (int t = threadIdx.x; t < num_tiles && t < a.max_tiles; t += kScanThreads) {
+    int e = 0, hi = E - 1;
+    while (e < hi) {  // last expert with tile_base[e] <= t
+      int const mid = (e + hi + 1) / 2;
+      if (tile_base[mid] <= t) {
+        e = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (a.tile_expert) a.tile_expert[t] = e;
+    if (a.tile_n0) a.tile_n0[t] = run[e] + (t - tile_base[e]) * n;
+  }
+  __syncthreads();  // run[] stays the experts' first rows until every tile above has read it
+  for (int round0 = 0; round0 < total; round0 += kScanThreads) {
+    for (int i = threadIdx.x; i < kRouteWarps * E; i += kScanThreads) warp_cnt[i] = 0;
+    __syncthreads();
+    int const flat = round0 + threadIdx.x;
+    int const e = flat < total ? local_expert(a, flat) : -1;
+    unsigned const peers = __match_any_sync(0xffffffffu, e);
+    int const rank = __popc(peers & ((1u << lane) - 1u));
+    if (e >= 0 && rank == 0) warp_cnt[warp * E + e] = __popc(peers);
+    __syncthreads();
+    int p = -1;
+    if (e >= 0) {
+      p = run[e] + rank;
+      for (int w = 0; w < warp; ++w) p += warp_cnt[w * E + e];
+      a.permuted_src[p] = flat;
+    }
+    if (flat < total) a.src_permuted[flat] = p;
+    __syncthreads();
+    for (int ee = threadIdx.x; ee < E; ee += kScanThreads) {
+      int s = 0;
+      for (int w = 0; w < kRouteWarps; ++w) s += warp_cnt[w * E + ee];
       run[ee] += s;
     }
     __syncthreads();
@@ -784,17 +880,24 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     FLASHINFER_CHECK(chunks == 0 || a.workspace != nullptr, "fp4_sm90 prep: workspace");
     size_t const count_smem = size_t(E) * sizeof(int);
     size_t const scatter_smem = size_t(E) * (1 + kSortWarps) * sizeof(int);
-    if (chunks > 0) {
-      set_smem(prep_count, count_smem);
-      prep_count<<<chunks, kSortThreads, count_smem, stream>>>(a, total);
-      check_launch("count");
-    }
-    prep_scan<<<1, kScanThreads, 0, stream>>>(a, total, chunks);
-    check_launch("scan");
-    if (chunks > 0) {
-      set_smem(prep_scatter, scatter_smem);
-      prep_scatter<<<chunks, kSortThreads, scatter_smem, stream>>>(a, total);
-      check_launch("scatter");
+    size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
+    if (chunks == 1 && !cross && route_smem <= 96 * 1024) {
+      set_smem(prep_route_small, route_smem + kRouteStaticSmem);
+      prep_route_small<<<1, kScanThreads, route_smem, stream>>>(a, total);
+      check_launch("route");
+    } else {
+      if (chunks > 0) {
+        set_smem(prep_count, count_smem);
+        prep_count<<<chunks, kSortThreads, count_smem, stream>>>(a, total);
+        check_launch("count");
+      }
+      prep_scan<<<1, kScanThreads, 0, stream>>>(a, total, chunks);
+      check_launch("scan");
+      if (chunks > 0) {
+        set_smem(prep_scatter, scatter_smem);
+        prep_scatter<<<chunks, kSortThreads, scatter_smem, stream>>>(a, total);
+        check_launch("scatter");
+      }
     }
     if (cross) {
       prep_scan2<<<1, kScanThreads, 0, stream>>>(a);
