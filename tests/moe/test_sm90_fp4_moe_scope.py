@@ -473,6 +473,90 @@ class TestW4A16Constants:
             )
 
 
+class TestMoeModuleOperandType:
+    """NVFP4 x NVFP4 runs the FP16 wgmma (FP4 codes scaled to FP16 exactly); only W4A16 (BF16
+    activations) builds the BF16 one."""
+
+    @pytest.fixture
+    def build(self, monkeypatch):
+        from flashinfer.jit import fused_moe as jit_moe
+
+        seen = {}
+
+        def gen_jit_spec(name, sources, **kwargs):
+            seen.update(name=name, flags=kwargs["extra_cuda_cflags"])
+            return None
+
+        monkeypatch.setattr(jit_moe, "gen_jit_spec", gen_jit_spec)
+
+        def run(*args, **kwargs):
+            seen.clear()
+            jit_moe.gen_fp4_moe_sm90_module(*args, **kwargs)
+            return seen["name"], seen["flags"]
+
+        return run
+
+    @pytest.mark.parametrize("exact", [False, True])
+    def test_nvfp4_module_is_fp16(self, build, exact):
+        name, flags = build(None, exact, int(ActivationType.Swiglu))
+        assert name.endswith("_f16")
+        assert "-DFP4_SM90_F16=1" in flags
+        assert "-DFP4_SM90_W4A16=1" not in flags
+
+    @pytest.mark.parametrize(
+        "act",
+        [
+            ActivationType.Swiglu,
+            ActivationType.Situ,
+            ActivationType.GegluTanh,
+            ActivationType.Relu2,
+        ],
+    )
+    def test_w4a16_module_is_bf16(self, build, act):
+        name, flags = build(None, False, int(act), w4a16=True)
+        assert name.startswith("fp4_moe_sm90_w4a16_")
+        assert "-DFP4_SM90_F16=0" in flags
+        assert "-DFP4_SM90_W4A16=1" in flags
+
+    def test_old_positional_f16_is_rejected(self, build):
+        import inspect
+
+        from flashinfer.jit import fused_moe as jit_moe
+
+        gen = jit_moe.gen_fp4_moe_sm90_module
+        params = inspect.signature(gen).parameters
+        assert "f16" not in params
+        act = int(ActivationType.Swiglu)
+        # `w4a16`, `raw` and `q8` are keyword-only: the old positional `f16` / `w4a16`
+        # arguments cannot silently select another module.
+        with pytest.raises(TypeError):
+            build(None, False, act, True)
+        with pytest.raises(TypeError):
+            build(None, False, act, f16=False)
+        for kw in ("w4a16", "raw", "q8"):
+            assert params[kw].kind is inspect.Parameter.KEYWORD_ONLY
+
+    def test_driver_helper_w4a16_is_keyword_only(self):
+        import inspect
+
+        helper = driver.get_fp4_moe_sm90_module
+        assert (
+            inspect.signature(helper).parameters["w4a16"].kind
+            is inspect.Parameter.KEYWORD_ONLY
+        )
+        # The helper's old fourth positional argument was `f16`: it must not select the
+        # W4A16 module (a TypeError, before anything is built).
+        with pytest.raises(TypeError):
+            helper(None, False, int(ActivationType.Swiglu), True)
+
+    def test_w4a16_takes_no_recipe_or_exact(self, build):
+        act = int(ActivationType.Swiglu)
+        with pytest.raises(ValueError):
+            build(None, True, act, w4a16=True)
+        with pytest.raises(ValueError):
+            build(None, False, int(ActivationType.SwigluStep), w4a16=True)
+
+
 class TestW4A8Supports:
     """``sm90_fp4_moe_supports(..., w4a8=True)``: MXFP4 x MXFP8 on CUTLASS, no parameters."""
 
@@ -844,3 +928,40 @@ class TestSm80Configs:
         from flashinfer.fused_moe import api
 
         assert not api.Sm80Nvfp4Bf16Config.supported(arch)
+
+
+class TestLoraActivationDtype:
+    """gemm1_lora_delta's activation output is checked against the module's operand type: FP16
+    from the FP16 module's per-tensor run, BF16 for per-token and for W4A16."""
+
+    @pytest.mark.parametrize(
+        ("per_token", "w4a16", "dtype"),
+        [
+            (False, None, torch.float16),
+            (True, None, torch.bfloat16),
+            (False, object(), torch.bfloat16),
+            (True, object(), torch.bfloat16),
+        ],
+    )
+    def test_dtype(self, per_token, w4a16, dtype):
+        from flashinfer.fused_moe.sm90.driver import _lora_act_dtype
+
+        assert _lora_act_dtype(per_token, w4a16) == dtype
+
+    def test_matches_the_kernels_check(self):
+        import pathlib
+
+        import flashinfer
+
+        src = (
+            pathlib.Path(flashinfer.__file__).parent
+            / "data"
+            / "csrc"
+            / "fp4_moe_sm90.cu"
+        )
+        if not src.exists():
+            src = pathlib.Path(__file__).parents[2] / "csrc" / "fp4_moe_sm90.cu"
+        assert (
+            "CHECK_INPUT_AND_TYPE(o, kModuleF16 && !per_token ? dl_float16 : dl_bfloat16);"
+            in src.read_text()
+        )

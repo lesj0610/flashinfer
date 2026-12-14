@@ -200,19 +200,33 @@ def default_sm90_fp4_tactic(
     return (128, n, 0)
 
 
+def _operand_key(w4a16) -> str:
+    """The module's wgmma operand type in a tuned-config key: persisted entries of the earlier
+    boolean key (BF16 NVFP4 x NVFP4 modules) do not match."""
+    return "bf16" if w4a16 is not None else "f16"
+
+
+def _lora_act_dtype(per_token: bool, w4a16) -> torch.dtype:
+    """The gemm1_lora_delta activation output's dtype, as the module checks it (csrc
+    ``kModuleF16 && !per_token``): FP16 from the FP16 module's per-tensor run, BF16 otherwise."""
+    return torch.bfloat16 if per_token or w4a16 is not None else torch.float16
+
+
 @functools.cache
-def get_fp4_moe_sm90_module(recipe=None, exact=False, act=None, f16=False, w4a16=False):
-    return gen_fp4_moe_sm90_module(recipe, exact, act, f16, w4a16).build_and_load()
+def get_fp4_moe_sm90_module(recipe=None, exact=False, act=None, *, w4a16=False):
+    # NVFP4 x NVFP4: FP4 codes scaled to FP16 exactly, the FP16 wgmma; W4A16: the BF16 wgmma.
+    # ``w4a16`` is keyword-only: the fourth positional argument used to be ``f16``.
+    return gen_fp4_moe_sm90_module(recipe, exact, act, w4a16=w4a16).build_and_load()
 
 
 @functools.cache
 def _module_tactics(
-    recipe, exact, act, f16, w4a16, per_token, w1_fmt, w2_fmt, a_path, gemm=0
+    recipe, exact, act, w4a16, per_token, w1_fmt, w2_fmt, a_path, gemm=0
 ) -> Tuple[SM90_TACTIC, ...]:
     """The module's tactics: ``gemm`` 0 the (cta_m, n, stages) of both GEMMs together (the
     autotuner's candidates), 1 or 2 those of that GEMM alone (``profile_ids``' lists)."""
     flat = list(
-        get_fp4_moe_sm90_module(recipe, exact, act, f16, w4a16).fp4_moe_sm90_tactics(
+        get_fp4_moe_sm90_module(recipe, exact, act, w4a16=w4a16).fp4_moe_sm90_tactics(
             per_token, int(w1_fmt), int(w2_fmt), a_path, gemm
         )
     )
@@ -319,7 +333,7 @@ def sm90_fp4_valid_tactics(
     )
     return list(
         _module_tactics(
-            recipe, _exact(), int(act), False, w4a16, per_token, fmt, fmt, a_path, 0
+            recipe, _exact(), int(act), w4a16, per_token, fmt, fmt, a_path, 0
         )
     )
 
@@ -506,12 +520,12 @@ class Sm90Fp4MoeRunner(TunableRunner):
             a_path,
         )
         self.per_token = epi1.fq == Fq.NONE
-        self.module_key = (recipe, exact, int(epi1.act), False, w4a16 is not None)
+        self.module_key = (recipe, exact, int(epi1.act), w4a16 is not None)
         self.key = (
             nvfp4_4over6_cache_key(recipe),
             exact,
             int(epi1.act),
-            w4a16 is not None,
+            _operand_key(w4a16),
             self.per_token,
             tuple(_geometry(w1)),
             tuple(_geometry(w2)),
@@ -540,7 +554,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             nvfp4_4over6_cache_key(self.recipe),
             self.exact,
             int(self.epi1.act),
-            self.w4a16 is not None,
+            _operand_key(self.w4a16),
             self.per_token,
             tuple(_geometry(self.w1)),
             tuple(_geometry(self.w2)),
@@ -641,7 +655,10 @@ class Sm90Fp4MoeRunner(TunableRunner):
             quantize = int(
                 self.w4a16 is None
             )  # W4A16: the BF16 rows go to GEMM1 as they are
-        module = get_fp4_moe_sm90_module(*self.module_key)
+        key_recipe, key_exact, key_act, key_w4a16 = self.module_key
+        module = get_fp4_moe_sm90_module(
+            key_recipe, key_exact, key_act, w4a16=key_w4a16
+        )
         hidden, inter = self.w1.k, self.w2.k
         size = module.fp4_moe_sm90_workspace_bytes(
             tokens,
@@ -711,7 +728,10 @@ class Sm90Fp4MoeRunner(TunableRunner):
         if lora is not None:  # the activation by expanded row, zero past GEMM2's K
             width = lora.shape[2] // 2
             act_out = (torch.zeros if width > inter else torch.empty)(
-                tokens * top_k, width, dtype=torch.bfloat16, device=x.device
+                tokens * top_k,
+                width,
+                dtype=_lora_act_dtype(self.per_token, self.w4a16),
+                device=x.device,
             )
         if self.w4a16 is None:
             run, w4a16_args = module.fp4_moe_sm90_run, ()
@@ -891,7 +911,8 @@ def sm90_fp4_moe(
     -------
     List[torch.Tensor]
         See ``do_finalize``; with ``gemm1_lora_delta`` ``[out, src_permuted, activation]`` or
-        ``[y, topk_weights, src_permuted, activation]``.
+        ``[y, topk_weights, src_permuted, activation]``, the activation FP16 from the per-tensor
+        NVFP4 x NVFP4 run (the FP16 module) and BF16 otherwise.
     """
     if workspace_buffer is not None and trtllm_workspace is not None:
         raise ValueError("SM90 FP4 MoE: one workspace buffer, not two.")
