@@ -61,6 +61,9 @@ from flashinfer.fused_moe.prepare import _quantize_mxfp4_linear
 from flashinfer.fused_moe.utils import map_to_hybrid_bucket
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from tests.moe.test_unified_moe import _nvfp4_4over6_env
+from tests.utils.test_helpers.sm90_operands import (
+    skip_if_sm90_cannot_build_fp4_operands,
+)
 from tests.moe.utils import (
     fp8_per_tensor_global_scale,
     fp8_per_tensor_requant_hook,
@@ -1866,6 +1869,13 @@ cutlass_bf16_required = pytest.mark.skipif(
     reason="requires a supported CUTLASS BF16 GPU and CUDA toolkit",
 )
 
+# SM80/86/87 run BF16 MoE on the SM8x grouped GEMM: no CUTLASS stage runner.
+cutlass_bf16_kernels_required = pytest.mark.skipif(
+    not _is_cutlass_bf16_runtime_supported()
+    or get_compute_capability(torch.device("cuda")) in ((8, 0), (8, 6), (8, 7)),
+    reason="requires the CUTLASS BF16 MoE kernels",
+)
+
 
 cutlass_w4a16_required = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm90a_supported(torch.device("cuda")),
@@ -2092,13 +2102,12 @@ def _assert_numerically_close(
     rtol: float,
     atol: float,
 ) -> None:
-    with pytest.raises(AssertionError):
-        torch.testing.assert_close(
-            torch.zeros_like(expected),
-            expected,
-            rtol=rtol,
-            atol=atol,
-        )
+    # Not pytest.raises: the caught exception's traceback keeps the caller's
+    # frame, and a CUDAGraph local in it, in a cycle that a GC pass during a
+    # later capture would collect, invalidating that capture.
+    assert not torch.allclose(
+        torch.zeros_like(expected), expected, rtol=rtol, atol=atol
+    )
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
@@ -2367,14 +2376,15 @@ def test_cutlass_bf16_moe_layer_matches_independent_reference(activation):
     runner = _pin_fallback_winner(layer, act)
 
     actual = layer(act, weights)
-    flat = _run_flat_cutlass_independently(
-        CutlassBf16Config, "cutlass_bf16", act, weights, config
-    )
     expected = _reference(act, w1, w2, activation)
 
     assert layer.winner_backend == "cutlass_bf16"
     assert runner._workspace is not None
-    torch.testing.assert_close(actual, flat, rtol=0, atol=0)
+    if runner._sm8x is None:  # the flat API has no SM8x grouped GEMM path
+        flat = _run_flat_cutlass_independently(
+            CutlassBf16Config, "cutlass_bf16", act, weights, config
+        )
+        torch.testing.assert_close(actual, flat, rtol=0, atol=0)
     _assert_numerically_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
@@ -2400,7 +2410,7 @@ def test_cutlass_w4a16_moe_layer_matches_quantized_reference(activation):
     _assert_numerically_close(actual, expected, rtol=5e-2, atol=2e-2)
 
 
-@cutlass_bf16_required
+@cutlass_bf16_kernels_required
 def test_cutlass_stage_file_cache_key_includes_top_k():
     config, act, weights, _, _ = _make_case()
     runner = MoELayer(config).runners[0]
@@ -2432,7 +2442,7 @@ def test_cutlass_stage_file_cache_key_includes_top_k():
     assert original_key.file_key != other_key.file_key
 
 
-@cutlass_bf16_required
+@cutlass_bf16_kernels_required
 def test_cutlass_autotuned_compound_tactic_numerics_and_cuda_graph():
     config, act, weights, w1, w2 = _make_case(num_tokens=17)
     runner = MoELayer(config).runners[0]
@@ -2471,7 +2481,7 @@ def test_cutlass_autotuned_compound_tactic_numerics_and_cuda_graph():
     _assert_numerically_close(captured, expected, rtol=2e-2, atol=2e-2)
 
 
-@cutlass_bf16_required
+@cutlass_bf16_kernels_required
 def test_cutlass_autotune_override_uses_geometric_workspace():
     config, act, weights, _, _ = _make_case(num_tokens=17)
     runner = MoELayer(config).runners[0]
@@ -2491,7 +2501,7 @@ def test_cutlass_autotune_override_uses_geometric_workspace():
     assert runner._workspace_cache[(32, 128)] is workspace_32
 
 
-@cutlass_bf16_required
+@cutlass_bf16_kernels_required
 def test_cutlass_forward_reselects_runtime_workspace_after_smaller_override():
     config, act, weights, w1, w2 = _make_case(num_tokens=50)
     runner = MoELayer(config).runners[0]
@@ -2573,7 +2583,7 @@ def _is_cutlass_nvfp4_runtime_supported() -> bool:
 
 cutlass_nvfp4_required = pytest.mark.skipif(
     not _is_cutlass_nvfp4_runtime_supported(),
-    reason="requires SM8x/SM100/SM110/SM12x CUTLASS NVFP4 GPU and CUDA toolkit",
+    reason="requires SM100/SM110/SM12x CUTLASS NVFP4 GPU and CUDA toolkit",
 )
 
 
@@ -2598,17 +2608,19 @@ cutlass_nvfp4_or_sm90_required = pytest.mark.skipif(
 )
 
 
-def _flat_cutlass_has_sm100_abi() -> bool:
-    # Below SM100 the flat CUTLASS API runs FP4 on records and has no MXFP8 kernel.
-    return get_compute_capability(torch.device("cuda"))[0] >= 10
+def _flat_cutlass_sm100(*args):
+    # On SM8x the flat CUTLASS API runs FP4 on packed weights and has no MXFP8 kernel.
+    if get_compute_capability(torch.device("cuda"))[0] >= 10:
+        return _run_flat_cutlass_independently(*args)
 
 
 def _flat_cutlass_nvfp4_runs() -> bool:
-    # The flat API's NVFP4 runs on records below SM90 and on sm90.driver on SM90.
+    # The flat API's NVFP4 runs on packed weights below SM90 and on sm90.driver on SM90.
     return get_compute_capability(torch.device("cuda"))[0] >= 9
 
 
 def _make_nvfp4_case(num_tokens: int = 16, activation=None):
+    skip_if_sm90_cannot_build_fp4_operands()
     torch.manual_seed(44)
     device = torch.device("cuda", torch.cuda.current_device())
     num_experts, top_k = 4, 2
@@ -2728,6 +2740,7 @@ def _nvfp4_requant_hook(device):
     backend does this, so a reference without it carries ~2x the error."""
     from flashinfer import fp4_quantize
 
+    skip_if_sm90_cannot_build_fp4_operands(device)
     one = torch.ones(1, device=device)
 
     def hook(intermediate: torch.Tensor) -> torch.Tensor:
@@ -2897,12 +2910,12 @@ def _is_cutlass_mxfp8_runtime_supported() -> bool:
 
 cutlass_mxfp8_mxfp4_required = pytest.mark.skipif(
     not _is_cutlass_nvfp4_runtime_supported(),
-    reason="requires SM8x/SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU and CUDA toolkit",
+    reason="requires SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU and CUDA toolkit",
 )
 
 cutlass_mxfp8_required = pytest.mark.skipif(
     not _is_cutlass_mxfp8_runtime_supported(),
-    reason="requires SM8x/SM100/SM103/SM107 CUTLASS MXFP8xMXFP8 GPU and CUDA toolkit",
+    reason="requires SM100/SM103/SM107 CUTLASS MXFP8xMXFP8 GPU and CUDA toolkit",
 )
 
 cutlass_w4a8_required = pytest.mark.skipif(
@@ -3044,11 +3057,13 @@ def test_cutlass_fp8_per_tensor_moe_layer_matches_quantized_reference(activation
     _assert_fp8_per_tensor_view_folded(view)
     packed_inputs = layer.runners[0].pack_inputs(act, weights)
     assert packed_inputs[7] is view["fc2_act_quant_scale"]
-    _pin_fallback_winner(layer, act)
+    runner = _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = _run_flat_cutlass_independently(
-        CutlassFp8PerTensorConfig, "cutlass_fp8_per_tensor", act, weights, config
-    )
+    flat = None
+    if runner._sm8x is None:  # the flat API has no SM8x grouped GEMM path
+        flat = _run_flat_cutlass_independently(
+            CutlassFp8PerTensorConfig, "cutlass_fp8_per_tensor", act, weights, config
+        )
     # Dequantized operands stay fp32: rounding fc1_dequant-scaled weights to
     # bf16 adds error that ReLU2's square amplifies past the tolerance.
     expected = _reference(
@@ -3061,7 +3076,8 @@ def test_cutlass_fp8_per_tensor_moe_layer_matches_quantized_reference(activation
         ),
     )
     assert layer.winner_backend == "cutlass_fp8_per_tensor"
-    torch.testing.assert_close(actual, flat, rtol=0, atol=0)
+    if flat is not None:
+        torch.testing.assert_close(actual, flat, rtol=0, atol=0)
     _assert_numerically_close(actual, expected, rtol=1e-1, atol=1e-1)
     _autotune_and_graph(
         layer.runners[0],
@@ -3197,11 +3213,9 @@ def test_cutlass_mxfp8_mxfp4_moe_layer_matches_quantized_reference(activation):
     layer = MoELayer(config)
     _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = None
-    if _flat_cutlass_has_sm100_abi():
-        flat = _run_flat_cutlass_independently(
-            CutlassMxfp8Mxfp4Config, "cutlass_mxfp8_mxfp4", act, weights, config
-        )
+    flat = _flat_cutlass_sm100(
+        CutlassMxfp8Mxfp4Config, "cutlass_mxfp8_mxfp4", act, weights, config
+    )
     expected = _reference(
         MoEActivationPack(x_dq, None, topk_ids, topk_weights),
         w1_dq,
@@ -3286,11 +3300,9 @@ def test_cutlass_mxfp8_moe_layer_matches_quantized_reference(activation):
     layer = MoELayer(config)
     _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = None
-    if _flat_cutlass_has_sm100_abi():
-        flat = _run_flat_cutlass_independently(
-            CutlassMxfp8Config, "cutlass_mxfp8", act, weights, config
-        )
+    flat = _flat_cutlass_sm100(
+        CutlassMxfp8Config, "cutlass_mxfp8", act, weights, config
+    )
     expected = _reference(
         MoEActivationPack(x_dq, None, topk_ids, topk_weights),
         w1_dq,
@@ -3543,11 +3555,8 @@ def test_cutlass_fp8_per_tensor_shares_canonical_pack_with_trtllm(activation):
     major, minor = get_compute_capability(device)
     if not TrtllmFp8PerTensorConfig.supported(major * 10 + minor):
         pytest.skip("requires an arch with TRTLLM and CUTLASS per-tensor FP8")
-    if major * 10 + minor == 89 and isinstance(activation, ReLU2):
-        # SM89 runs the native CUTLASS MoE kernel. Its unfused GEMM1 output
-        # is bf16 before the activation, and ReLU2's square amplifies that
-        # rounding past the fp32-intermediate reference below.
-        pytest.skip("SM89 CUTLASS rounds the GEMM1 output to bf16 before ReLU2")
+    if major == 8 and isinstance(activation, ReLU2):
+        pytest.skip("SM8x CUTLASS rounds the GEMM1 output to bf16 before ReLU2")
 
     torch.manual_seed(54)
     num_tokens, num_experts, top_k = 32, 8, 2

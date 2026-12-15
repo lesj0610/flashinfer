@@ -25,6 +25,7 @@ configuration.  They group related tensors for ergonomics (no more counting
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 from collections.abc import Mapping
 import math
@@ -35,6 +36,8 @@ from typing import Any, ClassVar, Dict, Literal, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
+
+from .backends.colonels.tactics import ColonelsTactic
 
 from ..tllm_enums import (
     DEFAULT_POWLU_M,
@@ -118,7 +121,8 @@ class RoutingConfig:
     topk_group : int or None
         Number of groups selected in DeepSeekV3.
     routed_scaling_factor : float or None
-        Fixed routing weight scaling (DeepSeekV3).
+        Fixed routing weight scaling (DeepSeekV3, MiniMax2, LogitBiasSigmoid,
+        LogitBiasSigmoidRenorm).
     """
 
     num_experts: int
@@ -378,6 +382,21 @@ class ReLU2(ActivationConfig):
 
 
 @dataclass(frozen=True)
+class ClampedReLU2(ActivationConfig):
+    """Squared soft-clamped ReLU: ``(limit * tanh(relu(x) / limit)) ** 2``."""
+
+    type: ClassVar[ActivationType] = ActivationType.ClampedRelu2
+    limit: float = 0.5
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _validate_finite("limit", self.limit, positive=True)
+        value = ctypes.c_float(self.limit).value
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("limit must be positive and finite in float32")
+
+
+@dataclass(frozen=True)
 class GeGLUTanh(ActivationConfig):
     type: ClassVar[ActivationType] = ActivationType.GegluTanh
 
@@ -542,16 +561,15 @@ _TRTLLM_ROUTED_ARCHS = (100, 103, 107)
 
 # The FP8 kernels are validated on the SM100 family only — the outer JIT module
 # compiles for major 12 as well, but those cubins fail at runtime on SM120/121.
-# SM80 / SM86 / SM87 / SM89 run the runners' semantics on the SM8x grouped GEMMs
-# (``fp8_moe_sm8x``).
+# SM8x entries in the tuples below run ``grouped_gemm_runners_sm8x`` where the
+# native module has no kernel for the architecture.
 _TRTLLM_ROUTED_FP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
 
 # Prims-TS also requires an installed DSL that natively targets the device.
 _PRIMS_TS_ARCHS = (100, 103, 107)
 
 # Dense BF16 follows the architecture dispatch already exposed by the flat
-# CUTLASS API; SM80/86/87, which the CUTLASS module has no kernel for, run
-# ``fp8_moe_sm8x``.
+# CUTLASS API.
 _CUTLASS_BF16_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # W4A16 uses Hopper-specific mixed-input weight and scale layouts.
@@ -577,27 +595,23 @@ _CUTILE_SUPPORTED_ACTIVATIONS = (
 )
 
 # NVFP4 CUTLASS fused MoE matches the flat-API skip: SM100/SM110/SM12x.
-# Major 10/11/12 covers SM100/103/107, SM110, and SM120/121. SM8x runs
-# ``fp8_moe_sm8x``; SM90 runs its per-tensor 4over6 configurations through
-# flashinfer.fused_moe.sm90.
+# Major 10/11/12 covers SM100/103/107, SM110, and SM120/121. SM90 runs its
+# per-tensor 4over6 configurations through flashinfer.fused_moe.sm90.
 _CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
-# Per-tensor FP8 follows the dense CUTLASS architecture list; SM80/86/87, which
-# the CUTLASS module has no FP8 kernel for, run ``fp8_moe_sm8x``.
-_CUTLASS_FP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
+# Per-tensor FP8 follows the dense CUTLASS architecture list.
+_CUTLASS_FP8_ARCHS = _CUTLASS_BF16_ARCHS
 
 # DeepSeek-style 128x128 FP8 block scaling is Hopper-only in the flat API.
 _CUTLASS_FP8_BLOCK_ARCHS = (90,)
 
 # MXFP8 activations x MXFP4 weights matches a *wider* flat-API skip than
 # MXFP8 x MXFP8: ``capability[0] not in [10, 11, 12]`` (SM100/103/107, SM110,
-# SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``. SM8x runs
-# ``fp8_moe_sm8x``.
+# SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``.
 _CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
 
 # MXFP8 x MXFP8 follows the narrower flat skip: ``capability[0] not in [10]``
-# (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x. SM8x runs
-# ``fp8_moe_sm8x``.
+# (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x.
 _CUTLASS_MXFP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
 
 # INT4 W4A8 and Humming MXFP4 x FP8 are Hopper mixed-input paths.
@@ -2860,16 +2874,21 @@ class FireflyNvfp4Config:
         must resolve to ``None``). One global scale per expert from its amax.
         Register the result with ``MoEWeightPack.prepare_for("firefly_nvfp4", ...)``.
 
-        ``localize`` (SM107 with two locality domains; elsewhere ignored):
+        ``localize`` (SM107, and SM100 / SM103 whose driver reports two
+        locality domains; elsewhere ignored):
         store each expert's two halves of rows in the memory of the two dies
         (``firefly.weights.localize_weights``), so that each die's SMs read
         their own memory where the schedule runs the GEMMs by die.
         ``"split"`` (or ``True``) keeps only that layout (one copy; the
         kernels not run by die then read each weight tile from one die's
         memory), ``"copy"`` adds it next to the ordinary weights (twice the
-        weight memory), ``False`` (default) neither.
+        weight memory), ``False`` (default) neither. On SM107 it pays on the
+        larger shapes at most M. On SM100 / SM103 only the long batches of
+        experts of at least 4 MiB run by die: up to about 10% faster, most at
+        the power limit (sustained large batches); ``"split"`` costs
+        M <= 4 up to 2.5%, ``"copy"`` does not.
 
-        On SM107 call it outside any CUDA graph capture on the target device:
+        With ``localize``, call it outside any CUDA graph capture on the target device:
         it first releases the memory of localized weights dropped there
         (``flashinfer.experimental.firefly.locality.release_deferred``), and
         ``localize`` probes the SM-to-die table and allocates driver memory.
@@ -3235,28 +3254,25 @@ class B12xW4A16Config:
         return "B12xW4A16Config()"
 
 
-# SM90 runs the SM100 configs' own views instead (flashinfer.fused_moe.sm90).
-_RECORDS_NVFP4_ARCHS = (80, 86, 87, 89)
+_SM80_NVFP4_ARCHS = (80, 86, 87, 89)
 
 
 @dataclass(frozen=True)
-class RecordsNvfp4Bf16Config:
-    """SM80 to SM89 NVFP4-weight x BF16-activation backend on the records kernels.
+class SM80Nvfp4Bf16Config:
+    """SM8x NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
 
-    Records hold each expert's E2M1 codes and block scales together in the
-    MMA fragment order of the BF16 ``mma.sync`` kernels
-    (``csrc/w4a16_moe_sm80.cu``) and the activation parameters of
-    :class:`TrtllmFp4Config`'s view; one prepared view serves this backend and
-    :class:`RecordsNvfp4Config` (W4A4). Supports every NVFP4 x BF16 runner's
-    activations (limits in output units), packed or unpacked precomputed
-    routing, expert parallelism, BF16 output and ``do_finalize=True``. Fused
-    shared experts, per-token scales and an explicit 4over6 recipe are not
-    supported.
+    Packed weights hold each expert's E2M1 codes and block scales in the MMA
+    fragment order of the BF16 ``mma.sync`` kernels (``csrc/w4a16_moe_sm80.cu``);
+    one prepared view serves this backend and :class:`SM80Nvfp4Config` (W4A4).
+    Supports every NVFP4 x BF16 runner's activations (limits in output units),
+    packed or unpacked precomputed routing, expert parallelism, BF16 output and
+    ``do_finalize=True``. Fused shared experts, per-token scales and an explicit
+    4over6 recipe are not supported.
     """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _RECORDS_NVFP4_ARCHS
+        return arch in _SM80_NVFP4_ARCHS
 
     @staticmethod
     def prepare_weights(
@@ -3274,19 +3290,19 @@ class RecordsNvfp4Bf16Config:
         source_format: str = "modelopt",
         device=None,
     ):
-        """Build the records view from checkpoint NVFP4 weights.
+        """Build the packed-weight view from checkpoint NVFP4 weights.
 
-        Register it with ``MoEWeightPack.prepare_for("records_nvfp4_bf16", ...)``
-        or ``"records_nvfp4"``. See
-        :func:`flashinfer.fused_moe.records_prepare_sm8x.prepare_records_nvfp4_weights`. The
+        Register it with ``MoEWeightPack.prepare_for("sm80_nvfp4_bf16", ...)``
+        or ``"sm80_nvfp4"``. See
+        :func:`flashinfer.fused_moe.prepare.prepare_sm80_nvfp4_weights`. The
         view keeps ``hidden_size`` and ``intermediate_size``, which the runners
         check the inputs against.
         """
         from .prepare import _activation_param_view
-        from .records_prepare_sm8x import prepare_records_nvfp4_weights
+        from .prepare import prepare_sm80_nvfp4_weights
 
         activation = activation or SwiGLU()
-        view = prepare_records_nvfp4_weights(
+        view = prepare_sm80_nvfp4_weights(
             w1_fp4,
             w1_block_scale,
             w1_global_scale,
@@ -3306,45 +3322,42 @@ class RecordsNvfp4Bf16Config:
         return {**view, **_activation_param_view(activation, rows, device), **sizes}
 
     def __repr__(self) -> str:
-        return "RecordsNvfp4Bf16Config()"
+        return "SM80Nvfp4Bf16Config()"
 
 
 @dataclass(frozen=True)
-class RecordsNvfp4Config(RecordsNvfp4Bf16Config):
-    """SM80 to SM89 NVFP4-weight x NVFP4-activation backend on the records kernels.
+class SM80Nvfp4Config(SM80Nvfp4Bf16Config):
+    """SM8x NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
 
-    The W4A4 peer of :class:`RecordsNvfp4Bf16Config` over the same view, with
-    :class:`TrtllmFp4Config`'s NVFP4 x NVFP4 support: its routing modes,
-    expert parallelism, fused shared experts, per-token scales (with 4over6)
-    and ``do_finalize=False``, and every NVFP4 x NVFP4 runner's activations
-    (limits in output units, as the BF16 peer's). It takes TRT-LLM's NVFP4 hidden
-    states, or BF16 ones quantized to NVFP4 inside the op; GEMM1 quantizes its
-    output to NVFP4 for GEMM2, with the activation global scales of the
-    optional view keys ``"w1_input_global_scale"`` and
-    ``"w2_input_global_scale"`` (FP32 scalars, the quantization multiplier
-    ``1 / input_scale``; default 1, unread per token). The GEMMs run in BF16 on
-    exactly restored NVFP4 values.
+    The W4A4 peer of :class:`SM80Nvfp4Bf16Config` over the same view, with
+    :class:`TrtllmFp4Config`'s NVFP4 x NVFP4 support (routing modes, expert
+    parallelism, fused shared experts, per-token scales with 4over6,
+    ``do_finalize=False``; limits in output units). It takes NVFP4 hidden states,
+    or BF16 ones quantized to NVFP4 inside the op; GEMM1 quantizes its output for
+    GEMM2 with the optional view keys ``"w1_input_global_scale"`` and
+    ``"w2_input_global_scale"`` (FP32 scalars, ``1 / input_scale``; default 1,
+    unread per token). The GEMMs run in BF16 on exactly restored NVFP4 values.
     """
 
     def __repr__(self) -> str:
-        return "RecordsNvfp4Config()"
+        return "SM80Nvfp4Config()"
 
 
 @dataclass(frozen=True)
-class RecordsMxfp4Config:
-    """SM80 to SM89 MXFP4-weight backend on the records kernels.
+class SM80Mxfp4Config:
+    """SM8x MXFP4-weight backend on the SM80 W4A16 kernels.
 
     :class:`TrtllmFp4Config`'s MXFP4 x MXFP8 and MXFP4 x BF16 support, and
     :class:`CuTileMxfp4Config`'s MXFP4 x MXFP4 (BF16 hidden states, packed
     precomputed routing, no expert parallelism or fused shared experts,
     ``do_finalize=True``), with every runner's activations of each pair (limits
-    in output units), on the records of
-    :func:`flashinfer.fused_moe.records_prepare_sm8x.prepare_records_mxfp4_weights`.
+    in output units), on the packed weights of
+    :func:`flashinfer.fused_moe.prepare.prepare_sm80_mxfp4_weights`.
     """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _RECORDS_NVFP4_ARCHS
+        return arch in _SM80_NVFP4_ARCHS
 
     @staticmethod
     def prepare_weights(
@@ -3359,17 +3372,17 @@ class RecordsMxfp4Config:
         activation: Optional[ActivationConfig] = None,
         device=None,
     ):
-        """Build the records view from checkpoint MXFP4 weights.
+        """Build the packed-weight view from checkpoint MXFP4 weights.
 
-        Register it with ``MoEWeightPack.prepare_for("records_mxfp4", ...)``.
+        Register it with ``MoEWeightPack.prepare_for("sm80_mxfp4", ...)``.
         The view keeps ``hidden_size`` and ``intermediate_size``, which the
         runner checks the inputs against.
         """
         from .prepare import _activation_param_view
-        from .records_prepare_sm8x import prepare_records_mxfp4_weights
+        from .prepare import prepare_sm80_mxfp4_weights
 
         activation = activation or SwiGLU()
-        view = prepare_records_mxfp4_weights(
+        view = prepare_sm80_mxfp4_weights(
             w1_fp4,
             w1_block_scale,
             w2_fp4,
@@ -3386,7 +3399,7 @@ class RecordsMxfp4Config:
         return {**view, **_activation_param_view(activation, rows, device), **sizes}
 
     def __repr__(self) -> str:
-        return "RecordsMxfp4Config()"
+        return "SM80Mxfp4Config()"
 
 
 @dataclass(frozen=True)
@@ -3576,8 +3589,8 @@ class CudnnFrostBf16Config:
 
     Register prepared weights under ``cudnn_frost_bf16``. The canonical
     ``cutlass_bf16`` view is also accepted without conversion. Supported model
-    geometries follow the backend's measured BF16 shortlist. On SM80/86/87/89
-    the same forward runs on the CUTLASS BF16 runner.
+    geometries follow the backend's measured BF16 shortlist.
+    SM8x runs the same forward on the CUTLASS BF16 runner.
     """
 
     @classmethod
@@ -3605,8 +3618,7 @@ class CudnnFrostMxfp8Config:
     Register prepared weights under ``cudnn_frost_mxfp8``. The canonical
     ``cutlass_mxfp8`` view is also accepted without conversion. H/I must be
     multiples of 128. Pass the layer's quant config to prepare_activations.
-    On SM80/86/87/89 the same forward runs on the SM8x pipeline of the CUTLASS
-    MXFP8 runner.
+    SM8x runs the same forward on the CUTLASS MXFP8 runner.
     """
 
     @classmethod
@@ -3624,8 +3636,7 @@ class CudnnFrostNvfp4Config:
     Register prepared weights under ``cudnn_frost_nvfp4``. The canonical
     ``cutlass_nvfp4`` view is also accepted without conversion. H/I must be
     multiples of 128. Pass the layer's quant config to prepare_activations.
-    On SM80/86/87/89 the same forward runs on the SM8x pipeline of the CUTLASS
-    NVFP4 runner.
+    SM8x runs the same forward on the CUTLASS NVFP4 runner.
     """
 
     @classmethod
@@ -3643,9 +3654,8 @@ class CudnnFrostMxfp8Mxfp4Config:
     Requires packed precomputed routing and H/I divisible by 128. Register
     prepared weights under ``cudnn_frost_mxfp8_mxfp4``; the canonical
     ``cutlass_mxfp8_mxfp4`` view is also accepted without conversion.
-    Pass the layer's quant config to prepare_activations. On SM80/86/87/89 the
-    same forward, input scales included, runs on the SM8x pipeline of the
-    CUTLASS MXFP8 × MXFP4 runner.
+    Pass the layer's quant config to prepare_activations.
+    SM8x runs the same forward on the CUTLASS MXFP8 × MXFP4 runner.
     """
 
     @classmethod
@@ -3961,6 +3971,101 @@ class FrostLowLatencyConfig:
         )
 
 
+@dataclass(frozen=True)
+class ColonelsBf16Config:
+    """Colonels fused BF16 MoE on SM90/SM103.
+
+    Empty ``tactics`` searches the complete configuration catalogue. Pass entries
+    from ``get_colonels_tactics(...)`` to restrict the search explicitly.
+    The default search includes GEMV only for batches of at most 16 tokens.
+    Prepare weights on the target device: SM103 uses K64-blocked storage for all
+    activations; SM90 retains row-major storage. On SM103, narrow GEMV-only widths
+    use the largest divisor of 64 that divides the width.
+    """
+
+    tactics: Tuple[ColonelsTactic, ...] = ()
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch in (90, 103)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tactics, tuple) or any(
+            not isinstance(t, ColonelsTactic) for t in self.tactics
+        ):
+            raise TypeError("tactics must be a tuple of ColonelsTactic values")
+
+    @staticmethod
+    def prepare_weights(
+        w1,
+        w2,
+        *,
+        num_local_experts,
+        hidden_size,
+        intermediate_size,
+        activation=None,
+        device=None,
+        expert_map=None,
+    ):
+        from .backends.colonels.prepare import prepare_weights
+
+        return prepare_weights(
+            w1,
+            w2,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+            expert_map=expert_map,
+        )
+
+
+@dataclass(frozen=True)
+class ColonelsFp8BlockConfig(ColonelsBf16Config):
+    """Hopper E4M3 W8A8, K128 activation and 128x128 weight scales."""
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch == 90
+
+    @staticmethod
+    def prepare_weights(
+        w1,
+        w2,
+        *,
+        num_local_experts,
+        hidden_size,
+        intermediate_size,
+        activation=None,
+        device=None,
+        w1_scale=None,
+        w2_scale=None,
+        expert_map=None,
+    ):
+        from .backends.colonels.prepare import prepare_weights
+
+        return prepare_weights(
+            w1,
+            w2,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+            fp8=True,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            expert_map=expert_map,
+        )
+
+    @staticmethod
+    def prepare_activations(x):
+        from .backends.colonels.prepare import prepare_activations
+
+        return prepare_activations(x)
+
+
 # Design notes: the kernels of this backend took optimisation ideas from the package's other MoE backends: the swapped-AB
 # decode records and the PDL wait / trigger placement follow Prims-TS (the open counterpart of TRTLLM-Gen's MoE GEMMs)
 # and TRTLLM-Gen's routing and finalize kernels; the token gather folded into GEMM1 follows the CuTe-DSL MoE kernels' and
@@ -3992,7 +4097,7 @@ class BatchInvariantBf16Config:
     ``RenormalizeNaive``, ``Sigmoid``, ``SigmoidRenorm``, ``TopK``, ``Llama4`` (``top_k = 1``), ``TopKSigmoid`` and
     ``DeepSeekV3`` with or without expert groups), the pre-routed modes take the caller's ids and weights under any
     ``RoutingConfig``: a routing term the from-logits mode has no class for (the group shape rule, ``Llama4`` with
-    ``top_k > 1``, ``MiniMax2``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
+    ``top_k > 1``, ``MiniMax2``, ``LogitBiasSigmoid``, ``LogitBiasSigmoidRenorm``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
     its argument below, so a masked expert keeps a positive score of the smallest magnitudes; while ``top_k`` unmasked
     experts exist it is never selected and the weights are exactly those of the row without it, otherwise masked experts
     fill the remaining slots (in index order; by their bias for the biased methods) with such weights, and a fully masked
@@ -4370,11 +4475,14 @@ class BatchInvariantFp8PerTensorConfig:
 
     The surface is :class:`TrtllmFp8PerTensorConfig`'s: ``QuantConfig(weight=QuantFormat.FP8PerTensor,
     activation=QuantFormat.FP8PerTensor)``, ``prepare_weights`` from the bf16 experts with the two calibrated E4M3
-    multipliers (``hidden_states_scale_global``, ``intermediate_scale_global``: ``q = x * s``), ``prepare_activations``
-    quantizing the bf16 activations with the input multiplier (an e4m3 ``[num_tokens, H]`` and no scale tensor), all three
-    routing input modes. The class declares every rounding: the experts quantized with one multiplier per expert and GEMM
-    (``448 / amax``), the dequantization scales the correctly rounded reciprocals of the multipliers, GEMM1's activation on
-    the alpha-scaled fp32 accumulators followed by the ``mul.rn`` by the intermediate multiplier and one saturating RNE
+    multipliers (``hidden_states_scale_global``, ``intermediate_scale_global``: ``q = x * s``), or
+    ``prepare_quantized_weights`` from experts that are already e4m3 (a checkpoint's bytes and dequantization scales, kept
+    as given), ``prepare_activations`` quantizing the bf16 activations with the input multiplier (an e4m3
+    ``[num_tokens, H]`` and no scale tensor), all three routing input modes. The class declares every rounding: the
+    experts quantized with one multiplier per expert and GEMM (``448 / amax``), the dequantization scales the correctly
+    rounded reciprocals of the multipliers (for pre-quantized experts, the scales as given and the multipliers their
+    correctly rounded reciprocals), GEMM1's activation on the alpha-scaled fp32 accumulators followed by the ``mul.rn``
+    by the intermediate multiplier and one saturating RNE
     conversion to e4m3, GEMM2's ``cvt_bf16(mul(acc, alpha2))``, the slot-order fp32 combine. Every output bit is a function of
     the token's own e4m3 row, its ``top_k`` experts and routing weights, the expert bytes and the scales; ``do_finalize=True``
     only (the unfinalized triple is refused) and the dense expert set only (an expert-parallel shard,
@@ -4433,6 +4541,80 @@ class BatchInvariantFp8PerTensorConfig:
             gated=chain.gated,
             act=chain.act,
             params=chain.params,
+        ).view()
+
+    @staticmethod
+    def prepare_quantized_weights(
+        w1: torch.Tensor,
+        w1_scale,
+        w2: torch.Tensor,
+        w2_scale,
+        *,
+        w1_input_scale,
+        w2_input_scale,
+        num_local_experts: Optional[int] = None,
+        hidden_size: Optional[int] = None,
+        intermediate_size: Optional[int] = None,
+        activation: Optional["ActivationConfig"] = None,
+        device: Optional[torch.device] = None,
+        inplace: bool = False,
+    ) -> Dict[str, Any]:
+        """The backend's weight view from experts that are already e4m3, a checkpoint's tensors as loaded: ``w1 [E, 2I, H]``
+        (rows ``[up, gate]``) or ``[E, I, H]`` for an ungated activation and ``w2 [E, H, I]``, ``float8_e4m3fn``;
+        ``w1_scale`` / ``w2_scale`` ``[E]`` fp32, one dequantization scale per expert and GEMM (``w = q * scale``; the gate
+        and up rows of an expert share one); ``w1_input_scale`` / ``w2_input_scale`` the static dequantization scales of
+        GEMM1's input and of the intermediate (one value each; the checkpoint's ``input_scale`` convention, not the
+        multiplier ``prepare_weights`` takes). The bytes and the scales are kept as given (the gate / up interleave is a
+        row permutation into a new tensor, or into ``w1``'s own storage with ``inplace=True``; ``w2``, and ``w1`` for an
+        ungated activation, are used in place when contiguous on ``device``): nothing is quantized again and no scale is
+        rounded again; the intermediate's requantization multiplier is ``div(1, w2_input_scale)``. Pack the activations
+        with ``prepare_activations(x, hidden_states_scale_global=view["m_x"])``, ``view`` being the returned dict
+        (``m_x`` is ``div(1, w1_input_scale)`` in fp32, the class's input multiplier; ``1 / w1_input_scale`` in a 16-bit
+        dtype rounds to that dtype, and overflows to ``inf`` in fp16 below about 1.53e-5), or pass e4m3 rows quantized the
+        same way. A supplied ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the
+        weights' geometry (``ValueError`` otherwise). A CUDA tensor the view uses in place (``w2``, an ungated ``w1``,
+        ``w1`` under ``inplace=True``) must start at a 16-byte-aligned address, the kernels' TMA alignment
+        (``ValueError`` otherwise; a fresh allocation always does, a view at an offset into a larger buffer may not).
+
+        ``inplace=True`` is for a caller that keeps no other use of ``w1`` in the checkpoint's row order (a serving
+        engine's expert parameter): the view then holds no second copy of the experts. ``w1`` must be contiguous and on
+        ``device`` (else ``ValueError``, before ``w1`` is written). For a gated activation the rows are permuted in
+        ``w1``'s own storage, which the view keeps: afterwards ``w1`` holds the backend's row order. Build the view once
+        per tensor: a second ``inplace=True`` call on the same ``w1`` permutes it again, and both views are wrong with
+        no error; a call that raises while permuting (out of memory for one expert's temporary) can leave ``w1`` partly
+        permuted."""
+        from .batch_invariant.api_fp8 import MoEWeightsE4M3
+        from .batch_invariant.spec import activation_of
+
+        chain = activation_of(activation if activation is not None else SwiGLU())
+        if w1.dim() != 3 or w2.dim() != 3:
+            raise TypeError(
+                "BatchInvariantFp8PerTensorConfig.prepare_quantized_weights takes w1 [E, N1, H] and w2 [E, H, I]"
+            )
+        E, N1, H = w1.shape
+        for name, given, actual in (
+            ("num_local_experts", num_local_experts, E),
+            ("hidden_size", hidden_size, H),
+            ("intermediate_size", intermediate_size, N1 // 2 if chain.gated else N1),
+        ):
+            if given is not None and int(given) != actual:
+                raise ValueError(
+                    f"BatchInvariantFp8PerTensorConfig.prepare_quantized_weights: {name} {given} does not match the "
+                    f"weights' {actual} (w1 {tuple(w1.shape)}, w2 {tuple(w2.shape)}, "
+                    f"{'gated' if chain.gated else 'ungated'} activation)"
+                )
+        return MoEWeightsE4M3.from_quantized(
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            w1_input_scale,
+            w2_input_scale,
+            gated=chain.gated,
+            act=chain.act,
+            params=chain.params,
+            device=device,
+            inplace=inplace,
         ).view()
 
     @staticmethod
@@ -4525,7 +4707,10 @@ class BatchInvariantFp4Config:
     Weights (NVFP4 x NVFP4): ``prepare_weights`` takes the canonical bf16 ``w1 [E, 2I, H]`` (rows ``[up, gate]``) or
     ``[E, I, H]`` for the ungated activations, and ``w2 [E, H, I]``, and quantizes every expert with the mode's per-tensor
     NVFP4 quantizer (global scale ``448 * 6 / amax``, 128x4 swizzled scales); ``H`` and ``I`` multiples of 32, the expert
-    weight shapes unsplit by the dense class's chunk rule. Activations: bf16 ``[num_tokens, H]`` as given
+    weight shapes unsplit by the dense class's chunk rule. Experts already in the pair's format (a checkpoint's packed codes,
+    its linear block scales and, for NVFP4, its per-expert dequantization global scales ``amax / (448 * 6)``, the
+    reciprocal of the global scale above) go through ``prepare_quantized_weights`` instead, which keeps them as given.
+    Activations: bf16 ``[num_tokens, H]`` as given
     (``prepare_activations``: the class quantizes them per token itself), or packed fp4 ``uint8 [num_tokens, H / 2]`` with
     ``hidden_states_scale`` (the 128x4 swizzled scales of ``nvfp4_quantize(..., per_token_activation=True,
     batch_invariant=True)``, their pad columns zero as every FlashInfer quantizer writes them, or the linear
@@ -4658,6 +4843,109 @@ class BatchInvariantFp4Config:
         ).view()
 
     @staticmethod
+    def prepare_quantized_weights(
+        w1: torch.Tensor,
+        w1_block_scale: torch.Tensor,
+        w2: torch.Tensor,
+        w2_block_scale: torch.Tensor,
+        *,
+        quant: Optional["QuantConfig"] = None,
+        w1_global_scale: Optional[torch.Tensor] = None,
+        w2_global_scale: Optional[torch.Tensor] = None,
+        num_local_experts: Optional[int] = None,
+        hidden_size: Optional[int] = None,
+        intermediate_size: Optional[int] = None,
+        activation: Optional["ActivationConfig"] = None,
+        device: Optional[torch.device] = None,
+        intermediate: str = "per_token",
+        intermediate_scales: Optional[torch.Tensor] = None,
+        inplace: bool = False,
+    ) -> Dict[str, Any]:
+        """The backend's weight view from experts that are already in the pair's format, a checkpoint's tensors as loaded
+        (``quant`` selects the pair as in ``prepare_weights``): ``w1 [E, N1, H/2]`` (``N1 = 2I`` rows ``[up, gate]``, or
+        ``N1 = I`` for an ungated activation) and ``w2 [E, H, I/2]``, packed e2m1 ``uint8`` (two codes per byte along
+        K); the block scales in the linear layout, ``w1_block_scale [E, N1, H/16]`` / ``w2_block_scale [E, H, I/16]``
+        e4m3 for NVFP4 (``float8_e4m3fn`` or its ``uint8`` bytes) and ``[..., K/32]`` UE8M0 for the MXFP4 experts of the
+        MXFP4 x MXFP4 and MXFP4 x MXFP8 pairs (``uint8`` or ``float8_e8m0fnu``). NVFP4 x NVFP4 also needs
+        ``w1_global_scale`` / ``w2_global_scale`` ``[E]`` fp32, the per-expert dequantization global scales (ModelOpt's
+        ``weight_scale_2``, ``amax / (448 * 6)``; the gate and up rows of an expert share one): the class's alphas, as
+        given; the MX pairs refuse them. The codes and scales are kept byte for byte (the gate / up interleave is a row
+        permutation into a new tensor, or into ``w1``'s own storage with ``inplace=True``, as for the fp8 backend; the
+        scales are moved into the 128x4 swizzled layout the kernels read; ``w2``, and ``w1`` for an ungated activation,
+        are used in place when contiguous on ``device``): nothing is quantized again. ``intermediate`` /
+        ``intermediate_scales`` are ``prepare_weights``'s (the static scales stay its multipliers). A supplied
+        ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the weights' geometry (the mode's
+        error otherwise). Every refusal comes before any view is built: the mode's error for an input the class does not
+        cover, ``ValueError`` for a malformed argument (an unknown ``intermediate``, a misaligned in-place tensor, an
+        off-device ``inplace=True`` ``w1``), ``TypeError`` for codes of a wrong dtype or rank. A CUDA tensor the view
+        uses in place (``w2``, an ungated ``w1``, ``w1`` under ``inplace=True``) must start at a 16-byte-aligned
+        address, the kernels' TMA alignment, and at a 32-byte-aligned one for the MXFP4 x MXFP8 pair on SM100 / SM103,
+        whose TMA unpacks the e2m1 weight (``ValueError`` otherwise; a fresh allocation always does, a view at an offset
+        into a larger buffer may not).
+
+        Global scales: ``w = e2m1 * block_scale * global_scale``. ``prepare_weights`` and ``nvfp4_quantize``'s
+        ``a_global_sf`` use the reciprocal, the multiplier ``448 * 6 / amax``; a checkpoint that stores the multiplier
+        (compressed-tensors' ``weight_global_scale``) passes ``1 / weight_global_scale``. A value in the wrong
+        convention still passes validation (finite, positive, normal) and gives wrong outputs with no error.
+
+        Block scales must be linear (unswizzled). When ``rows`` is a multiple of 128 and ``K / block`` a multiple of 4,
+        a 128x4 swizzled buffer has no padding and can have the linear shape ``[E, rows, K / block]``: it cannot be
+        detected and is read as linear (wrong outputs, no error). Any other shape is refused.
+
+        ``inplace=True``: ``w1`` must be contiguous and on ``device`` (else ``ValueError``, before ``w1`` is written).
+        For a gated activation the rows are permuted in ``w1``'s own storage, which the view keeps: afterwards ``w1``
+        holds the backend's row order. Build the view once per tensor: a second ``inplace=True`` call on the same ``w1``
+        permutes it again, and both views are wrong with no error; a call that raises while permuting (out of memory for
+        one expert's temporary) can leave ``w1`` partly permuted."""
+        from ..batch_invariant.support import unsupported
+        from .batch_invariant.api_fp4 import MoEWeightsFp4
+        from .batch_invariant.runner_fp4 import PAIRS
+        from .batch_invariant.spec import activation_of
+
+        pair = _fp4_pair(quant)
+        chain = activation_of(activation if activation is not None else SwiGLU())
+        if w1.dim() != 3 or w2.dim() != 3:
+            raise TypeError(
+                "BatchInvariantFp4Config.prepare_quantized_weights takes packed w1 [E, N1, H/2] and w2 [E, H, I/2]"
+            )
+        E, N1, H2 = w1.shape
+        for name, given, actual in (
+            ("num_local_experts", num_local_experts, E),
+            ("hidden_size", hidden_size, 2 * H2),
+            ("intermediate_size", intermediate_size, N1 // 2 if chain.gated else N1),
+        ):
+            if given is not None and int(given) != actual:
+                raise unsupported(
+                    PAIRS[pair].cls,
+                    f"{name} {given} with weights of {name} {actual} (packed w1 {tuple(w1.shape)}, w2 "
+                    f"{tuple(w2.shape)}, {'gated' if chain.gated else 'ungated'} activation)",
+                    "dimensions that agree with the weights' geometry (or none)",
+                )
+        if (w1_global_scale is None) != (w2_global_scale is None):
+            raise unsupported(
+                PAIRS[pair].cls,
+                "one global scale without the other",
+                "both w1_global_scale and w2_global_scale (NVFP4) or neither (the MX pairs)",
+            )
+        return MoEWeightsFp4.from_quantized(
+            PAIRS[pair],
+            w1,
+            w1_block_scale,
+            w2,
+            w2_block_scale,
+            global_scales=None
+            if w1_global_scale is None
+            else (w1_global_scale, w2_global_scale),
+            gated=chain.gated,
+            act=chain.act,
+            params=chain.params,
+            intermediate=intermediate,
+            intermediate_scales=intermediate_scales,
+            device=device,
+            inplace=inplace,
+        ).view()
+
+    @staticmethod
     def prepare_activations(
         hidden_states: torch.Tensor, *, quant: Optional["QuantConfig"] = None
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -4680,8 +4968,47 @@ class BatchInvariantFp4Config:
         )
 
 
+@dataclass(frozen=True)
+class SpecializedMoEConfig:
+    """Specialized backend: MoE kernels generated for one served configuration each.
+
+    Each kernel serves exactly one configuration (a model's expert geometry,
+    routing, quantization and token counts on one GPU architecture) and computes
+    the data path of an existing backend, whose prepared weight view it reads.
+    The kernels are registered automatically, one subpackage of
+    ``flashinfer/fused_moe/backends/specialized/kernels/`` each, and
+    ``flashinfer.fused_moe.backends.specialized.registered_kernels()`` lists them
+    with their declarations. A layer binds the kernels whose guard admits its
+    configuration; for any other configuration the layer skips this backend.
+
+    It is the first entry of the default backend list, so a default
+    ``MoELayer`` needs no extra preparation: any call that no bound kernel admits
+    (token count, tensor layout, the first call of a token count under CUDA-graph
+    capture, a kernel not yet built) runs on the other candidates. A kernel
+    admits only the calls where it was measured faster than the other backends,
+    so the backend prefers itself where it admits a call
+    (``prefer_when_accepted``): outside ``flashinfer.autotune(True)``,
+    ``MoELayer`` takes it there without timing it against the other candidates;
+    under ``autotune(True)`` it is timed against them like any candidate. A
+    kernel is built for a device by the first eager call it admits, never inside
+    a capture. ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` keeps every call on
+    the other candidates.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        from .backends.specialized.registry import supports_arch
+
+        return supports_arch(arch)
+
+    def __repr__(self) -> str:
+        return "SpecializedMoEConfig()"
+
+
 # Union type for backend config
 BackendConfigType = Union[
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     SpecializedW4A16Config,
     W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
@@ -4730,15 +5057,18 @@ BackendConfigType = Union[
     SM12xNvfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
-    RecordsNvfp4Bf16Config,
-    RecordsNvfp4Config,
-    RecordsMxfp4Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
+    SpecializedMoEConfig,
 ]
 
 ALL_BACKEND_CONFIGS = (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     SpecializedW4A16Config,
     W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
@@ -4787,12 +5117,13 @@ ALL_BACKEND_CONFIGS = (
     SM12xNvfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
-    RecordsNvfp4Bf16Config,
-    RecordsNvfp4Config,
-    RecordsMxfp4Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
+    SpecializedMoEConfig,
 )
 
 
@@ -4839,6 +5170,9 @@ class BackendOptions:
 # Default backend search order
 _DEFAULT_BACKEND = BackendOptions(
     candidates=(
+        # Kernels specialized for one served configuration, taken first where
+        # they admit a call (see SpecializedMoEConfig).
+        SpecializedMoEConfig(),
         TrtllmFp4Config(),
         TrtllmFp8BlockConfig(),
         TrtllmFp8PerTensorConfig(),
@@ -4879,10 +5213,10 @@ _DEFAULT_BACKEND = BackendOptions(
         CuTileMxfp8Bf16Config(),
         CuTileMxfp8Config(),
         CuTileNvfp4Bf16Config(),
-        # Last of the backends that run below SM100.
-        RecordsNvfp4Bf16Config(),
-        RecordsNvfp4Config(),
-        RecordsMxfp4Config(),
+        # Last of the backends that run on SM8x.
+        SM80Nvfp4Bf16Config(),
+        SM80Nvfp4Config(),
+        SM80Mxfp4Config(),
         CudnnFrostBf16Config(),
         CudnnFrostMxfp8Config(),
         CudnnFrostNvfp4Config(),
@@ -4936,6 +5270,11 @@ class MoEConfig:
     def _validate_fused_shared_experts(self) -> None:
         s = self.experts.num_fused_shared_experts
         if s == 0:
+            return
+
+        if self.backend.candidates and any(
+            isinstance(b, ColonelsBf16Config) for b in self.backend
+        ):
             return
 
         # Only DeepSeekV3 routing emits shared-expert slots.
@@ -5093,7 +5432,7 @@ class MoEActivationPack:
       ids and BF16 or FP32 weights directly, avoiding packed-id construction.
       The launcher consumes the weights in their native dtype.
     * ``FromLogits`` — **in-kernel**: the caller passes raw ``routing_logits`` (and, for bias-aware
-      methods like DeepSeekV3/MiniMax2, ``routing_bias``); the kernel computes the top-k selection
+      methods like DeepSeekV3/MiniMax2/LogitBiasSigmoid, ``routing_bias``); the kernel computes the top-k selection
       itself per ``RoutingConfig.method``.  ``topk_ids`` / ``topk_weights`` stay ``None`` — the
       runner allocates internal kernel-filled buffers, and the routing result is not surfaced
       back through the pack (routing replay is a separate, future capability). TRTLLM FP4,

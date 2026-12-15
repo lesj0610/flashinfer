@@ -148,6 +148,7 @@ def test_fp4_dequantize_sm80_swizzled_matches_linear(monkeypatch, layout, ufp8_t
     if ufp8_type == 0:
         # E2M1 1.0 under scale byte 127 and 2.0 under 255, the global scale unused
         assert linear[0, [65, 129]].tolist() == [1.0, math.inf]
+        assert linear[:, :sf_vec_size].eq(0).all()  # UE8M0 byte 0 is zero
 
 
 @pytest.mark.cpu_only

@@ -29,7 +29,7 @@
 // Accumulators arrive with the dequantization fold already removed (dequant.cuh), unless the Cfg
 // states Cfg::kAccScale.
 //
-// Build: -DENABLE_BF16 -DENABLE_FP8 -DFLASHINFER_FP4_SW_CVT (FlashInfer's NVFP4 software path
+// Build: -DENABLE_BF16 -DENABLE_FP8 -DFLASHINFER_FP4_SOFTWARE_CVT (FlashInfer's NVFP4 software path
 // below SM100). FLASHINFER_FP4_SM90_EXACT=0/1 is the quantizer's DISABLE_FP4_QUANT_FAST_MATH
 // (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH read by the module builder); the NVFP4 epilogue needs
 // it. FP4_SM90_ACT=<ActivationType>, when defined, fixes the GEMM1 activation at compile time
@@ -39,8 +39,9 @@
 #if !defined(ENABLE_BF16) || !defined(ENABLE_FP8)
 #error "fp4_sm90 needs -DENABLE_BF16 -DENABLE_FP8"
 #endif
-#if !defined(FLASHINFER_FP4_SW_CVT)
-#error "fp4_sm90 needs -DFLASHINFER_FP4_SW_CVT: cvt_warp_fp16_to_fp4 has no SM90 body without it"
+#if !defined(FLASHINFER_FP4_SOFTWARE_CVT)
+#error \
+    "fp4_sm90 needs -DFLASHINFER_FP4_SOFTWARE_CVT: cvt_warp_fp16_to_fp4 has no SM90 body without it"
 #endif
 
 #include <cuda_bf16.h>

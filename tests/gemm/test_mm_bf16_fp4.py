@@ -12,8 +12,11 @@ from flashinfer.gemm.gemm_bf16_fp4 import (
     _CUDNN_BF16_FP4_MIN_BACKEND_VERSION,
     _unswizzle_sf_128x4,
 )
-from flashinfer.utils import device_support_pdl, get_compute_capability
+from flashinfer.utils import get_compute_capability
 from tests.utils.test_helpers.pdl import late_store
+from tests.utils.test_helpers.sm90_operands import (
+    skip_if_sm90_cannot_build_fp4_operands,
+)
 from tests.moe_ep.test_helpers.w4a16_reference import (
     assert_w4a16_bits,
     dense_w4a16_reference,
@@ -174,9 +177,8 @@ def _uses_exact_w4a16_reference(backend, device):
             # Every SM100-family tactic reduces the full K in one accumulator.
             return True
         elif capability in ((11, 0), (12, 0), (12, 1)) or capability[0] in (8, 9):
-            # These kernels can select split-K/GEMV and have separate layouts; SM8x runs
-            # the W4A16 records GEMM and SM90's wgmma kernel accumulates in its own order
-            # (torch reference, tolerance compare).
+            # These kernels can select split-K/GEMV and have separate layouts; SM90's
+            # wgmma kernel accumulates in its own order.
             return False
         else:
             raise ValueError(f"Unsupported cute-dsl compute capability {capability}")
@@ -200,6 +202,7 @@ def _make_random_fp4_weights(
     ``b_fp4, b_sf = flashinfer.nvfp4_quantize(mat2, g_b, ...)`` and pairs
     that with ``alpha = 1 / g_b``.
     """
+    skip_if_sm90_cannot_build_fp4_operands(device)
     mat2 = torch.randn((n, k), device=device, dtype=torch.bfloat16)
     g_b = (448 * 6) / mat2.float().abs().nan_to_num().max()
     b_fp4, b_sf = flashinfer.nvfp4_quantize(
@@ -302,6 +305,59 @@ def test_backend_out_dtype_override(backend):
     assert out.dtype == torch.float16
 
 
+@pytest.mark.parametrize(
+    "m,n,k", [(256, 8192, 8192), (512, 4096, 4096), (1, 4096, 4096)]
+)
+def test_cudnn_bf16_fp4_sm120_untuned_avoids_sm80_at_prefill(m, n, k):
+    """Check the default prefill kernel and preserve decode accuracy on SM120."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    device = torch.device("cuda")
+    if get_compute_capability(device) != (12, 0):
+        pytest.skip("requires SM120")
+
+    from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE, clear_cudnn_graph_cache
+
+    if not CUDNN_AVAILABLE:
+        pytest.skip("cuDNN not available")
+    import cudnn
+    from torch.profiler import ProfilerActivity, profile
+
+    backend_version = cudnn.backend_version()
+    if backend_version < 92400:
+        pytest.skip(f"requires cuDNN backend >= 92400, found {backend_version}")
+
+    clear_cudnn_graph_cache()
+    torch.manual_seed(0)
+    a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
+    b_fp4, b_sf, alpha = _make_random_fp4_weights(n, k, device)
+    b_p, sf_p, alpha_p = prepare_bf16_fp4_weights(b_fp4, b_sf, alpha, backend="cudnn")
+
+    with autotune(False):
+        if m == 1:
+            out = mm_bf16_fp4(a, b_p, sf_p, alpha_p, backend="cudnn")
+        else:
+            torch.cuda.synchronize(device)
+            with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                out = mm_bf16_fp4(a, b_p, sf_p, alpha_p, backend="cudnn")
+                torch.cuda.synchronize(device)
+            kernel_names = [
+                event.name.lower()
+                for event in prof.events()
+                if event.device_type == torch.autograd.DeviceType.CUDA
+            ]
+            gemm_kernels = [
+                name for name in kernel_names if "blockscaledequantize" in name
+            ]
+            assert gemm_kernels, kernel_names
+            assert any("sm120" in name for name in gemm_kernels), gemm_kernels
+            assert not any("sm80" in name for name in gemm_kernels), gemm_kernels
+
+    weight_fp32 = _dequantize_bf16_fp4_torch(b_fp4, b_sf, alpha, n, k, 16)
+    ref = (a.float() @ weight_fp32.T).to(torch.bfloat16)
+    _assert_close_to_reference(out, ref, "cudnn")
+
+
 @pytest.mark.parametrize("m,n,k", [(1, 2048, 7168), (16, 10304, 2688)])
 def test_cute_dsl_every_tactic_matches_reference(m, n, k):
     """Every enumerated cute-dsl tactic matches the reference and is
@@ -310,9 +366,7 @@ def test_cute_dsl_every_tactic_matches_reference(m, n, k):
     existing split-K/GEMV accuracy checks. Shapes include K and M tails."""
     _skip_if_backend_unavailable("cute-dsl")
     if get_compute_capability(torch.device("cuda"))[0] in (8, 9):
-        pytest.skip(
-            "tactic runners of the SM100 / SM12x CuTe DSL kernels (not run on SM8x or SM90)"
-        )
+        pytest.skip("SM100 / SM12x CuTe DSL tactic runners")
     from flashinfer.gemm.gemm_bf16_fp4_cute_dsl import (
         _SM100_BF16_FP4_TACTICS,
         _bf16_fp4_cute_dsl_tactic_configs,
@@ -660,7 +714,7 @@ def test_cute_dsl_prepare_uses_architecture_specific_layout():
     _skip_if_backend_unavailable("cute-dsl")
     device = torch.device("cuda")
     if get_compute_capability(device)[0] == 8:
-        pytest.skip("prepared layouts of the SM100 / SM12x CuTe DSL kernels")
+        pytest.skip("SM100 / SM12x CuTe DSL layouts")
     n, k = 192, 192
     b_fp4, b_sf, alpha = _make_random_fp4_weights(n, k, device)
 
@@ -727,7 +781,7 @@ def test_alpha_dtype_must_be_float32():
 def test_mm_bf16_fp4_pdl_waits_for_alpha(backend):
     _skip_if_backend_unavailable(backend)
     device = torch.device("cuda")
-    if not device_support_pdl(device):
+    if get_compute_capability(device)[0] < 9:
         pytest.skip("PDL needs SM90+")
     m, n, k = SMOKE_MNK
     torch.manual_seed(0)

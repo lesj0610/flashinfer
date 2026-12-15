@@ -50,16 +50,15 @@ def _enough_gpu_memory() -> bool:
 
 
 def _is_nvfp4_supported() -> bool:
-    """The per-token NVFP4 CuTe-DSL quantizer needs SM80+ and CUDA >= 12.8."""
+    """The per-token NVFP4 CuTe-DSL quantizer needs SM8x or SM100+ and CUDA >= 12.8."""
     if not torch.cuda.is_available():
         return False
-    device = torch.device("cuda")
-    return _is_fp4_supported(device)
+    return _is_fp4_supported(torch.device("cuda"))
 
 
 @pytest.mark.skipif(
     not _is_nvfp4_supported(),
-    reason="per-token NVFP4 CuTe-DSL quantizer requires SM80+ and CUDA >= 12.8",
+    reason="per-token NVFP4 CuTe-DSL quantizer requires SM8x or SM100+ and CUDA >= 12.8",
 )
 @pytest.mark.skipif(not is_cute_dsl_available(), reason="CuteDSL not available")
 @pytest.mark.skipif(

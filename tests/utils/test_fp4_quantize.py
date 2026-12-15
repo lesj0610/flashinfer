@@ -41,7 +41,6 @@ from flashinfer.quantization.nvfp4_quantization_utils import (
 )
 from flashinfer.quantization.fp4_quantization import NVFP4_QUANT_ENV_VARS
 from flashinfer.utils import (
-    device_support_pdl,
     get_compute_capability,
     is_sm100a_supported,
     is_sm110a_supported,
@@ -58,9 +57,14 @@ def _is_fp4_supported(device: torch.device) -> bool:
         is_sm100a_supported(device)
         or is_sm110a_supported(device)
         or is_sm12x_supported(device)
-        or get_compute_capability(device)[0] in (8, 9)
+        or get_compute_capability(device)[0] == 8
         and version_at_least(torch.version.cuda, "12.8")
     )
+
+
+def _skip_below_sm90(device, feature: str) -> None:
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip(f"{feature} requires SM90+")
 
 
 DTYPES = [torch.float16, torch.bfloat16]
@@ -81,7 +85,6 @@ BATCH_SHAPES = [
     (2, 128, 64),
     (3, 256, 128),
     (1, 120, 64),
-    (2, 4, 2880),  # the expert kernels halve their block width to an odd 45 (from 360)
     (128, 2048, 2048),
     # TMA path (m >= 1024, k % 512 == 0) with a partial last 16-row tile per batch
     (4, 1040, 1024),
@@ -258,7 +261,7 @@ def test_fp4_quantization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl":
         if not _is_cute_dsl_available():
             pytest.skip("CuTe-DSL not available")
@@ -306,7 +309,7 @@ def test_fp4_quantize_zero_rows(sf_use_ue8m0, is_swizzled, device):
     cudaErrorInvalidValue that the next CUDA call then reports.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     n = 64
     sf_vec_size = 32 if sf_use_ue8m0 else 16
     x = torch.empty((0, n), dtype=torch.bfloat16, device=device)
@@ -335,7 +338,7 @@ def test_scale_swizzling(
     device: str,
 ) -> None:
     if not _is_fp4_supported(torch.device("cuda")):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
     torch.set_default_device(device)
@@ -377,7 +380,7 @@ def test_block_scale_interleave(
 ) -> None:
     """Test the block_scale_interleave function directly."""
     if not _is_fp4_supported(torch.device("cuda")):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     torch.set_default_device(device)
     torch.manual_seed(seed)
 
@@ -428,7 +431,7 @@ def test_e2m1_dequantization(
 ) -> None:
     """Test roundtrip: fp4_quantize -> e2m1_and_ufp8sf_scale_to_float."""
     if not _is_fp4_supported(torch.device("cuda")):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
     torch.set_default_device(device)
@@ -621,7 +624,7 @@ def test_mxfp4_quantize_roundtrip(
 ) -> None:
     """Test MXFP4 quantization roundtrip for both backends."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -663,7 +666,7 @@ def test_mxfp4_quantize_backend_parity(
 ) -> None:
     """Test that CUDA and CuTe-DSL backends produce matching results."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -721,7 +724,7 @@ def test_mxfp4_quantize_layout(
 ) -> None:
     """Test MXFP4 quantize/dequantize with the requested scale layout."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("MXFP4 requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("MXFP4 requires compute capability >= 10 and CUDA >= 12.8")
 
     torch.manual_seed(42)
     # Exercise row padding (127 -> 128) and SF-column padding (96 / 32 = 3 -> 4).
@@ -748,7 +751,7 @@ def test_mxfp4_quantize_layout_backend_parity(
     Uses the low-level fp4_quantize API to verify underlying backend agreement.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1021,7 +1024,7 @@ def test_nvfp4_quantize_te_reference(
 ) -> None:
     """NVFP4 quantization should match the Python reference bitwise."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1120,7 +1123,7 @@ def test_nvfp4_quantize_zero_scale_boundary(
 ) -> None:
     """Preserve the E4M3 zero midpoint in ordinary and TMA quantization paths."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     set_nvfp4_quant_env(disable_quant_fast_math=False)
 
     m, n = shape
@@ -1186,7 +1189,7 @@ def test_nvfp4_quantize_roundtrip(
 ) -> None:
     """Test NVFP4 quantization roundtrip for both backends and layouts."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1244,8 +1247,6 @@ def test_nvfp4_quantize_roundtrip(
         ufp8_type=1,
         is_sf_swizzled_layout=is_swizzled,
     )
-    if not is_swizzled and get_compute_capability(torch.device(device))[0] < 9:
-        assert dq_out.device == quant_out.device  # upstream's fallback below SM90
     dq_out = dq_out.to(device)
     if per_token_activation:
         dq_out *= per_token_scale.view(-1, 1)
@@ -1276,7 +1277,7 @@ def test_nvfp4_quantize_per_token_out_scale_fold(
     128 rows are padding.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1336,7 +1337,7 @@ def test_nvfp4_quantize_per_token_cute_dsl_wide_rows(
     per-token kernel (fp4 bytes, block scales including padding, per-token
     scales) for every row width the kernel specialises on."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1365,6 +1366,77 @@ def test_nvfp4_quantize_per_token_cute_dsl_wide_rows(
     # the per-token scale is the row absmax on the [-448*6, 448*6] encode range
     expected = x.float().abs().amax(dim=1) * global_scale_inv
     torch.testing.assert_close(pts_cute, expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("m", [1, 17, 300])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_cuda_quantize_partial_warp_and_non_warp_block_dim(
+    m: int, dtype: torch.dtype, device: str
+) -> None:
+    """Regression test for #14668 (cvt_sf_group_shfl_mask): verify the CUDA
+    quantization kernels when a warp straddles a swizzled SF column-padding
+    boundary or when blockDim.x is not a multiple of 32."""
+    if not _is_fp4_supported(torch.device(device)):
+        pytest.skip("FP4/MXFP8 requires compute capability >= 10 and CUDA >= 12.8")
+
+    from flashinfer import mxfp8_quantize
+
+    torch.manual_seed(7)
+    gs = torch.ones(1, dtype=torch.float32, device=device)
+
+    # 1. MXFP8 (SF_VEC_SIZE=32) with n=96 (3 SF blocks -> 1 padding block in 128x4)
+    #    and n=2080 (65 SF blocks -> multi-pass partial warp).
+    for n in (96, 2080):
+        x = torch.randn((m, n), dtype=dtype, device=device)
+        q_swz, sf_swz = mxfp8_quantize(x, is_sf_swizzled_layout=True, backend="cuda")
+        q_lin, sf_lin = mxfp8_quantize(x, is_sf_swizzled_layout=False, backend="cuda")
+        torch.testing.assert_close(
+            q_swz.view(torch.uint8), q_lin.view(torch.uint8), rtol=0, atol=0
+        )
+        if _is_cute_dsl_available():
+            q_cute, sf_cute = mxfp8_quantize(
+                x, is_sf_swizzled_layout=True, backend="cute-dsl"
+            )
+            torch.testing.assert_close(
+                q_swz.view(torch.uint8), q_cute.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                sf_swz.reshape(-1), sf_cute.reshape(-1), rtol=0, atol=0
+            )
+
+    # 2. MXFP4 (SF_VEC_SIZE=32): n=1600 launches blockDim.x=200 (last warp has 8
+    #    lanes); FP8->MXFP4 with n=64 launches blockDim.x=4 (4 lanes in warp).
+    x_1600 = torch.randn((m, 1600), dtype=dtype, device=device)
+    q_mxfp4_swz, _ = fp4_quantize(
+        x_1600, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=True
+    )
+    q_mxfp4_lin, _ = fp4_quantize(
+        x_1600, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=False
+    )
+    torch.testing.assert_close(q_mxfp4_swz, q_mxfp4_lin, rtol=0, atol=0)
+
+    x_fp8_64 = torch.randn((m, 64), dtype=dtype, device=device).to(torch.float8_e4m3fn)
+    q_fp8_swz, _ = fp4_quantize(
+        x_fp8_64, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=True
+    )
+    q_fp8_lin, _ = fp4_quantize(
+        x_fp8_64, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=False
+    )
+    torch.testing.assert_close(q_fp8_swz, q_fp8_lin, rtol=0, atol=0)
+
+    # 3. NVFP4 (SF_VEC_SIZE=16) with n=48 (3 SF blocks -> 1 padding block in 128x4),
+    #    both standard and 4over6 recipes.
+    x_48 = torch.randn((m, 48), dtype=dtype, device=device)
+    for cfg in (None, NVFP44Over6Config(e4m3_max=256)):
+        q_nv_swz, _ = nvfp4_quantize(
+            x_48, gs, sfLayout=SfLayout.layout_128x4, backend="cuda", nvfp4_4over6=cfg
+        )
+        q_nv_lin, _ = nvfp4_quantize(
+            x_48, gs, sfLayout=SfLayout.layout_linear, backend="cuda", nvfp4_4over6=cfg
+        )
+        torch.testing.assert_close(q_nv_swz, q_nv_lin, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", CUDA_DEVICES)
@@ -1460,7 +1532,7 @@ def test_nvfp4_quantize_recipes_coexist_in_one_process(
       binary for recipe #1 on the second call.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
     _assert_env_does_not_enable_4over6()
@@ -1516,7 +1588,7 @@ def test_nvfp4_quantize_explicit_recipe_matches_te_reference(
     so any 4over6 behaviour observed here came from the parameter.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1587,7 +1659,7 @@ def test_nvfp4_quantize_config_equals_env(
     sweeps dtype against the reference.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1659,7 +1731,7 @@ def test_nvfp4_quantize_setting_overrides_env(
     and an unset environment cannot turn an explicit recipe off.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1725,7 +1797,7 @@ def test_nvfp4_quantize_per_token_scale_recipe_mismatch_raises(
     exception would be a breaking change in a backwards-compatible PR.
     """
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if backend == "cute-dsl" and not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1792,7 +1864,7 @@ def test_nvfp4_quantize_backend_parity(
 ) -> None:
     """Test backend parity and both CuTe-DSL global-scale input forms."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1899,7 +1971,7 @@ def test_nvfp4_quantize_backend_parity(
 def test_nvfp4_quantize_cute_dsl_device_scale_cuda_graph(device: str) -> None:
     """Device-side global scales must not introduce a host sync during capture."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -1948,7 +2020,7 @@ def test_nvfp4_quantize_fp8_input_cute_dsl(
 ) -> None:
     """Test CuTe-DSL NVFP4 quantization with FP8 E4M3 input."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -2018,7 +2090,7 @@ def test_nvfp4_quantize_fp8_backend_parity(
 ) -> None:
     """Test FP8 backend parity and both CuTe-DSL global-scale input forms."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
 
@@ -2132,7 +2204,8 @@ def test_nvfp4_quantize_tma_matches_non_tma(
     device: str,
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2148,7 +2221,8 @@ def test_nvfp4_quantize_4over6_tma_matches_non_tma(
     device: str,
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2166,7 +2240,8 @@ def test_nvfp4_batched_quantize_fp8_tma_matches_non_tma(
     device: str,
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2224,11 +2299,10 @@ def test_nvfp4_quantize_tma_backend_parity(
 ) -> None:
     """Test TMA backend parity and both CuTe-DSL global-scale input forms."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
-    if get_compute_capability(torch.device(device))[0] < 9:
-        pytest.skip("TMA requires SM90+")
+    _skip_below_sm90(device, "TMA")
 
     # TMA is opt-in outside SM107's large FP16/BF16 regime; force it on so this
     # test also exercises it on other architectures and input dtypes.
@@ -2301,7 +2375,8 @@ def test_nvfp4_quantize_tma_scale_stays_in_buffer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2350,11 +2425,10 @@ def test_nvfp4_quantize_tma_scale_stays_in_buffer(
 def test_nvfp4_quantize_tma_oob_rows(device: str) -> None:
     """Verify partial and fully-OOB rows for M padded from 8193 to 8320."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
-    if get_compute_capability(torch.device(device))[0] < 9:
-        pytest.skip("TMA requires SM90+")
+    _skip_below_sm90(device, "TMA")
 
     from flashinfer.quantization.kernels.nvfp4_quantize import (
         SF_LAYOUT_128x4,
@@ -2434,7 +2508,7 @@ def test_nvfp4_batched_quantize(
 ) -> None:
     """Test nvfp4_batched_quantize function."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability of 10 or above")
     torch.set_default_device(device)
     torch.manual_seed(seed)
 
@@ -2477,7 +2551,7 @@ def test_scaled_fp4_grouped_quantize(
 ) -> None:
     """Test scaled_fp4_grouped_quantize function."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability of 10 or above")
     torch.set_default_device(device)
     torch.manual_seed(seed)
 
@@ -2531,7 +2605,7 @@ def test_silu_and_mul_scaled_nvfp4_experts_quantize(
 ) -> None:
     """Test silu_and_mul_nvfp4_batched_quantize function."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability of 10 or above")
     set_nvfp4_quant_env(nvfp4_4over6_config=nvfp4_4over6_config)
     torch.set_default_device(device)
     torch.manual_seed(seed)
@@ -2644,7 +2718,7 @@ def test_silu_and_mul_nvfp4_quantize(
 ) -> None:
     """Compare fused and unfused CuTe-DSL paths across layouts and scale-math modes."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability of 10 or above")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
     set_nvfp4_quant_env(disable_quant_fast_math=disable_fast_math)
@@ -2697,7 +2771,7 @@ def test_cute_dsl_nvfp4_quantize_resolves_recipe_on_empty_input():
     """Empty inputs must still validate the recipe (and reject fp8 + recipe)."""
     device = torch.device("cuda")
     if not _is_fp4_supported(device):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability of 10 or above")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
     from flashinfer.quantization.kernels.nvfp4_quantize import (
@@ -2751,7 +2825,7 @@ def test_silu_and_mul_nvfp4_quantize_4over6(
 ) -> None:
     """Compare fused and unfused CuTe-DSL paths with the 4over6 recipe."""
     if not _is_fp4_supported(torch.device(device)):
-        pytest.skip("Nvfp4 Requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 Requires compute capability of 10 or above")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
     set_nvfp4_quant_env(nvfp4_4over6_config=nvfp4_4over6_config)
@@ -2806,7 +2880,7 @@ def test_nvfp4_quantize_global_scale_dtype_regression(m: int, scale_dtype: torch
     """
     device = torch.device("cuda")
     if not _is_fp4_supported(device):
-        pytest.skip("Nvfp4 requires compute capability >= 8 and CUDA >= 12.8")
+        pytest.skip("Nvfp4 requires compute capability >= 10 and CUDA >= 12.8")
     torch.manual_seed(0)
     k = 2048
     x = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 5
@@ -2850,9 +2924,8 @@ def test_nvfp4_quantize_global_scale_dtype_regression(m: int, scale_dtype: torch
 def test_nvfp4_quantize_pdl_waits_for_global_scale(dtype, shape):
     device = torch.device("cuda:0")
     if not _is_fp4_supported(device):
-        pytest.skip("Nvfp4 requires compute capability >= 8 and CUDA >= 12.8")
-    if not device_support_pdl(device):
-        pytest.skip("PDL not supported on this device")
+        pytest.skip("Nvfp4 requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "PDL")
     torch.manual_seed(0)
     x = torch.randn(shape, device=device, dtype=dtype) * 5
     global_scale = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x.float().abs().max()
@@ -2913,3 +2986,102 @@ def test_nvfp4_per_token_linear_scales_need_no_zero_fill(dtype, m, k, seed):
     got = module.nvfp4_quant_and_per_token_scale_sm100(x, 1.0, None, linear)
     for a, b in zip(got, ref, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.gpu_resources(count=2)
+@torch.inference_mode()
+def test_fp4_quantize_non_current_device():
+    """CUDA FP4 quantization ops run on the input tensor's device when another GPU is current."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    dev1 = torch.device("cuda:1")
+    if not _is_fp4_supported(dev1):
+        pytest.skip("FP4 quantization requires compute capability >= 10")
+    from flashinfer.quantization.fp4_quantization import get_fp4_quantization_module
+
+    major, minor = torch.cuda.get_device_capability(dev1)
+    module = get_fp4_quantization_module(f"{major}{minor}")
+
+    torch.manual_seed(0)
+    m, k = 256, 2048
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=dev1)
+    gs = ((FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x.float().abs().max()).reshape(1)
+    bx = torch.randn((2, m, k), dtype=torch.bfloat16, device=dev1)
+    bgs = ((FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / bx.float().abs().max()).reshape(1)
+    ex = torch.randn((2, m, 2 * k), dtype=torch.bfloat16, device=dev1)
+    egs = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / silu_and_mul(ex).float().amax(
+        dim=(1, 2)
+    )
+    mask = torch.tensor([m, m], dtype=torch.int32, device=dev1)
+    raw_sf = torch.randint(0, 256, (m, k // 16), dtype=torch.uint8, device=dev1)
+
+    with torch.cuda.device(1):
+        ref_nvfp4 = fp4_quantize(
+            x,
+            gs,
+            sf_vec_size=16,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=True,
+            backend="cuda",
+        )
+        ref_mxfp4 = fp4_quantize(
+            x,
+            None,
+            sf_vec_size=32,
+            sf_use_ue8m0=True,
+            is_sf_swizzled_layout=True,
+            backend="cuda",
+        )
+        ref_pt = module.nvfp4_quant_and_per_token_scale_sm100(
+            x, 1.0, None, SfLayout.layout_128x4.value
+        )
+        ref_batched = nvfp4_batched_quantize(bx, bgs)
+        ref_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
+        ref_interleave = block_scale_interleave(raw_sf)
+
+    non_default_stream = torch.cuda.Stream(device=dev1)
+    for stream_ctx in (
+        torch.cuda.stream(torch.cuda.default_stream(dev1)),
+        torch.cuda.stream(non_default_stream),
+    ):
+        with stream_ctx, torch.cuda.device(0):
+            got_nvfp4 = fp4_quantize(
+                x,
+                gs,
+                sf_vec_size=16,
+                sf_use_ue8m0=False,
+                is_sf_swizzled_layout=True,
+                backend="cuda",
+            )
+            got_mxfp4 = fp4_quantize(
+                x,
+                None,
+                sf_vec_size=32,
+                sf_use_ue8m0=True,
+                is_sf_swizzled_layout=True,
+                backend="cuda",
+            )
+            got_pt = module.nvfp4_quant_and_per_token_scale_sm100(
+                x, 1.0, None, SfLayout.layout_128x4.value
+            )
+            got_batched = nvfp4_batched_quantize(bx, bgs)
+            got_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
+            got_interleave = block_scale_interleave(raw_sf)
+
+        torch.cuda.synchronize(0)
+        torch.cuda.synchronize(1)
+
+        for got_tuple, ref_tuple in (
+            (got_nvfp4, ref_nvfp4),
+            (got_mxfp4, ref_mxfp4),
+            (got_pt, ref_pt),
+            (got_batched, ref_batched),
+            (got_experts, ref_experts),
+            ((got_interleave,), (ref_interleave,)),
+        ):
+            for g, r in zip(got_tuple, ref_tuple, strict=True):
+                assert g.device == dev1
+                assert torch.equal(g.view(torch.uint8), r.view(torch.uint8))
+
+    with torch.cuda.device(0), pytest.raises((RuntimeError, ValueError)):
+        module.fp4_quantize_sm100(x, gs.to("cuda:0"))

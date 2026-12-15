@@ -6,7 +6,7 @@ Backend implementation details live in respective submodules for cuDNN,
 CuTe DSL, and the source-built Blackwell kernels.
 """
 
-from typing import Literal, Optional, Tuple
+from typing import Literal, Optional, Tuple, get_args
 
 import torch
 
@@ -39,13 +39,6 @@ _Bf16Fp4Backend = Literal[
     "blackwell-tiled",
 ]
 _SourceBuiltBf16Fp4Backend = Literal["blackwell-native", "blackwell-tiled"]
-_BF16_FP4_BACKENDS = (
-    "cudnn",
-    "cute-dsl",
-    "cute-dsl-native",
-    "blackwell-native",
-    "blackwell-tiled",
-)
 
 
 def _check_mm_bf16_fp4_problem_size(
@@ -100,6 +93,8 @@ def _cudnn_bf16_fp4_requirement(
             f"cudnn bf16 x fp4 expects the uint8 prepared weight from "
             f"prepare_bf16_fp4_weights(..., backend='cudnn'); got {b.dtype}."
         )
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM, not cuDNN
+        return True
     _check_cudnn_fp4_availability()
 
     backend_version = cudnn.backend_version()
@@ -131,18 +126,18 @@ def _cute_dsl_bf16_fp4_requirement(
 ):
     major, minor = get_compute_capability(a.device)
     cc = major * 10 + minor
-    expected_dtypes: Tuple[torch.dtype, ...]
-    if major == 8 or cc == 90:
-        # SM8x runs its records or either SM100+ layout; SM90 runs the weight of either
-        # SM100+ prep: uint8 (SM10x) or int32 (SM12x).
-        expected_dtypes = (torch.uint8, torch.int32)
-    elif _cute_dsl_uses_sm100_layout(major, minor):
-        expected_dtypes = (torch.uint8,)
-    else:
-        expected_dtypes = (torch.int32,)
-    if b.dtype not in expected_dtypes:
+    expected_dtype = (
+        torch.uint8
+        if major == 8 or cc == 90 or _cute_dsl_uses_sm100_layout(major, minor)
+        else torch.int32
+    )
+    # SM8x runs its own packed weights or either SM100+ layout; SM90 runs the weight of
+    # either SM100+ prep: uint8 (SM10x) or int32 (SM12x).
+    if b.dtype != expected_dtype and not (
+        (major == 8 or cc == 90) and b.dtype == torch.int32
+    ):
         raise ValueError(
-            f"cute-dsl bf16 x fp4 on SM{cc} expects the {expected_dtypes[0]} weight "
+            f"cute-dsl bf16 x fp4 on SM{cc} expects the {expected_dtype} weight "
             "returned by prepare_bf16_fp4_weights(..., backend='cute-dsl'); "
             f"got {b.dtype}."
         )
@@ -166,10 +161,10 @@ def _blackwell_bf16_fp4_requirement(
     """Source-built Blackwell backends: the checks the compute path runs itself."""
     del enable_pdl
     from .gemm_bf16_fp4_blackwell import _validate_blackwell_bf16_fp4
-    from .fp4_dense_sm8x import check_sm8x_blackwell_records
+    from .fp4_dense_sm8x import check_sm8x_blackwell_prepared_weight
 
     args = (a, b, b_descale, alpha, out_dtype or a.dtype, out, block_size, backend)
-    if not check_sm8x_blackwell_records(*args):
+    if not check_sm8x_blackwell_prepared_weight(*args):
         _validate_blackwell_bf16_fp4(*args)
     return True
 
@@ -215,10 +210,9 @@ def prepare_bf16_fp4_weights(
             ``"cute-dsl"``, ``"blackwell-native"``, or
             ``"blackwell-tiled"``. The ``"cute-dsl-native"``
             backend returns the original canonical buffers without preparation.
-            On SM8x every backend returns the W4A16 records: ``b`` uint8
-            ``(N, ceil(size / N))`` with the records in its first ``size``
-            bytes, ``b_descale`` an empty ``float8_e4m3fn`` tensor and
-            ``alpha`` unchanged.
+            On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
+            ``(N, ceil(size / N))`` holding them in its first ``size`` bytes, an
+            empty ``float8_e4m3fn`` ``b_descale`` and ``alpha`` unchanged.
         block_size: SF block size.  Always 16 for FP4.
 
     Returns:
@@ -253,13 +247,13 @@ def prepare_bf16_fp4_weights(
         if alpha.dtype != torch.float32:
             raise TypeError(f"alpha must be float32; got {alpha.dtype}")
     if (
-        backend in _BF16_FP4_BACKENDS
+        backend in get_args(_Bf16Fp4Backend)
         and b.is_cuda
         and get_compute_capability(b.device)[0] == 8
     ):
-        from .fp4_dense_sm8x import sm8x_prepare_bf16_fp4
+        from .fp4_dense_sm8x import sm8x_prepare_bf16_fp4_weights
 
-        return sm8x_prepare_bf16_fp4(b, b_descale, alpha, block_size, backend)
+        return sm8x_prepare_bf16_fp4_weights(b, b_descale, alpha, block_size, backend)
     if backend == "cute-dsl-native":
         from .kernels.native_bf16_fp4.support import check_weights
 
@@ -299,7 +293,7 @@ def prepare_bf16_fp4_weights(
     },
     common_check=_check_mm_bf16_fp4_problem_size,
 )
-@flashinfer_api(trace=mm_bf16_fp4_trace_dispatch)
+@flashinfer_api(trace=mm_bf16_fp4_trace_dispatch, pdl_static=("b", "b_descale"))
 def mm_bf16_fp4(
     a: torch.Tensor,
     b: torch.Tensor,

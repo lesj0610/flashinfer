@@ -101,6 +101,7 @@ from .moe_utils import (
     PRE_FC2_CLUSTER_SHAPE,
     validate_cute_dsl_moe_situ_config,
 )
+from .blackwell.moe_finalize import moe_unpermute
 from .blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
     blockscaled_contiguous_gather_grouped_gemm_act_fusion,
 )
@@ -684,8 +685,8 @@ def _moe_core_impl(
     weight_dtype: Optional[str] = None,
     gemm1_k_steps: Optional[int] = None,
     gemm2_k_steps: Optional[int] = None,
-    gemm1_use_clc_scheduler: bool = True,
-    gemm2_use_clc_scheduler: bool = False,
+    gemm1_use_dynamic_scheduler: bool = True,
+    gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
 ) -> torch.Tensor:
     """Core MoE implementation shared by functional and wrapper APIs.
@@ -1014,11 +1015,11 @@ def _moe_core_impl(
         finalize_gemm = launch_finalize_gemm
         gemm1_options: Dict[str, Any] = {
             "k_steps": gemm1_k_steps,
-            "use_clc_scheduler": gemm1_use_clc_scheduler,
+            "use_dynamic_scheduler": gemm1_use_dynamic_scheduler,
         }
         gemm2_options: Dict[str, Any] = {
             "k_steps": gemm2_k_steps,
-            "use_clc_scheduler": gemm2_use_clc_scheduler,
+            "use_dynamic_scheduler": gemm2_use_dynamic_scheduler,
         }
     else:
         gather_gemm = blockscaled_contiguous_gather_grouped_gemm_act_fusion
@@ -1332,11 +1333,16 @@ def _moe_core_impl(
     if use_per_token_activation:
         quantizer_options = {}
         if swap_ab:
+            expected_active_rows = max(
+                tile_size,
+                (num_tokens * top_k * num_local_experts) // max(num_experts, 1),
+            )
             quantizer_options = {
                 "valid_rows": total_num_padded_tokens,
                 "row_limits": tile_idx_to_mn_limit,
                 "rows_per_group": tile_size,
                 "sf_rows_per_group": (tile_size + 127) // 128 * 128,
+                "expected_rows": min(intermediate.shape[0], expected_active_rows),
             }
         intermediate, intermediate_sf, intermediate_per_token_scale = (
             nvfp4_quantize_per_token_cute_dsl(
@@ -1467,8 +1473,6 @@ def _moe_core_impl(
 
     # Step 4: Deterministic routing-weight reduction
     if not use_fused_finalize:
-        from .blackwell.moe_finalize import moe_unpermute
-
         moe_unpermute(
             permuted_input=gemm2_output,
             output=moe_output,
@@ -1478,6 +1482,9 @@ def _moe_core_impl(
             top_k=top_k,
             input_is_expanded=not swap_ab,
             enable_pdl=enable_pdl,
+            expected_active_slots=max(
+                1, (top_k * num_local_experts) // max(num_experts, 1)
+            ),
         )
 
     return moe_output[:num_tokens]
@@ -1496,9 +1503,9 @@ class CuteDslMoEWrapper:
     overlap during capture and replay. Auto-tuning is supported via the `tactic`
     parameter or `autotune()` context.
 
-    Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM90 and SM80 to SM89 run the SM90 and records paths of
-    :func:`cute_dsl_fused_moe`.
+    Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
+    SM100 and SM103. SM90 runs the SM90 path of :func:`cute_dsl_fused_moe`.
+    SM8x runs the SM80 path of :func:`cute_dsl_fused_moe`.
 
     Attributes:
         num_experts: Total number of experts.
@@ -1854,8 +1861,8 @@ class CuteDslMoEWrapper:
         nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
         gemm1_k_steps: Optional[int] = None,
         gemm2_k_steps: Optional[int] = None,
-        gemm1_use_clc_scheduler: bool = True,
-        gemm2_use_clc_scheduler: bool = False,
+        gemm1_use_dynamic_scheduler: bool = True,
+        gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
         **kwargs,
@@ -1909,8 +1916,8 @@ class CuteDslMoEWrapper:
             nvfp4_4over6=nvfp4_4over6,
             gemm1_k_steps=gemm1_k_steps,
             gemm2_k_steps=gemm2_k_steps,
-            gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
-            gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
+            gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
+            gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
@@ -1947,8 +1954,9 @@ class CuteDslMoEWrapper:
             Packed NVFP4 input for ``quant_mode="w4a4"``, MXFP8 input for
             ``quant_mode="w4a8"`` or ``"mxfp8"``, or BF16 input for ``quant_mode="w4a16"``.
         x_sf : Optional[torch.Tensor]
-            Scale factors for W4A4, W4A8, or W8A8 (below SM100, W4A4's linear
-            per token, ``[num_tokens, K / 16]``); must be ``None`` for ``quant_mode="w4a16"``.
+            Scale factors for W4A4, W4A8, or W8A8;
+            must be ``None`` for ``quant_mode="w4a16"``.
+            On SM8x, W4A4's are linear per token, ``[num_tokens, K / 16]``.
         token_selected_experts : torch.Tensor
             Expert assignments of shape ``[num_tokens, top_k]``.
         token_final_scales : torch.Tensor
@@ -1985,8 +1993,17 @@ class CuteDslMoEWrapper:
         torch.Tensor
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
-        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
-            # Below SM100: the functional API's SM90 or records path under this configuration.
+        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] in (8, 9):
+            # SM8x or SM90: the functional API's SM80 or SM90 path under this
+            # configuration.
+            if (
+                torch.cuda.get_device_capability(x.device)[0] == 8
+                and w2_weight.shape[1] != self.hidden_size
+            ):
+                raise ValueError(
+                    f"w2_weight has {w2_weight.shape[1]} output rows, expected "
+                    f"hidden_size={self.hidden_size}"
+                )
             return cute_dsl_fused_moe(
                 x, x_sf, token_selected_experts, token_final_scales, w1_weight, w1_weight_sf,
                 w1_alpha, fc2_input_scale, w2_weight, w2_weight_sf, w2_alpha, self.num_experts,
@@ -2118,13 +2135,15 @@ class CuteDslMoEWrapper:
             from ..sm90.driver import SM90_FP4_TACTICS
 
             return list(SM90_FP4_TACTICS)
-        if cuda and torch.cuda.get_device_capability(self.device)[0] < 10:  # records
-            from ..records_moe_sm8x import _W4A16_SM80_PT_TACTICS
-            from ..records_prepare_sm8x import W4A16_SM80_TACTICS
+        if (
+            cuda and torch.cuda.get_device_capability(self.device)[0] == 8
+        ):  # SM80 W4A16 path
+            from ..w4a16_moe_sm80 import _W4A16_SM80_PER_TOKEN_TACTICS
+            from ..prepare import W4A16_SM80_TACTICS
 
             # W4A4 may run per token, on a subset of the tactics
             pt = self.quant_mode == "w4a4"
-            return list(_W4A16_SM80_PT_TACTICS if pt else W4A16_SM80_TACTICS)
+            return list(_W4A16_SM80_PER_TOKEN_TACTICS if pt else W4A16_SM80_TACTICS)
         if self.routing_weights_before_fc2:
             return [DEFAULT_BLACKWELL_MOE_TACTIC]
         if self.swap_ab and self.quant_mode != "w4a16":
@@ -2218,8 +2237,8 @@ def _cute_dsl_fused_moe_impl(
     sm_count: Optional[int] = None,
     gemm1_k_steps: Optional[int] = None,
     gemm2_k_steps: Optional[int] = None,
-    gemm1_use_clc_scheduler: bool = True,
-    gemm2_use_clc_scheduler: bool = False,
+    gemm1_use_dynamic_scheduler: bool = True,
+    gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
     localized_options: Optional[dict] = None,
@@ -2274,8 +2293,8 @@ def _cute_dsl_fused_moe_impl(
         sm_count=sm_count,
         gemm1_k_steps=gemm1_k_steps,
         gemm2_k_steps=gemm2_k_steps,
-        gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
-        gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
+        gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
+        gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
         swap_ab=swap_ab,
         localized_options=localized_options,
         gemm2_raster_along_m=gemm2_raster_along_m,
@@ -2332,14 +2351,14 @@ def cute_dsl_fused_moe(
 ) -> torch.Tensor:
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
-    Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM90 runs W4A4 with per-token activation scales and a
-    4over6 recipe on these same weights (``flashinfer.fused_moe.sm90``). SM80 to SM89 run
-    W4A4 and W4A16 on the records of :func:`prepare_records_nvfp4_weights` in
-    ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on those of
-    :func:`prepare_records_mxfp4_weights` (their global scales in the alphas).
-    This is the simple functional API; for CUDA-graph support
+    Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
+    SM100 and SM103. SM90 runs W4A4 with per-token activation scales and a 4over6
+    recipe on these same weights (``flashinfer.fused_moe.sm90``). This is the simple
+    functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
+    SM8x runs W4A4 and W4A16 on the packed weights of
+    :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
+    those of :func:`prepare_sm80_mxfp4_weights` (their global scales in the alphas).
 
     Auto-tuning is controlled by the :func:`autotune` context manager::
 
@@ -2352,8 +2371,9 @@ def cute_dsl_fused_moe(
         Packed NVFP4 input for ``quant_mode="w4a4"``, MXFP8 input for
         ``quant_mode="w4a8"`` or ``"mxfp8"``, or BF16 input for ``quant_mode="w4a16"``.
     x_sf : Optional[torch.Tensor]
-        Scale factors for W4A4, W4A8, or W8A8 (below SM100, W4A4's linear
-        per token, ``[num_tokens, K / 16]``); must be ``None`` for ``quant_mode="w4a16"``.
+        Scale factors for W4A4, W4A8, or W8A8;
+        must be ``None`` for ``quant_mode="w4a16"``.
+        On SM8x, W4A4's are linear per token, ``[num_tokens, K / 16]``.
     token_selected_experts : torch.Tensor
         Expert assignments of shape ``[num_tokens, top_k]``.
     token_final_scales : torch.Tensor
@@ -2526,7 +2546,8 @@ def cute_dsl_fused_moe(
         on A and activations on B; False handles the original 64-row
         layout with an in-kernel transpose.
     autotune_use_cuda_graph : bool
-        Profile tactics through CUDA Graph replay.
+        Profile tactics through CUDA Graph replay. Always enabled when
+        ``swap_ab=True``.
 
     routing_weights_before_fc2 : bool
         Apply routing weights after ClampedRelu2 and before NVFP4
@@ -2543,10 +2564,10 @@ def cute_dsl_fused_moe(
     """
     quant_mode = _canonicalize_quant_mode(quant_mode)
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
-    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
-        from .fused_moe_sm8x import cute_dsl_fused_moe_records
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] in (8, 9):
+        from ..w4a16_moe_sm80 import sm8x_cute_dsl_fused_moe_nvfp4
 
-        return cute_dsl_fused_moe_records(locals())
+        return sm8x_cute_dsl_fused_moe_nvfp4(locals())
     _require_cute_dsl_arch_for(x.device, native_only=True)
     if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size
@@ -2631,7 +2652,7 @@ def cute_dsl_fused_moe(
             routing_weights_before_fc2=routing_weights_before_fc2,
             use_per_token_activation=use_per_token_activation,
             quant_mode=quant_mode,
-            use_cuda_graph=autotune_use_cuda_graph,
+            use_cuda_graph=autotune_use_cuda_graph or swap_ab,
             swap_ab=swap_ab,
         )
         if localized_weights is None:
@@ -2705,6 +2726,7 @@ def cute_dsl_fused_moe(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             swap_ab=swap_ab,
+            use_cuda_graph=autotune_use_cuda_graph or swap_ab,
         )
         runners = [runner]
         inputs = [

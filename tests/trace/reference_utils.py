@@ -22,9 +22,9 @@ def _skip_if_not_sm100():
         pytest.skip("kernel requires SM100+ (Blackwell)")
 
 
-def _skip_if_not_sm80():
-    if _cc()[0] < 8:
-        pytest.skip("kernel requires SM80+")
+def _skip_if_not_sm8x_or_sm100():
+    if _cc()[0] != 8 and not _is_sm100():
+        pytest.skip("kernel requires SM8x or SM100+")
 
 
 def _skip_if_not_sm100_or_103():

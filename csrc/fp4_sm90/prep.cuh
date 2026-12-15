@@ -34,12 +34,12 @@
 // Dense with num_tiles null: the GEMM walks max_tiles n-tiles, so prep writes all of them (zero
 // past the tokens).
 //
-// Build: FLASHINFER_FP4_SW_CVT and ENABLE_BF16/FP8/FP4. The quantized bits are those of the "90"
-// quantization module when built as it is (-use_fast_math, no FLASHINFER_FP4_SW_CVT_FFMA): the
-// fast-math products of the recipes flush subnormals. FP4_SM90_RECIPE (kRecipe* bits) and
-// FLASHINFER_FP4_SM90_EXACT (0/1), when defined, compile one quantizer instead of all of them;
-// otherwise the recipe is dispatched at run time and FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH is
-// read at launch, as in the SM100 quantizers.
+// Build: FLASHINFER_FP4_SOFTWARE_CVT and ENABLE_BF16/FP8/FP4. The software quantizers are built as
+// they are (-use_fast_math, no FLASHINFER_FP4_SOFTWARE_CVT_FFMA): the fast-math products of the
+// recipes flush subnormals.
+// FP4_SM90_RECIPE (kRecipe* bits) and FLASHINFER_FP4_SM90_EXACT (0/1), when defined, compile one
+// quantizer instead of all of them; otherwise the recipe is dispatched at run time and
+// FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH is read at launch, as in the SM100 quantizers.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -62,9 +62,9 @@
 #include "tensorrt_llm/common/quantization.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
 
-#if !defined(FLASHINFER_FP4_SW_CVT)
+#if !defined(FLASHINFER_FP4_SOFTWARE_CVT)
 #error \
-    "fp4_sm90 prep needs FLASHINFER_FP4_SW_CVT (cvt_warp_fp16_to_fp4 returns 0 below SM100 without it)"
+    "fp4_sm90 prep needs FLASHINFER_FP4_SOFTWARE_CVT (cvt_warp_fp16_to_fp4 returns 0 below SM100 without it)"
 #endif
 
 namespace flashinfer {

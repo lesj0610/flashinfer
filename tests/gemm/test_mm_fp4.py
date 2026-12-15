@@ -23,6 +23,9 @@ from flashinfer.utils import (
 from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
 from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
+from tests.utils.test_helpers.sm90_operands import (
+    skip_if_sm90_cannot_build_fp4_operands,
+)
 
 
 def _test_mm_fp4(
@@ -71,6 +74,7 @@ def _test_mm_fp4(
             "mx_fp4 is only supported for cudnn, cute-dsl, b12x, cutedsl_low_latency, and auto backends"
         )
 
+    skip_if_sm90_cannot_build_fp4_operands()
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     a_sf_layout = SfLayout.layout_128x4 if use_128x4_sf_layout else SfLayout.layout_8x4
@@ -249,6 +253,7 @@ def test_mm_fp4_b12x_misaligned_k_raises():
 
 
 def _nvfp4_operands(m, n, k):
+    skip_if_sm90_cannot_build_fp4_operands()
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     g_in = (448 * 6) / a.float().abs().nan_to_num().max()
@@ -269,6 +274,7 @@ def _nvfp4_operands_wide_range(m, n, k, seed):
     # data-parallel tactic from a stream-K one. With the magnitudes spread over
     # several powers of two (sigma 2.5), the stream-K tactics return different bits
     # on most seeds. Narrower and wider spreads were measured to be worse.
+    skip_if_sm90_cannot_build_fp4_operands()
     gen = torch.Generator(device="cuda").manual_seed(seed)
     a = torch.randn([m, k], device="cuda", dtype=torch.float32, generator=gen)
     b = torch.randn([n, k], device="cuda", dtype=torch.float32, generator=gen)
@@ -463,6 +469,7 @@ def test_mm_fp4_cute_dsl_misaligned_n_raises():
     device = torch.device("cuda")
     if get_compute_capability(device)[0] not in [8, 9, 10]:
         pytest.skip("cute_dsl backend only supports SM8x/SM90/SM100/SM103 GPUs.")
+    skip_if_sm90_cannot_build_fp4_operands()
     m, n, k = 16, 130, 128  # n % 8 == 2
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
@@ -646,7 +653,7 @@ def test_mm_fp4_per_token_alpha_rejected_by_other_backends(backend):
     """A backend without a per-row epilogue would apply alpha[0] to every row;
     the implementation must refuse the call instead of running it."""
     if get_compute_capability(torch.device("cuda"))[0] not in [8, 10, 11, 12]:
-        pytest.skip("nvfp4_quantize needs SM8x or SM100+.")
+        pytest.skip("nvfp4_quantize needs SM100+.")
     m, n, k = 16, 256, 256
     torch.manual_seed(0)
     _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
@@ -997,7 +1004,8 @@ def test_mm_fp4_l2_policy_rule():
 def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     cc = get_compute_capability(torch.device("cuda"))
     if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
-        pytest.skip(f"{backend} with PDL is not supported on SM{cc[0]}{cc[1]}")
+        pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
+    skip_if_sm90_cannot_build_fp4_operands()
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     a_global_sf = (448 * 6) / a.float().abs().max()
@@ -1030,4 +1038,50 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     late_store(alpha, alpha_value)
     out = run()
 
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_mm_fp4_sm8x_split_k_tactics(res_dtype):
+    """SM8x: (row tile, split) tactics and both accumulators agree with the unsplit
+    FP32-accumulate tactic; a rerun on the same scratch resets its arrival counters."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    m, n, k = 40, 256, 2048
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device="cuda")
+
+    def run(tactic, f16_acc=False):
+        out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype, out, 16, True, scratch]
+        return Sm8xMmFp4Runner(False, False, f16_acc)(inputs, tactic=tactic)
+
+    ref = run(64).float()
+    for f16_acc in [False, True] if res_dtype == torch.float16 else [False]:
+        for tactic in [16, (8, 2), (16, 4), (64, 16)]:
+            out = run(tactic, f16_acc).float()
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-1)
+    # the stale counters of the last split run are reset by the prep
+    torch.testing.assert_close(run((64, 16)), run((64, 16)), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_sm8x_mm_fp4_quantize_a_matches_mm_fp4(res_dtype):
+    """SM8x: quantizing ``a`` in the dense prep matches nvfp4_quantize then mm_fp4."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("sm8x_mm_fp4_quantize_a runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+
+    m, n, k = 40, 256, 2048
+    _, _, _, _, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+    a = torch.randn([m, k], device="cuda", dtype=res_dtype)
+    g = ((448 * 6) / a.float().abs().max()).reshape(1)
+    alpha = (1.0 / g).reshape(1)
+    a_fp4, a_s = nvfp4_quantize(
+        a, g, sfLayout=SfLayout.layout_128x4, do_shuffle=False, nvfp4_4over6=None
+    )
+    expected = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype)
+    out = sm8x_mm_fp4_quantize_a(a, g, b_fp4.T, b_s, alpha, nvfp4_4over6=None)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)

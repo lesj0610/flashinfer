@@ -690,6 +690,7 @@ def _maybe_get_cached_w3_w1_permute_indices(
     cache_key = (
         "w3_w1",
         dst_w3_w1_weight.shape,
+        dst_w3_w1_weight.device,
         epilogue_tile_m,
         num_elts_per_sf,
         is_gated_act_gemm,
@@ -731,6 +732,7 @@ def get_w2_permute_indices_with_cache(
     cache_key = (
         "w2",
         dst_w2_weight.shape,
+        dst_w2_weight.device,
         epilogue_tile_m,
         num_elts_per_sf,
         is_gated_act_gemm,
@@ -1620,20 +1622,21 @@ def cutlass_fused_moe(
             - gemm2 dequant scale
 
         On SM90 NVFP4 x NVFP4 per-tensor 4over6 runs on these SM100 weights
-        (``flashinfer.fused_moe.sm90``). FP4 below SM90 runs on records, which hold the weights
-        too, so the weights give only shapes. NVFP4's weights block scales are the records of
-        :func:`prepare_records_nvfp4_weights`; the input is BF16, quantized as it is routed, or
-        NVFP4 with ``input_sf``. Without the two activation global scales the activations stay
-        BF16 (W4A16). MXFP4 (int64-packed with MXFP8 or FP8 input; below SM90 also uint8 with
-        ``use_w4_group_scaling``) takes the records of :func:`prepare_records_mxfp4_weights`
-        with their global scales in the dequant scales: [gemm1 records, gemm1 dequant scale,
-        gemm2 records, gemm2 dequant scale], FP8 per tensor input the gemm2 activation scale
-        third, GEMM2's input quantized as on SM100. Below SM90 ``use_wfp4afp8_humming`` takes
-        16-bit input and SM90's five scales (these records and dequant scales, the third unread),
+        (``flashinfer.fused_moe.sm90``). FP4 on SM8x runs on packed weights passed as the block
+        scales, which hold the codes too, so
+        the weight tensors give only shapes. NVFP4's weights block scales are the packed weights of
+        :func:`prepare_sm80_nvfp4_weights`; the input is BF16, quantized as it is routed, or NVFP4
+        with ``input_sf``. Without the two activation global scales the activations stay BF16
+        (W4A16). MXFP4 (int64-packed with MXFP8 or FP8 input, or uint8 with
+        ``use_w4_group_scaling``) takes the packed weights of :func:`prepare_sm80_mxfp4_weights`
+        with their global scales in the dequant scales: [gemm1 packed weights, gemm1 dequant scale,
+        gemm2 packed weights, gemm2 dequant scale], FP8 per tensor input the gemm2 activation scale
+        third, GEMM2's input quantized as on SM100. ``use_wfp4afp8_humming`` takes 16-bit input
+        and SM90's five scales (these packed weights and dequant scales, the third unread),
         GEMM1's and GEMM2's inputs FP8 E4M3 per token and row under dynamic scales as on SM90
-        (FP16: GEMM1 outputs past its range saturate before GEMM2's quantization; GEMM2's
-        rows stay unweighted in the 16-bit type before the top-k sum, as SM90's unfused
-        mixed-input path).
+        (FP16: GEMM1 outputs past its range saturate before GEMM2's quantization; GEMM2's rows
+        stay unweighted in the 16-bit type before the top-k sum, as SM90's unfused mixed-input
+        path).
 
         FP8:
             - gemm1 dequant scale
@@ -1728,8 +1731,8 @@ def cutlass_fused_moe(
     use_wfp4afp8_humming : bool = False
         Selects the Humming-style MXFP4-weight x FP8-activation Hopper path with pre-MMA E8M0
         scale fusion. This flag is separate from W4A16 because both paths use uint8 FP4 weight
-        storage and ``use_w4_group_scaling=True``. Below SM90 the records run it with SM90's
-        numerics (see ``quant_scales``).
+        storage and ``use_w4_group_scaling=True``. On SM8x the SM80 W4A16 kernels run it with
+        SM90's numerics (see ``quant_scales``).
 
     tune_max_num_tokens : int = 8192
         Maximum number of tokens for tuning. Defaults to 8192.
@@ -1765,7 +1768,7 @@ def cutlass_fused_moe(
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
         the runner's combined tactic list; ``-1`` keeps the default tactic for that GEMM.
-        The FP4 records below SM100 (see ``quant_scales``) reject it.
+        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject it.
 
     workspace_buffer : Optional[torch.Tensor]
         Pre-allocated scratch buffer reused across calls to eliminate per-call workspace
@@ -1789,8 +1792,7 @@ def cutlass_fused_moe(
         their own buffer. A buffer sized for the maximum token count is valid for all
         smaller counts on the same call.
 
-        The FP4 records below SM100 (see ``quant_scales``) take no workspace buffer: they
-        reject one, and :func:`cutlass_fused_moe_workspace_size` does not apply to them.
+        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject a workspace buffer.
 
     backend : str
         ``"cutlass"`` preserves the existing backend. ``"cake"`` selects the
@@ -1927,8 +1929,8 @@ def cutlass_fused_moe(
 
     if use_wfp4afp8_humming and major >= 10:
         raise NotImplementedError(
-            "Humming-style MXFP4 x FP8 fused MoE is only implemented for SM80 to SM90 (below "
-            "SM90 on records)."
+            "Humming-style MXFP4 x FP8 fused MoE is only implemented for SM8x (on packed "
+            "weights) and SM90."
         )
 
     if min_latency_mode:
@@ -1972,10 +1974,10 @@ def cutlass_fused_moe(
             raise NotImplementedError(
                 "cutlass_fused_moe MXFP4 is not implemented on SM90 yet."
             )
-    if major < 10:
-        from .records_moe_sm8x import _cutlass_fused_moe_records
+    if major == 8:
+        from .w4a16_moe_sm80 import _cutlass_fused_moe_sm80
 
-        res = _cutlass_fused_moe_records(locals())
+        res = _cutlass_fused_moe_sm80(locals())
         if res is not None:
             return res
 
@@ -2052,9 +2054,8 @@ def cutlass_fused_moe_workspace_size(
     Allocate the returned number of bytes once at model-load time (as a 1-D
     ``torch.uint8`` tensor) and pass the buffer as ``workspace_buffer=`` on
     every :func:`cutlass_fused_moe` call to eliminate the per-call
-    multi-GiB scratch allocation. The FP4 records below SM100 (see the
-    ``quant_scales`` of :func:`cutlass_fused_moe`) take no workspace buffer:
-    this size does not apply to them.
+    multi-GiB scratch allocation. The SM80 W4A16 kernels on SM8x take no
+    workspace buffer.
 
     Parameters
     ----------
@@ -5725,6 +5726,12 @@ def trtllm_bf16_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5973,6 +5980,12 @@ def trtllm_bf16_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -6217,6 +6230,12 @@ def trtllm_fp8_per_tensor_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -6783,6 +6802,7 @@ def trtllm_fp8_block_scale_moe(
     gemm1_bias: Optional[torch.Tensor] = None,
     gemm2_bias: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_sms: Optional[int] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""FP8 block-scaled MoE operation.
 
@@ -6983,6 +7003,11 @@ def trtllm_fp8_block_scale_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_sms : Optional[int]
+        Optional SM cap for the MoE GEMMs (keyword-only). When given, routes
+        MXFP8 SwiGLU decode on SM100a/SM103a through the SM-capped Cake
+        ``StaticPersistent`` FC1 + resident FC2 backend so remaining SMs stay
+        available for concurrent streams. Default ``None`` (uncapped).
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -7008,6 +7033,47 @@ def trtllm_fp8_block_scale_moe(
         gemm1_beta,
         gemm1_clamp_limit,
     )
+    if num_sms is not None:
+        from . import cake_mxfp8
+
+        return cake_mxfp8.cake_mxfp8_fused_moe(
+            routing_logits,
+            routing_bias,
+            hidden_states,
+            hidden_states_scale,
+            gemm1_weights,
+            gemm1_weights_scale,
+            gemm2_weights,
+            gemm2_weights_scale,
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            intermediate_size,
+            local_expert_offset,
+            local_num_experts,
+            routed_scaling_factor,
+            routing_method_type=routing_method_type,
+            use_shuffled_weight=use_shuffled_weight,
+            weight_layout=weight_layout,
+            do_finalize=do_finalize,
+            enable_pdl=enable_pdl,
+            fp8_quantization_type=fp8_quantization_type,
+            num_fused_shared_experts=num_fused_shared_experts,
+            activation_type=activation_type,
+            norm_topk_prob=norm_topk_prob,
+            routing_replay_out=routing_replay_out,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
+            output=output,
+            valid_hidden_size=valid_hidden_size,
+            valid_intermediate_size=valid_intermediate_size,
+            gemm1_bias=gemm1_bias,
+            gemm2_bias=gemm2_bias,
+            workspace_buffer=workspace_buffer,
+            num_sms=num_sms,
+        )
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         RoutingInputMode.FromLogits,
         routing_logits,
@@ -7178,6 +7244,12 @@ def trtllm_fp8_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``False``).
     weight_layout : int
@@ -7359,15 +7431,15 @@ def _trtllm_fp4_nvfp4_4over6_code(
     if nvfp4_4over6 is _UNSET:
         return NVFP4_4OVER6_CODE_FROM_ENV
     resolved = resolve_nvfp4_4over6(nvfp4_4over6)
-    # Below SM90 the records also quantize BF16 hidden states per token.
+    # On SM8x the SM80 W4A16 kernels also quantize BF16 hidden states per token.
     quantized = hidden_states.dtype == torch.uint8 or (
         hidden_states.dtype == torch.bfloat16
-        and get_compute_capability(hidden_states.device)[0] < 9
+        and get_compute_capability(hidden_states.device)[0] == 8
     )
     if resolved is not None and (per_token_scale is None or not quantized):
         raise ValueError(
             "nvfp4_4over6 requires per_token_scale with NVFP4 (uint8) "
-            "hidden_states (below SM90 also BF16); no other path has a 4over6 "
+            "hidden_states (on SM8x also BF16); no other path has a 4over6 "
             "requantization. Pass None to turn 4over6 off, or omit it to read the "
             "environment."
         )
@@ -7567,8 +7639,8 @@ def trtllm_fp4_block_scale_moe(
     r"""FP4 block-scaled MoE operation.
 
     SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
-    (``flashinfer.fused_moe.sm90``) and below SM90 NVFP4 runs on records as in
-    :func:`trtllm_fp4_block_scale_routed_moe`, both routed by the TRT-LLM routing kernels.
+    (``flashinfer.fused_moe.sm90``). On SM8x NVFP4 runs on packed weights as in
+    :func:`trtllm_fp4_block_scale_routed_moe`, routed by the TRT-LLM routing kernels.
 
     Parameters
     ----------
@@ -7669,6 +7741,12 @@ def trtllm_fp4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7761,7 +7839,7 @@ def trtllm_fp4_block_scale_moe(
         a single buffer. Requires ``do_finalize=True`` and no
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
-        Default ``None`` (allocate per call). Below SM100 the records reject it.
+        Default ``None`` (allocate per call). On SM8x the SM80 W4A16 kernels reject it.
 
     nvfp4_4over6 : NVFP44Over6Config or None
         NVFP4 4over6 recipe for the per-token requantization of the GEMM2
@@ -7866,10 +7944,13 @@ def trtllm_fp4_block_scale_moe(
         top_k,
         num_tokens=hidden_states.shape[0],
     )
-    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] < 10:
-        from .records_moe_sm8x import _trtllm_fp4_block_scale_records
+    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] in (
+        8,
+        9,
+    ):
+        from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_sm80
 
-        return _trtllm_fp4_block_scale_records(locals())
+        return _trtllm_fp4_block_scale_sm80(locals())
     localized = _flatten_localized_moe_args(
         localized_weights, localized_streams, localized_sm_count, hidden_states.device
     )
@@ -7980,8 +8061,8 @@ def trtllm_fp4_block_scale_routed_moe(
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
 
     SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
-    (``flashinfer.fused_moe.sm90``). Below SM90 NVFP4 runs on the records of
-    :func:`prepare_records_nvfp4_weights` in ``gemm1_weights_scale`` and
+    (``flashinfer.fused_moe.sm90``). On SM8x NVFP4 runs on the packed weights of
+    :func:`prepare_sm80_nvfp4_weights` in ``gemm1_weights_scale`` and
     ``gemm2_weights_scale``; the weights are not read. ``hidden_states`` is NVFP4 as
     below, BF16 quantized as it is routed under an FP32 [1] ``hidden_states_scale`` (per
     token the base inverse scale, the token scales written to ``per_token_scale``), or BF16
@@ -8088,6 +8169,12 @@ def trtllm_fp4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8153,7 +8240,7 @@ def trtllm_fp4_block_scale_routed_moe(
         a single buffer. Requires ``do_finalize=True`` and no
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
-        Default ``None`` (allocate per call). Below SM100 the records reject it.
+        Default ``None`` (allocate per call). On SM8x the SM80 W4A16 kernels reject it.
 
     nvfp4_4over6 : NVFP44Over6Config or None
         NVFP4 4over6 recipe for the per-token requantization of the GEMM2
@@ -8180,7 +8267,7 @@ def trtllm_fp4_block_scale_routed_moe(
         :func:`trtllm_fp4_block_scale_moe_routing_tile_n` gives the tile this
         call runs, the tuned one when there is one. The body
         allocates its own buffers. Not supported with ``gemm1_lora_delta``,
-        fused shared experts or ``workspace_buffer`` (``ValueError``). Below SM100,
+        fused shared experts or ``workspace_buffer`` (``ValueError``). On SM8x,
         where no kernel populates it, passing it raises ``NotImplementedError``.
         With ``do_finalize=False`` the returned routing outputs share the slot's storage:
         consume them before the slot is repopulated, or copy them to keep them.
@@ -8239,10 +8326,13 @@ def trtllm_fp4_block_scale_routed_moe(
         routing_method_type,
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
-    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] < 10:
-        from .records_moe_sm8x import _trtllm_fp4_block_scale_routed_records
+    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] in (
+        8,
+        9,
+    ):
+        from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
-        return _trtllm_fp4_block_scale_routed_records(locals())
+        return _trtllm_fp4_block_scale_routed_sm80(locals())
     localized = _flatten_localized_moe_args(
         localized_weights, localized_streams, localized_sm_count, hidden_states.device
     )
@@ -8422,6 +8512,12 @@ def trtllm_mxint4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8606,6 +8702,12 @@ def trtllm_mxint4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to run the finalize stage (default ``True``).
     enable_pdl : Optional[bool]
@@ -8739,9 +8841,8 @@ def trtllm_fused_moe_workspace_size(
     tensor) and pass it as ``workspace_buffer=`` to ``trtllm_*_moe`` /
     ``trtllm_*_routed_moe``. The launch then carves its routing maps,
     intermediate GEMM outputs and batched-GEMM workspaces from that buffer
-    instead of allocating and freeing them on every call. FP4 below SM100 runs
-    on records, which take no workspace buffer: this size does not apply to
-    them.
+    instead of allocating and freeing them on every call. FP4 on SM8x (the
+    SM80 W4A16 kernels) takes no workspace buffer.
 
     With ``tactic=None``, the size is measured by the launcher's own allocation
     code, over every tile size at ``max_num_tokens``, so one buffer fits whichever

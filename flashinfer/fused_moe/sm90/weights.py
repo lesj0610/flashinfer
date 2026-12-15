@@ -18,7 +18,7 @@
 
 SM90 has no weight format of its own: each entry point's native SM100+ layout is checked by
 shape and dtype and described as a :class:`~.spec.Sm90WeightView` (byte layout, gate/up
-pairing, strides). Records (``prepare_records_*``, the SM80-SM89 format) and layouts outside
+pairing, strides). Packed weights (``prepare_sm80_*``, the SM80-SM89 format) and layouts outside
 the SM100+ entry points are rejected.
 """
 
@@ -62,7 +62,7 @@ def _check_dtype(
 
 
 _RECORDS_HINT = (
-    "records from prepare_records_* are not an SM90 format: pass the SM100+ layout"
+    "packed weights from prepare_sm80_* are not an SM90 format: pass the SM100+ layout"
 )
 
 
@@ -202,7 +202,7 @@ def sm90_weight_view(
             _err(
                 entry,
                 "weights without data (the shapes-only weights of the SM80-SM89 "
-                "records path) are not an SM90 input: pass the SM100+ layout",
+                "packed-weight path) are not an SM90 input: pass the SM100+ layout",
             )
         )
     if codes.device != sf.device:

@@ -40,7 +40,7 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
     ``FP4_DENSE_SM90_A_FMTS``) and per ``f16``, the wgmma B operand type (FP16 instead of
     BF16; MXFP4 weights are BF16 only, their E8M0 scales overflow FP16). The output type is a
     runtime argument. The FP4 activation dequantization of the prep kernel runs in software
-    (FLASHINFER_FP4_SW_CVT, as the SM90 quantizers).
+    (FLASHINFER_FP4_SOFTWARE_CVT, as the SM90 quantizers).
     """
     if a_fmt not in FP4_DENSE_SM90_A_FMTS:
         raise ValueError(
@@ -56,7 +56,7 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str) -> JitSpec:
         "ENABLE_BF16",
         "ENABLE_FP8",
         "ENABLE_FP4",
-        "FLASHINFER_FP4_SW_CVT",
+        "FLASHINFER_FP4_SOFTWARE_CVT",
         "FP4_SM90_RECIPE=0",  # no in-prep quantization: one (unused) quantizer is compiled
         "FLASHINFER_FP4_SM90_EXACT=0",
         "FP4_SM90_ACT=9",  # ActivationType.Identity: the epilogue skips the run-time switch
