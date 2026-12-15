@@ -71,6 +71,22 @@ FP4_SM90_HD int trtllm_perm_inv(int p) { return (p / 32) * 32 + 4 * (p % 8) + (p
 FP4_SM90_HD int gated_half(int r) { return (r & 15) < 8 ? 1 : 0; }
 FP4_SM90_HD int gated_index(int r) { return 8 * (r >> 4) + (r & 7); }
 
+// (i / g, i % g) for i >= 0, g > 0. The shipped pair_g values (16, 64) are powers of two, which
+// take a shift and a mask instead of the integer division.
+FP4_SM90_HD void group_split(int i, int g, int& q, int& rem) {
+  if ((g & (g - 1)) == 0) {
+#ifdef __CUDA_ARCH__
+    q = i >> __popc(g - 1);
+#else
+    q = i >> __builtin_popcount(g - 1);
+#endif
+    rem = i & (g - 1);
+  } else {
+    q = i / g;
+    rem = i - q * g;
+  }
+}
+
 // Physical row of logical gated row (h, i) under `pair`.
 FP4_SM90_HD int pair_phys_row(Pair pair, int half_rows, int pair_g, int h, int i) {
   switch (pair) {
@@ -78,8 +94,11 @@ FP4_SM90_HD int pair_phys_row(Pair pair, int half_rows, int pair_g, int h, int i
       return h * half_rows + i;
     case Pair::kTrtllmW31:
       return trtllm_perm(2 * i + h);
-    case Pair::kGroupInterleave:
-      return (i / pair_g) * 2 * pair_g + h * pair_g + i % pair_g;
+    case Pair::kGroupInterleave: {
+      int q, rem;
+      group_split(i, pair_g, q, rem);
+      return q * 2 * pair_g + h * pair_g + rem;
+    }
     default:
       return -1;
   }
