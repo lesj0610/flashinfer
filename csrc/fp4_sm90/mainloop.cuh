@@ -207,6 +207,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
 #pragma unroll 1
   for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
     const TileInfo ti = tile_info<Cfg>(g, tile, m_tiles);
+    const ASfRows<Cfg> sf_rows = a_sf_rows<Cfg>(g.a, ti.m0, tid);
 #pragma unroll 1
     for (int kt = 0; kt < k_tiles; ++kt, ++it) {
       const int s = it % Cfg::kStages;
@@ -234,7 +235,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
         }
       }
       if (!a_tma) a_codes_cp_async<Cfg>(g.a, st, ti.e, ti.m0, kt, tid);
-      a_sf_load_stage<Cfg>(g.a, smode, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, tid);
+      a_sf_load_stage<Cfg>(g.a, smode, sf_rows, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, kt, tid);
       if (!b_bulk) b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
       ptx::cp_async_arrive_noinc(full);
       if (smode == ASfLoad::kBytes) ptx::mbar_arrive(full);

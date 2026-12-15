@@ -17,8 +17,9 @@
 //   fp4_sm90_gemm_smem_bytes<Cfg>()  dynamic shared memory of a configuration (callers drop the
 //                                    configurations above kSmemLimit)
 //   launch_fp4_sm90_gemm<Cfg>()      argument checks, A tensor maps, launch on `stream`
-// CTA: warp group 0 producer (setmaxnreg.dec 40), warp groups 1, 2 consumers (setmaxnreg.inc 232,
-// epilogue warp groups 0, 1). Tile t * m_tiles + m_tile, grid min(tiles, num_sms).
+// CTA: warp group 0 producer (setmaxnreg.dec 40; 56 for N <= 32), warp groups 1, 2 consumers
+// (setmaxnreg.inc 232; 200 for N <= 32, epilogue warp groups 0, 1). Tile t * m_tiles + m_tile,
+// grid min(tiles, num_sms).
 #pragma once
 
 #include <cuda.h>
@@ -132,6 +133,10 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
                   ValueError)
         << "SM90 FP4 GEMM: weight codes must be 8-byte aligned";
   }
+  // The producer keeps the row term of a scale offset in uint32 and reserves kNoRow for a row
+  // without data.
+  TVM_FFI_CHECK(a_sf_row_off_max(a, kF) < ASfRows<Cfg>::kNoRow, ValueError)
+      << "SM90 FP4 GEMM: the scale row offsets of one expert must stay below 4 GiB";
   if (a_sf_load(a, kF) == ASfLoad::kCp4) {
     TVM_FFI_CHECK((reinterpret_cast<uintptr_t>(a.sf) & 3) == 0 && a.sf_expert_stride % 4 == 0,
                   ValueError)

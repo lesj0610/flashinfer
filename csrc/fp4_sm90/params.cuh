@@ -445,8 +445,10 @@ struct Cfg {
   static constexpr int kM64PerWarpGroup = kCtaM / 128;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
-  static constexpr int kProducerRegs = 40;
-  static constexpr int kConsumerRegs = 232;
+  // Register split of the 168 x 384 launch allocation. Consumers of tiles with N <= 32 stay below
+  // 140 registers, so the producer gets 56; wider tiles keep 40 / 232.
+  static constexpr int kProducerRegs = kN <= 32 ? 56 : 40;
+  static constexpr int kConsumerRegs = kN <= 32 ? 200 : 232;
 
   static_assert(kCtaM == 128 || kCtaM == 256, "CTA_M must be 128 or 256");
   static_assert(kN >= 8 && kN <= 256 && (kN & (kN - 1)) == 0,
@@ -457,7 +459,8 @@ struct Cfg {
                 "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
                 "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
                 "again)");
-  static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 65536, "register file");
+  static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 && kConsumerRegs >= 168,
+                "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
 
 }  // namespace fp4_sm90
