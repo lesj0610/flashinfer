@@ -16,7 +16,8 @@
 // SM90 FP4 GEMM kernel (warp-specialized, persistent) and its host entry points:
 //   fp4_sm90_gemm_smem_bytes<Cfg>()  dynamic shared memory of a configuration (callers drop the
 //                                    configurations above kSmemLimit)
-//   launch_fp4_sm90_gemm<Cfg>()      argument checks, A tensor maps, launch on `stream`
+//   launch_fp4_sm90_gemm<Cfg>()      argument checks, A tensor maps, launch on `stream` (WideCfg
+//                                    when the scale row terms exceed the 32-bit unit table)
 // CTA: warp group 0 producer (setmaxnreg.dec 40; 56 for N <= 32), warp groups 1, 2 consumers
 // (setmaxnreg.inc 232; 200 for N <= 32, epilogue warp groups 0, 1). Tile t * m_tiles + m_tile,
 // grid min(tiles, num_sms).
@@ -133,10 +134,6 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
                   ValueError)
         << "SM90 FP4 GEMM: weight codes must be 8-byte aligned";
   }
-  // The producer keeps the row term of a scale offset in uint32 and reserves kNoRow for a row
-  // without data.
-  TVM_FFI_CHECK(a_sf_row_off_max(a, kF) < ASfRows<Cfg>::kNoRow, ValueError)
-      << "SM90 FP4 GEMM: the scale row offsets of one expert must stay below 4 GiB";
   if (a_sf_load(a, kF) == ASfLoad::kCp4) {
     TVM_FFI_CHECK((reinterpret_cast<uintptr_t>(a.sf) & 3) == 0 && a.sf_expert_stride % 4 == 0,
                   ValueError)
@@ -190,6 +187,13 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   constexpr size_t kSmem = fp4_sm90_gemm_smem_bytes<Cfg>();
   static_assert(kSmem <= size_t(kSmemLimit), "configuration exceeds the shared memory limit");
   check_fp4_sm90_gemm_args<Cfg>(args);
+  if constexpr (!Cfg::kWide) {
+    // After the argument checks: the scale row terms are only derived from a validated geometry.
+    if (a_sf_wide(args.a, Cfg::kAFmt)) {
+      launch_fp4_sm90_gemm<WideCfg<Cfg>>(args, num_sms, stream);
+      return;
+    }
+  }
   const int m_tiles = (args.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int64_t tiles = int64_t(m_tiles) * args.sched.max_tiles;
   if (tiles == 0) return;

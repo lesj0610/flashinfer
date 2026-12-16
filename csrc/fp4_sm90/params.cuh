@@ -418,6 +418,8 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 
 // CROSS_N_: GEMM1 writes GEMM2's B tiles of another n (CrossN); a separate instance, so that a
 // call whose GEMMs share n runs the kernels without it.
+// WIDE_: the weight scale row terms do not fit the 32-bit unit table (a_sf_wide); their own
+// instance again (WideCfg), chosen by the launch, so that no other kernel carries the wide decode.
 // RAW_: the raw-code path (NVFP4 weights x NVFP4 activations). The wgmma operands are the FP4 codes
 // embedded into FP16 as they are (E2M1 * 2^-14, no scale applied, F16_ true); every k16 step is an
 // independent partial P (scale-d 0) that the FP32 accumulators take as acc += P * sw * sa, with sw
@@ -426,7 +428,7 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 // e4m3 wgmma m64nNk32 on codes embedded as they are (E2M1 * 2^-6, MXFP8 activation bytes
 // unchanged), every k32 step an independent partial P, acc += P * 2^(e_w + e_a + c - 254).
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
-          bool CROSS_N_ = false, bool RAW_ = false>
+          bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false>
 struct Cfg {
   static constexpr int kCtaM = CTA_M_;
   static constexpr int kN = N_;
@@ -437,6 +439,7 @@ struct Cfg {
   static constexpr APath kAPath = AP_;
   static constexpr bool kCrossN = CROSS_N_;
   static constexpr bool kRaw = RAW_;
+  static constexpr bool kWide = WIDE_;
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
   static constexpr int kTileK = 128;  // 8 x k16 per stage
@@ -462,6 +465,10 @@ struct Cfg {
   static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 && kConsumerRegs >= 168,
                 "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
+
+template <class C>
+using WideCfg = Cfg<C::kCtaM, C::kN, C::kStages, C::kAFmt, C::kF16, C::kEpi, C::kAPath, C::kCrossN,
+                    C::kRaw, true>;
 
 }  // namespace fp4_sm90
 }  // namespace flashinfer

@@ -180,8 +180,10 @@ __device__ __forceinline__ void producer_restage(const GemmArgs& g, uint32_t sme
   ptx::mbar_arrive(bars.full2 + 8u * s);
 }
 
-// kATma: the A codes arrive by TMA (otherwise producer cp.async). A template argument because a
-// runtime flag stays live across the k loop in the 40-register producer and spills.
+// kATma: the A codes arrive by TMA (otherwise producer cp.async). Cfg::kWide: the scale row terms
+// do not fit the 32-bit unit table (a_sf_wide); that is a property of the instance, so that the
+// other instances carry no wide code and the 40-register producer keeps no flag live across the k
+// loop.
 template <class Cfg, bool kATma>
 __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUtensorMap* map0,
                                                    const CUtensorMap* map1, uint32_t smem,
@@ -190,6 +192,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
   constexpr bool kGated = epi_gated(Cfg::kEpi);
   const ACodeLoad cmode = a_code_load(g.a, Cfg::kAFmt, kGated);
   const ASfLoad smode = a_sf_load(g.a, Cfg::kAFmt);
+  constexpr bool kWide = Cfg::kWide;
   constexpr bool a_tma = kATma;
   const bool a_halves = cmode == ACodeLoad::kTmaHalves;
   const bool b_bulk = g.b.tiled != 0;
@@ -207,7 +210,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
 #pragma unroll 1
   for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
     const TileInfo ti = tile_info<Cfg>(g, tile, m_tiles);
-    const ASfRows<Cfg> sf_rows = a_sf_rows<Cfg>(g.a, ti.m0, tid);
+    const ASfRows<Cfg> sf_rows = a_sf_rows<Cfg, kWide>(g.a, smode, ti.m0, tid);
 #pragma unroll 1
     for (int kt = 0; kt < k_tiles; ++kt, ++it) {
       const int s = it % Cfg::kStages;
@@ -235,7 +238,8 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
         }
       }
       if (!a_tma) a_codes_cp_async<Cfg>(g.a, st, ti.e, ti.m0, kt, tid);
-      a_sf_load_stage<Cfg>(g.a, smode, sf_rows, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, kt, tid);
+      a_sf_load_stage<Cfg, kWide>(g.a, smode, sf_rows, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, kt,
+                                  tid);
       if (!b_bulk) b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
       ptx::cp_async_arrive_noinc(full);
       if (smode == ASfLoad::kBytes) ptx::mbar_arrive(full);

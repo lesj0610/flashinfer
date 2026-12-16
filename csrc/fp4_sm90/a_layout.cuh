@@ -200,6 +200,9 @@ enum class ASfLoad : uint8_t {
   kBytes = 1,  // linear SF with a pitch not a multiple of 4: byte loads + st.shared + arrive
 };
 
+// A table entry (ASfRows) that stands for no row.
+constexpr uint32_t kSfNoRow = 0xFFFFFFFFu;
+
 FP4_SM90_HD ACodeLoad a_code_load(const ASrc& a, AFmt f, bool gated) {
   const int64_t rb = a.k_phys / 2;
   const bool aligned = rb % 16 == 0 && (reinterpret_cast<uintptr_t>(a.codes) & 15) == 0 &&
@@ -217,6 +220,14 @@ FP4_SM90_HD ASfLoad a_sf_load(const ASrc& a, AFmt f) {
     return ASfLoad::kBytes;
   }
   return ASfLoad::kCp4;
+}
+
+// kCp4 scales whose row terms, in 4-byte units, do not fit the 32-bit table below kSfNoRow (row
+// terms of 16 GiB and more): the table keeps the physical row and the producer forms the row term
+// with the 64-bit a_sf_row_off per stage. Narrower scales keep the unit table, whose entry is
+// exact because every unit is at most the largest row term / 4.
+FP4_SM90_HD bool a_sf_wide(const ASrc& a, AFmt f) {
+  return a_sf_load(a, f) == ASfLoad::kCp4 && (a_sf_row_off_max(a, f) >> 2) >= int64_t(kSfNoRow);
 }
 
 FP4_SM90_HD bool a_code_load_is_tma(ACodeLoad m) {
@@ -294,10 +305,39 @@ __device__ __forceinline__ void a_codes_cp_async(const ASrc& a, uint32_t dst, in
 }
 
 // Row terms of the scale offsets of the items a producer thread loads (item tid + 128 * u of the
-// CTA_M * kWords words of a stage), kNoRow for a row without data. They depend on the tile only, so
-// the producer builds them once per tile. uint32 holds them (check_fp4_sm90_gemm_args keeps
-// the row offsets below 4 GiB) and zero-extends for free; an int64 table, or an int32 one that has
-// to be sign extended, takes twice the registers of the 40-register producer.
+// CTA_M * kWords words of a stage), kSfNoRow for a row without data. They depend on the tile only,
+// so the producer builds them once per tile. A 32-bit entry zero-extends for free; an int64 table,
+// or an int32 one that has to be sign extended, takes twice the registers of the 40-register
+// producer. The entry is the row term in the unit of the load mode:
+//   kCp4         row term / 4 bytes (every row term of the 128x4 layout and of a linear layout
+//                with 4-byte aligned rows is a multiple of 4), widened by a shift that folds into
+//                the address add. a_sf_wide() is false: the largest unit is below kSfNoRow,
+//   kCp4 + kWide the physical row p (p < 2^31); the stage forms the 64-bit row term from it,
+//   kBytes       the physical row p, whose row term the byte loop forms per load.
+// The kCp4 unit is a_sf_row_off(p) / 4 written in 32-bit terms (an int64 shift would keep the
+// 64-bit multiply a uint32 truncation lets the compiler narrow): exact while the row term stays
+// below kSfNoRow units, which a_sf_wide() decides.
+FP4_SM90_HD uint32_t a_sf_row_unit4(const ASrc& a, AFmt f, int p) {
+  const uint32_t up = uint32_t(p);
+  if (afmt_sf128x4(f)) {
+    return (up / 128u) * (uint32_t((a_sf_cols(a, f) + 3) / 4) * 128u) + (up % 32u) * 4u +
+           (up % 128u) / 32u;
+  }
+  return up * uint32_t(a_sf_cols(a, f) / 4);  // linear [N, K / 16], pitch a multiple of 4
+}
+
+template <bool kWide>
+FP4_SM90_HD uint32_t a_sf_row_unit(const ASrc& a, AFmt f, ASfLoad mode, int p) {
+  return mode == ASfLoad::kCp4 && !kWide ? a_sf_row_unit4(a, f, p) : uint32_t(p);
+}
+
+FP4_SM90_HD uint64_t a_sf_row_term_cp4(uint32_t unit) { return uint64_t(unit) << 2; }
+
+// Row term of a table entry that holds the physical row.
+FP4_SM90_HD uint64_t a_sf_row_term_phys(const ASrc& a, AFmt f, uint32_t unit) {
+  return uint64_t(a_sf_row_off(a, f, int(unit)));
+}
+
 template <class Cfg>
 struct ASfRows {
   static constexpr int kWords =
@@ -305,12 +345,12 @@ struct ASfRows {
   static constexpr int kItems = Cfg::kCtaM * kWords;
   static constexpr int kTrips = (kItems + 127) / 128;
   static_assert(128 % kWords == 0, "a thread keeps one word column over its items");
-  static constexpr uint32_t kNoRow = 0xFFFFFFFFu;
+  static constexpr uint32_t kNoRow = kSfNoRow;
   uint32_t off[kTrips];
 };
 
-template <class Cfg>
-__device__ __forceinline__ ASfRows<Cfg> a_sf_rows(const ASrc& a, int m0, int tid) {
+template <class Cfg, bool kWide>
+__device__ __forceinline__ ASfRows<Cfg> a_sf_rows(const ASrc& a, ASfLoad mode, int m0, int tid) {
   using R = ASfRows<Cfg>;
   constexpr bool kGated = epi_gated(Cfg::kEpi);
   R t;
@@ -318,14 +358,14 @@ __device__ __forceinline__ ASfRows<Cfg> a_sf_rows(const ASrc& a, int m0, int tid
   for (int u = 0; u < R::kTrips; ++u) {
     const int it = tid + 128 * u;
     const int p = it < R::kItems ? a_phys_row(a, Cfg::kAFmt, kGated, m0 + it / R::kWords) : -1;
-    t.off[u] = p >= 0 ? uint32_t(a_sf_row_off(a, Cfg::kAFmt, p)) : R::kNoRow;
+    t.off[u] = p >= 0 ? a_sf_row_unit<kWide>(a, Cfg::kAFmt, mode, p) : R::kNoRow;
   }
   return t;
 }
 
 // Scales of the stage in kernel-row order. kBytes mode returns after
 // its st.shared; the caller then arrives on the stage barrier.
-template <class Cfg>
+template <class Cfg, bool kWide>
 __device__ __forceinline__ void a_sf_load_stage(const ASrc& a, ASfLoad mode,
                                                 const ASfRows<Cfg>& rows, uint32_t dst, int e,
                                                 int kt, int tid) {
@@ -337,7 +377,7 @@ __device__ __forceinline__ void a_sf_load_stage(const ASrc& a, ASfLoad mode,
   int nv = a_sf_cols_valid(a, kF) - c0;
   nv = nv < 0 ? 0 : (nv > 4 ? 4 : nv);
   const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride;
-  const int64_t col = a_sf_col_off(kF, c0);
+  const uint8_t* base_col = base + a_sf_col_off(kF, c0);
   // Item tid + 128 * u: row (tid / kWords) + (128 / kWords) * u, word column j.
   const uint32_t d0 = dst + uint32_t(8 * (tid / R::kWords) + 4 * j);
 #pragma unroll
@@ -347,11 +387,16 @@ __device__ __forceinline__ void a_sf_load_stage(const ASrc& a, ASfLoad mode,
     const int n = off != R::kNoRow ? nv : 0;
     const uint32_t d = d0 + uint32_t(u * (1024 / R::kWords));
     if (mode == ASfLoad::kCp4) {
-      ptx::cp_async_4(d, n > 0 ? base + uint64_t(off) + col : a.sf, uint32_t(n));
+      ptx::cp_async_4(
+          d,
+          n > 0 ? base_col + (kWide ? a_sf_row_term_phys(a, kF, off) : a_sf_row_term_cp4(off))
+                : a.sf,
+          uint32_t(n));
     } else {
       uint32_t word = 0;
       for (int b = 0; b < n; ++b) {
-        word |= uint32_t(__ldg(base + uint64_t(off) + a_sf_col_off(kF, c0 + b))) << (8 * b);
+        word |= uint32_t(__ldg(base + a_sf_row_term_phys(a, kF, off) + a_sf_col_off(kF, c0 + b)))
+                << (8 * b);
       }
       ptx::sts32(d, word);
     }
