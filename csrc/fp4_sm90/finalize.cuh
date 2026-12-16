@@ -94,10 +94,13 @@ __device__ __forceinline__ float add_bf16(float a, float b) {
 }
 #endif
 
-// The slots of a token are read kSlots at a time: the chunk's src_permuted entries and weights are
+// finalize_kernel reads the routed slots of a token either one at a time (S = 1) or kSlots at a
+// time (S = kSlots). Read one at a time, each slot waits for two dependent global loads (row index,
+// then row) before the next one starts, which is what a call with fewer blocks than one resident
+// wave sees as latency. Read kSlots at a time, the chunk's src_permuted entries and weights are
 // requested together, then every routed row of the chunk, and only then are the slots summed in
-// order. Read one slot at a time, each slot waits for two dependent global loads (row index, then
-// row) before the next one starts. The summation order and arithmetic are unchanged.
+// order; that costs registers (fewer resident blocks) and pays off only while the grid fits in one
+// wave. The summation order and arithmetic are the same for both.
 constexpr int kSlots = 8;
 
 // A row segment of V values as loaded: 16 bytes for 2-byte types, two float4 for FP32.
@@ -123,7 +126,7 @@ struct Seg8<float> {
   }
 };
 
-template <class YT, class WT, class OT, int V>
+template <class YT, class WT, class OT, int V, int S>
 __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
   const YT* y = static_cast<const YT*>(a.y);
   const WT* w = static_cast<const WT*>(a.topk_weights);
@@ -139,37 +142,18 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
 #pragma unroll
     for (int v = 0; v < V; ++v) acc[v] = 0.f;
     bool routed = false;
-    for (int k0 = 0; k0 < a.top_k; k0 += kSlots) {
-      int row[kSlots];
-      float wk[kSlots];
-#pragma unroll
-      for (int j = 0; j < kSlots; ++j) {
-        const bool in = k0 + j < a.top_k;
-        row[j] = in ? a.src_permuted[slot0 + k0 + j] : -1;
-        wk[j] = in && w != nullptr ? ld1(w + slot0 + k0 + j) : 1.f;
-      }
-      Seg seg[kSlots];
-#pragma unroll
-      for (int j = 0; j < kSlots; ++j) {
-        if (row[j] >= 0) {
-          const YT* src = y + static_cast<int64_t>(row[j]) * a.y_ld + c0;
-          if constexpr (V == 8) {
-            seg[j].load(src);
-          } else {
-            seg[j] = *src;
-          }
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < kSlots; ++j) {
-        if (row[j] < 0) continue;
+    if constexpr (S == 1) {
+      for (int k = 0; k < a.top_k; ++k) {
+        const int row = a.src_permuted[slot0 + k];
+        if (row < 0) continue;
         routed = true;
-        const int k = k0 + j;
+        const float wk = w != nullptr ? ld1(w + slot0 + k) : 1.f;
+        const YT* src = y + static_cast<int64_t>(row) * a.y_ld + c0;
         float f[V];
         if constexpr (V == 8) {
-          seg[j].get(f);
+          ld8(src, f);
         } else {
-          f[0] = ld1(&seg[j]);
+          f[0] = ld1(src);
         }
 #if defined(FP4_SM90_W4A16)
         if (a.fused) {
@@ -178,13 +162,60 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
           continue;
         }
 #pragma unroll
-        for (int v = 0; v < V; ++v)
-          acc[v] = k == 0 ? mul_rn(f[v], wk[j]) : fma_rn(f[v], wk[j], acc[v]);
+        for (int v = 0; v < V; ++v) acc[v] = k == 0 ? mul_rn(f[v], wk) : fma_rn(f[v], wk, acc[v]);
 #else
-        (void)k;
 #pragma unroll
-        for (int v = 0; v < V; ++v) acc[v] = fmaf(wk[j], f[v], acc[v]);
+        for (int v = 0; v < V; ++v) acc[v] = fmaf(wk, f[v], acc[v]);
 #endif
+      }
+    } else {
+      for (int k0 = 0; k0 < a.top_k; k0 += S) {
+        int row[S];
+        float wk[S];
+#pragma unroll
+        for (int j = 0; j < S; ++j) {
+          const bool in = k0 + j < a.top_k;
+          row[j] = in ? a.src_permuted[slot0 + k0 + j] : -1;
+          wk[j] = in && w != nullptr ? ld1(w + slot0 + k0 + j) : 1.f;
+        }
+        Seg seg[S];
+#pragma unroll
+        for (int j = 0; j < S; ++j) {
+          if (row[j] >= 0) {
+            const YT* src = y + static_cast<int64_t>(row[j]) * a.y_ld + c0;
+            if constexpr (V == 8) {
+              seg[j].load(src);
+            } else {
+              seg[j] = *src;
+            }
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < S; ++j) {
+          if (row[j] < 0) continue;
+          routed = true;
+          const int k = k0 + j;
+          float f[V];
+          if constexpr (V == 8) {
+            seg[j].get(f);
+          } else {
+            f[0] = ld1(&seg[j]);
+          }
+#if defined(FP4_SM90_W4A16)
+          if (a.fused) {
+#pragma unroll
+            for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);
+            continue;
+          }
+#pragma unroll
+          for (int v = 0; v < V; ++v)
+            acc[v] = k == 0 ? mul_rn(f[v], wk[j]) : fma_rn(f[v], wk[j], acc[v]);
+#else
+          (void)k;
+#pragma unroll
+          for (int v = 0; v < V; ++v) acc[v] = fmaf(wk[j], f[v], acc[v]);
+#endif
+        }
       }
     }
     if (!routed && a.keep_unrouted) continue;
@@ -197,15 +228,45 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
   }
 }
 
+// Blocks one wave of the chunked kernel holds on the current device, cached per thread.
+template <class YT, class WT, class OT, int V>
+int one_wave_blocks() {
+  thread_local int cached_dev = -1, cached_blocks = 0;
+  int dev = 0;
+  FLASHINFER_CHECK(cudaGetDevice(&dev) == cudaSuccess, "finalize: cudaGetDevice failed");
+  if (dev != cached_dev) {
+    int sms = 0, per_sm = 0;
+    FLASHINFER_CHECK(
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess,
+        "finalize: SM count query failed");
+    FLASHINFER_CHECK(
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_sm, finalize_kernel<YT, WT, OT, V, kSlots>, kThreads, 0) == cudaSuccess,
+        "finalize: occupancy query failed");
+    cached_dev = dev;
+    cached_blocks = sms * per_sm;
+  }
+  return cached_blocks;
+}
+
 template <class YT, class WT, class OT>
 void launch_v(const FinalizeArgs& a, bool vec, cudaStream_t stream) {
   const int v = vec ? 8 : 1;
   const int64_t total = static_cast<int64_t>(a.tokens) * ((a.hidden + v - 1) / v);
   const int grid = static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 1 << 20));
-  if (vec)
-    finalize_kernel<YT, WT, OT, 8><<<grid, kThreads, 0, stream>>>(a);
-  else
-    finalize_kernel<YT, WT, OT, 1><<<grid, kThreads, 0, stream>>>(a);
+  // A grid that fits in one wave has no other blocks to hide the dependent loads of a slot behind,
+  // so it reads the slots of a token in chunks; a larger grid keeps the registers for residency.
+  if (vec) {
+    if (grid <= one_wave_blocks<YT, WT, OT, 8>())
+      finalize_kernel<YT, WT, OT, 8, kSlots><<<grid, kThreads, 0, stream>>>(a);
+    else
+      finalize_kernel<YT, WT, OT, 8, 1><<<grid, kThreads, 0, stream>>>(a);
+  } else {
+    if (grid <= one_wave_blocks<YT, WT, OT, 1>())
+      finalize_kernel<YT, WT, OT, 1, kSlots><<<grid, kThreads, 0, stream>>>(a);
+    else
+      finalize_kernel<YT, WT, OT, 1, 1><<<grid, kThreads, 0, stream>>>(a);
+  }
 }
 
 template <class YT, class WT>
