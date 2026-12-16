@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 #include "flashinfer/exception.h"
 #include "params.cuh"
@@ -93,6 +94,35 @@ __device__ __forceinline__ float add_bf16(float a, float b) {
 }
 #endif
 
+// The slots of a token are read kSlots at a time: the chunk's src_permuted entries and weights are
+// requested together, then every routed row of the chunk, and only then are the slots summed in
+// order. Read one slot at a time, each slot waits for two dependent global loads (row index, then
+// row) before the next one starts. The summation order and arithmetic are unchanged.
+constexpr int kSlots = 8;
+
+// A row segment of V values as loaded: 16 bytes for 2-byte types, two float4 for FP32.
+template <class T>
+struct Seg8 {
+  uint4 w;
+  __device__ __forceinline__ void load(const T* p) { w = *reinterpret_cast<const uint4*>(p); }
+  __device__ __forceinline__ void get(float (&f)[8]) const {
+    const T* e = reinterpret_cast<const T*>(&w);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) f[i] = ld1(e + i);
+  }
+};
+template <>
+struct Seg8<float> {
+  float4 a, b;
+  __device__ __forceinline__ void load(const float* p) {
+    a = reinterpret_cast<const float4*>(p)[0];
+    b = reinterpret_cast<const float4*>(p)[1];
+  }
+  __device__ __forceinline__ void get(float (&f)[8]) const {
+    f[0] = a.x, f[1] = a.y, f[2] = a.z, f[3] = a.w, f[4] = b.x, f[5] = b.y, f[6] = b.z, f[7] = b.w;
+  }
+};
+
 template <class YT, class WT, class OT, int V>
 __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
   const YT* y = static_cast<const YT*>(a.y);
@@ -100,6 +130,7 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
   OT* out = static_cast<OT*>(a.out);
   const int hv = (a.hidden + V - 1) / V;
   const int64_t total = static_cast<int64_t>(a.tokens) * hv;
+  using Seg = std::conditional_t<V == 8, Seg8<YT>, YT>;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; i < total;
        i += static_cast<int64_t>(gridDim.x) * kThreads) {
     const int t = static_cast<int>(i / hv), c0 = static_cast<int>(i % hv) * V;
@@ -108,30 +139,53 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
 #pragma unroll
     for (int v = 0; v < V; ++v) acc[v] = 0.f;
     bool routed = false;
-    for (int k = 0; k < a.top_k; ++k) {
-      const int row = a.src_permuted[slot0 + k];
-      if (row < 0) continue;
-      routed = true;
-      const float wk = w != nullptr ? ld1(w + slot0 + k) : 1.f;
-      const YT* src = y + static_cast<int64_t>(row) * a.y_ld + c0;
-      float f[V];
-      if constexpr (V == 8) {
-        ld8(src, f);
-      } else {
-        f[0] = ld1(src);
+    for (int k0 = 0; k0 < a.top_k; k0 += kSlots) {
+      int row[kSlots];
+      float wk[kSlots];
+#pragma unroll
+      for (int j = 0; j < kSlots; ++j) {
+        const bool in = k0 + j < a.top_k;
+        row[j] = in ? a.src_permuted[slot0 + k0 + j] : -1;
+        wk[j] = in && w != nullptr ? ld1(w + slot0 + k0 + j) : 1.f;
       }
+      Seg seg[kSlots];
+#pragma unroll
+      for (int j = 0; j < kSlots; ++j) {
+        if (row[j] >= 0) {
+          const YT* src = y + static_cast<int64_t>(row[j]) * a.y_ld + c0;
+          if constexpr (V == 8) {
+            seg[j].load(src);
+          } else {
+            seg[j] = *src;
+          }
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < kSlots; ++j) {
+        if (row[j] < 0) continue;
+        routed = true;
+        const int k = k0 + j;
+        float f[V];
+        if constexpr (V == 8) {
+          seg[j].get(f);
+        } else {
+          f[0] = ld1(&seg[j]);
+        }
 #if defined(FP4_SM90_W4A16)
-      if (a.fused) {
+        if (a.fused) {
 #pragma unroll
-        for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);
-        continue;
-      }
+          for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);
+          continue;
+        }
 #pragma unroll
-      for (int v = 0; v < V; ++v) acc[v] = k == 0 ? mul_rn(f[v], wk) : fma_rn(f[v], wk, acc[v]);
+        for (int v = 0; v < V; ++v)
+          acc[v] = k == 0 ? mul_rn(f[v], wk[j]) : fma_rn(f[v], wk[j], acc[v]);
 #else
+        (void)k;
 #pragma unroll
-      for (int v = 0; v < V; ++v) acc[v] = fmaf(wk, f[v], acc[v]);
+        for (int v = 0; v < V; ++v) acc[v] = fmaf(wk[j], f[v], acc[v]);
 #endif
+      }
     }
     if (!routed && a.keep_unrouted) continue;
     OT* dst = out + static_cast<int64_t>(t) * a.out_ld + c0;
