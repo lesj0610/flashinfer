@@ -4035,11 +4035,13 @@ static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorV
   };
   // R64 tiles walk the N chunks fastest, so each of the max_blocks row tiles streams all of w from
   // DRAM once the weights exceed L2: N slices of at most L2 / 2 bytes, one launch each (every row
-  // tile, a slice of the chunks), keep a slice resident across the row tiles
+  // tile, a slice of the chunks), keep a slice resident across the row tiles. Only where the grid's
+  // tiles are the kernel's (exact_blocks): the row paths' meta[0] may be far below max_blocks
+  // (a masked bmm), and each slice would then launch a grid of early-exiting CTAs
   int nslice = 1;
   const int64_t n_chunks = n_pad / kTileN;
-  if (rt == 64 && base == 1 && !grouped && !mx && !shuffled && groups == 1 && N == n_pad &&
-      Nout == N && max_blocks >= kSliceMinTiles) {
+  if (exact_blocks && rt == 64 && base == 1 && !grouped && !mx && !shuffled && groups == 1 &&
+      N == n_pad && Nout == N && max_blocks >= kSliceMinTiles) {
     // a failed or empty device query leaves the whole launch
     int l2 = 0, sms = 0;
     const bool queried = cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize,
