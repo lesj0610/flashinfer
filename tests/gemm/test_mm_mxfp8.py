@@ -363,6 +363,24 @@ def test_mm_mxfp8_small_m(m, n, k, backend):
     )
 
 
+def test_mm_mxfp8_sm8x_8x4_a_takes_128x4_b():
+    # On SM8x the 8x4 layout is A's only: B's swizzled scales stay 128x4,
+    # whose length differs from an 8x4 one once N is not a multiple of 128.
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("SM8x reads B's scales as 128x4 under an 8x4 A")
+    _run_mm_mxfp8(
+        4,
+        136,
+        256,
+        torch.bfloat16,
+        torch.bfloat16,
+        "cute-dsl",
+        auto_tuning=False,
+        provide_out=True,
+        use_8x4_sf_layout_for_a=True,
+    )
+
+
 @pytest.mark.parametrize(
     "m,k",
     [
@@ -828,6 +846,8 @@ def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
 def test_mm_mxfp8_cute_dsl_stale_split_k_tactic_falls_back():
     """A low-M cached tactic must not fail when reused for a larger M."""
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
 
     m, n, k = 64, 256, 2048
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -872,6 +892,8 @@ def test_mm_mxfp8_cute_dsl_stale_narrow_tile_tactic_falls_back(m, tile_n):
     a larger runtime M used to fault with cudaErrorMisalignedAddress.
     """
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
 
     n, k = 256, 2048
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -1298,6 +1320,8 @@ def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
 @pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
 def test_mm_mxfp8_sm_budget_shrinks_grid(backend):
     _skip_if_unsupported(backend)
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     m, n, k, budget = 4096, 3072, 3072, 8
     a, b, a_scale, b_scale = _prepare_mxfp8_tensors(
         torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
