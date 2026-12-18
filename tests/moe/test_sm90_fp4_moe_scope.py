@@ -232,6 +232,21 @@ class TestCuteDslW4A4Checks:
             self._call(**{name: 1.0})
 
 
+class TestCutlassNumActiveTokens:
+    """``cutlass_fp4_sm90_moe`` routes and finalizes every row, so a device token count is
+    rejected up front (CPU tensors: the check precedes every other argument)."""
+
+    def test_rejected(self):
+        a = {"num_active_tokens": torch.ones(1, dtype=torch.int32)}
+        with pytest.raises(NotImplementedError, match="num_active_tokens"):
+            driver.cutlass_fp4_sm90_moe(a, None)
+
+    def test_none_is_not_rejected(self):
+        # Without a count the call proceeds to the next argument check (the missing key).
+        with pytest.raises(KeyError, match="quant_scales"):
+            driver.cutlass_fp4_sm90_moe({"num_active_tokens": None}, None)
+
+
 _INTER, _EXPERTS = 256, 8
 _LOG2E = 1.4426950408889634
 

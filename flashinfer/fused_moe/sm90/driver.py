@@ -1454,6 +1454,10 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
     """``cutlass_fused_moe`` (its arguments ``a``, ``output`` allocated; unset optional ones at
     their defaults, ``tactic`` an SM90 tactic or -1, ``profile_ids`` SM100's two ids) on SM90
     with the resolved ``recipe``: NVFP4 x NVFP4 per tensor, BF16/FP16 or NVFP4 input."""
+    # The device token count limits the routed, computed and written rows; this path routes and
+    # finalizes every row of ``input``, so a count would be silently ignored. As SM8x FP4.
+    if a.get("num_active_tokens") is not None:
+        raise _not_on_sm90("CUTLASS FP4 MoE with num_active_tokens")
     qs, act = a["quant_scales"], ActivationType(a["activation_type"])
     # As SM100's argument conversion (quant_scales is an optional list of tensors), then its
     # runMoe: the cluster first, the quant scales' count, the activation global scales.
