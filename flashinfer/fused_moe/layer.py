@@ -152,7 +152,7 @@ from .backends.cudnn_frost.mxfp8_mxfp4.moe import CudnnFrostMxfp8Mxfp4MoeRunner
 from .backends.colonels.runner import ColonelsRunnerBF16, ColonelsRunnerFP8
 from .backends.frost_low_latency.runner import FrostLowLatencyRunner
 from .backends.specialized.runner import SpecializedMoERunner
-from .batch_invariant.runner import BatchInvariantMoeRunner
+from .batch_invariant.runner import BatchInvariantBf16Runner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
 from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
@@ -165,7 +165,7 @@ _RunnerT = Union[
     ColonelsRunnerFP8,
     SpecializedW4A16Runner,
     W4A16MxFp4LatentRunner,
-    BatchInvariantMoeRunner,
+    BatchInvariantBf16Runner,
     BatchInvariantFp8PerTensorRunner,
     FrostLowLatencyRunner,
     CakeStepFunRunner,
@@ -229,7 +229,7 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     ColonelsFp8BlockConfig: ColonelsRunnerFP8,
     SpecializedW4A16Config: SpecializedW4A16Runner,
     W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
-    BatchInvariantBf16Config: BatchInvariantMoeRunner,
+    BatchInvariantBf16Config: BatchInvariantBf16Runner,
     BatchInvariantW4A16Config: BatchInvariantW4A16Runner,
     FrostLowLatencyConfig: FrostLowLatencyRunner,
     CakeStepFunConfig: CakeStepFunRunner,
