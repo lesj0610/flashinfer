@@ -41,14 +41,17 @@ from flashinfer.fused_moe.core import (
 )
 from flashinfer.tllm_enums import ActivationType, RoutingInputMode, SfLayout
 from flashinfer.utils import get_compute_capability
+from tests.utils.test_helpers.sm90_operands import (
+    skip_if_sm90_cannot_build_fp4_operands,
+)
 
 _FP4_GLOBAL = 448.0 * 6.0
 _EPILOGUE_TILE_M = 128
 
 
 def _skip_unless_sm10x():
-    if get_compute_capability(torch.device("cuda"))[0] != 10:
-        pytest.skip("trtllm-gen NVFP4 MoE needs an SM10x GPU")
+    if get_compute_capability(torch.device("cuda"))[0] not in (9, 10):
+        pytest.skip("trtllm-gen NVFP4 MoE needs an SM90 or SM10x GPU")
 
 
 @functools.cache
@@ -73,6 +76,7 @@ def _domain_streams(device_index: int):
 
 def _quantize(x: torch.Tensor):
     """NVFP4 with linear block scales: ([rows, K/2] uint8, [rows, K/16] float8)."""
+    skip_if_sm90_cannot_build_fp4_operands(x.device)
     k = x.shape[-1]
     packed, scales = fp4_quantize(
         x.reshape(-1, k),

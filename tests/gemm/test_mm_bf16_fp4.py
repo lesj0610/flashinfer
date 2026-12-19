@@ -14,6 +14,9 @@ from flashinfer.gemm.gemm_bf16_fp4 import (
 )
 from flashinfer.utils import get_compute_capability
 from tests.utils.test_helpers.pdl import late_store
+from tests.utils.test_helpers.sm90_operands import (
+    skip_if_sm90_cannot_build_fp4_operands,
+)
 from tests.moe_ep.test_helpers.w4a16_reference import (
     assert_w4a16_bits,
     dense_w4a16_reference,
@@ -173,8 +176,9 @@ def _uses_exact_w4a16_reference(backend, device):
         if capability in ((10, 0), (10, 3), (10, 7)):
             # Every SM100-family tactic reduces the full K in one accumulator.
             return True
-        elif capability in ((11, 0), (12, 0), (12, 1)) or capability[0] == 8:
-            # These kernels can select split-K/GEMV and have separate layouts.
+        elif capability in ((11, 0), (12, 0), (12, 1)) or capability[0] in (8, 9):
+            # These kernels can select split-K/GEMV and have separate layouts; SM90's
+            # wgmma kernel accumulates in its own order.
             return False
         else:
             raise ValueError(f"Unsupported cute-dsl compute capability {capability}")
@@ -198,6 +202,7 @@ def _make_random_fp4_weights(
     ``b_fp4, b_sf = flashinfer.nvfp4_quantize(mat2, g_b, ...)`` and pairs
     that with ``alpha = 1 / g_b``.
     """
+    skip_if_sm90_cannot_build_fp4_operands(device)
     mat2 = torch.randn((n, k), device=device, dtype=torch.bfloat16)
     g_b = (448 * 6) / mat2.float().abs().nan_to_num().max()
     b_fp4, b_sf = flashinfer.nvfp4_quantize(
@@ -360,7 +365,7 @@ def test_cute_dsl_every_tactic_matches_reference(m, n, k):
     SM100-family full-K tactics use zero tolerance; SM12x retains its
     existing split-K/GEMV accuracy checks. Shapes include K and M tails."""
     _skip_if_backend_unavailable("cute-dsl")
-    if get_compute_capability(torch.device("cuda"))[0] == 8:
+    if get_compute_capability(torch.device("cuda"))[0] in (8, 9):
         pytest.skip("SM100 / SM12x CuTe DSL tactic runners")
     from flashinfer.gemm.gemm_bf16_fp4_cute_dsl import (
         _SM100_BF16_FP4_TACTICS,
@@ -722,7 +727,12 @@ def test_cute_dsl_prepare_uses_architecture_specific_layout():
 
     b_p, sf_p, _ = prepare_bf16_fp4_weights(b_fp4, b_sf, alpha, backend="cute-dsl")
     major, minor = get_compute_capability(device)
-    if major * 10 + minor in (100, 103, 107):
+    if major * 10 + minor in (
+        90,
+        100,
+        103,
+        107,
+    ):  # SM90: the SM10x format (D10 default)
         assert b_p.dtype == torch.uint8
         assert b_p.shape == b_fp4.shape
         assert sf_p.data_ptr() == b_sf.data_ptr()

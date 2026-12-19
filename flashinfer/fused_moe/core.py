@@ -1629,7 +1629,9 @@ def cutlass_fused_moe(
             - gemm2 weights block scales
             - gemm2 dequant scale
 
-        FP4 on SM8x runs on packed weights passed as the block scales, which hold the codes too, so
+        On SM90 NVFP4 x NVFP4 per-tensor 4over6 runs on these SM100 weights
+        (``flashinfer.fused_moe.sm90``). FP4 on SM8x runs on packed weights passed as the block
+        scales, which hold the codes too, so
         the weight tensors give only shapes. NVFP4's weights block scales are the packed weights of
         :func:`prepare_sm80_nvfp4_weights`; the input is BF16, quantized as it is routed, or NVFP4
         with ``input_sf``. Without the two activation global scales the activations stay BF16
@@ -2021,6 +2023,20 @@ def cutlass_fused_moe(
             output, output_shape, output_dtype, input.device, "output"
         )
 
+    if major == 9:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver); MXFP4 is not yet.
+        if is_nvfp4:
+            from .sm90.driver import cutlass_fp4_sm90_moe
+
+            return [cutlass_fp4_sm90_moe(locals(), resolve_nvfp4_4over6(nvfp4_4over6))]
+        if (
+            input.dtype == torch.float8_e4m3fn
+            and not use_packed_weights
+            and fc1_expert_weights.dtype == torch.int64
+        ):
+            raise NotImplementedError(
+                "cutlass_fused_moe MXFP4 is not implemented on SM90 yet."
+            )
     if major == 8:
         from .w4a16_moe_sm80 import _cutlass_fused_moe_sm80
 
@@ -7799,7 +7815,8 @@ def trtllm_fp4_block_scale_moe(
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
-    On SM8x NVFP4 runs on packed weights as in
+    SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
+    (``flashinfer.fused_moe.sm90``). On SM8x NVFP4 runs on packed weights as in
     :func:`trtllm_fp4_block_scale_routed_moe`, routed by the TRT-LLM routing kernels.
 
     Parameters
@@ -8104,7 +8121,10 @@ def trtllm_fp4_block_scale_moe(
         top_k,
         num_tokens=hidden_states.shape[0],
     )
-    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] in (
+        8,
+        9,
+    ):
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_sm80
 
         return _trtllm_fp4_block_scale_sm80(locals())
@@ -8217,7 +8237,8 @@ def trtllm_fp4_block_scale_routed_moe(
        ``PackedScoreIdx`` in ``include/flashinfer/trtllm/fused_moe/RoutingKernel.h``).
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
 
-    On SM8x NVFP4 runs on the packed weights of
+    SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
+    (``flashinfer.fused_moe.sm90``). On SM8x NVFP4 runs on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``gemm1_weights_scale`` and
     ``gemm2_weights_scale``; the weights are not read. ``hidden_states`` is NVFP4 as
     below, BF16 quantized as it is routed under an FP32 [1] ``hidden_states_scale`` (per
@@ -8482,7 +8503,10 @@ def trtllm_fp4_block_scale_routed_moe(
         routing_method_type,
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
-    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] in (
+        8,
+        9,
+    ):
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
         return _trtllm_fp4_block_scale_routed_sm80(locals())

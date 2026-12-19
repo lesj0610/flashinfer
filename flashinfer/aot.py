@@ -68,6 +68,7 @@ from .jit.fp4_quantization import (
     gen_fp4_quantization_sm120f_module,
     gen_fp4_quantization_sm121_module,
 )
+from .jit.fp4_dense_sm90 import FP4_DENSE_SM90_A_FMTS, gen_fp4_dense_sm90_module
 from .jit.fp4_kv_dequantization import gen_fp4_kv_dequantization_module
 from .jit.fp4_kv_quantization import gen_fp4_kv_quantization_module
 from .jit.blackwell_msa import (
@@ -119,6 +120,7 @@ from .jit.fused_moe import (
     gen_cutlass_fused_moe_sm100_module,
     gen_cutlass_fused_moe_sm103_module,
     gen_cutlass_fused_moe_sm120_module,
+    gen_fp4_moe_sm90_aot_modules,
     gen_trtllm_gen_fused_moe_sm100_module,
     gen_trtllm_gen_routing_module,
     gen_w4a16_moe_sm80_module,
@@ -1107,6 +1109,9 @@ def gen_all_modules(
             jit_specs.append(gen_w4a16_moe_sm80_module())
             jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
             jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
+        # SM90's TRT-LLM logits routing (flashinfer.fused_moe.sm90); needs CUDA 12.8's E8M0
+        if has_sm90 and get_cuda_version() >= Version("12.8"):
+            jit_specs.append(gen_trtllm_gen_routing_module())
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
@@ -1114,6 +1119,13 @@ def gen_all_modules(
             # Match the toolkit gate for the enabled stock block-scale op.
             if get_cuda_version() >= Version("12.8"):
                 jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
+                # wgmma FP4 MoE (flashinfer.fused_moe.sm90)
+                jit_specs.extend(gen_fp4_moe_sm90_aot_modules())
+                # wgmma FP4 dense GEMM (flashinfer.gemm.sm90_fp4_dense)
+                for a_fmt in FP4_DENSE_SM90_A_FMTS:
+                    for f16 in (False, True):
+                        if not (f16 and a_fmt.startswith("mxfp4")):
+                            jit_specs.append(gen_fp4_dense_sm90_module(f16, a_fmt))
             jit_specs.append(gen_fp4_quantization_sm90_module())
             # The generic module only: the device-specific prebuilt-D variants are
             # selected at JIT time and must not follow the build host's GPU.

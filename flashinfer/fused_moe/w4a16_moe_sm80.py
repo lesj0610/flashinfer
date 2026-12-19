@@ -35,7 +35,7 @@ from ..tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
     RoutingMethodType,
 )
-from ..utils import device_support_pdl
+from ..utils import device_support_pdl, get_compute_capability
 from dataclasses import dataclass, replace
 from typing import Any, List, Optional, Sequence, Tuple
 from .core import (
@@ -1011,10 +1011,13 @@ def _trtllm_fp4_block_scale_sm80(a):
             "routing_logits must be [num_tokens, num_experts], routing_bias BF16 or FP32 "
             "[num_experts]."
         )
+    # SM90 runs the SM100 tuples on the native weights (sm90.driver), with the ids.
+    sm90 = get_compute_capability(hidden_states.device)[0] == 9
     # The SM80 kernels look each slot's expert up as they route, unless the ids are replayed,
     # local to an EP rank (fewer local experts than routed) or returned unfinalized.
     gather = (
-        routing_replay_out is not None
+        sm90
+        or routing_replay_out is not None
         or local_expert_offset
         or local_num_experts != routing_logits.shape[1]
         or not do_finalize
@@ -1023,7 +1026,12 @@ def _trtllm_fp4_block_scale_sm80(a):
         routing_logits, routing_bias, routing_method_type, top_k, n_group, topk_group,
         routed_scaling_factor, norm_topk_prob, enable_pdl, _nfse, bool(gather),
     )  # fmt: skip
-    res = _trtllm_fp4_sm80_moe(a, ids, weights, *slot_experts)
+    if sm90:
+        from .sm90.driver import trtllm_fp4_sm90_moe
+
+        res = trtllm_fp4_sm90_moe(a, ids, weights)
+    else:
+        res = _trtllm_fp4_sm80_moe(a, ids, weights, *slot_experts)
     if routing_replay_out is not None:  # a call that runs
         routing_replay_out[: ids.shape[0]].copy_(ids[:, :top_k])
     return res
@@ -1055,13 +1063,21 @@ def _trtllm_fp4_block_scale_routed_sm80(a):
         shared = (shared + num_experts).to(ids.dtype).expand(ids.shape[0], -1)
         ids = torch.cat((ids, shared), 1)
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
+    if get_compute_capability(hidden_states.device)[0] == 9:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver).
+        from .sm90.driver import trtllm_fp4_sm90_moe
+
+        return trtllm_fp4_sm90_moe(a, ids, weights)
     return _trtllm_fp4_sm80_moe(a, ids, weights)
 
 
 def sm8x_cute_dsl_fused_moe_nvfp4(a):
-    """The SM80 body of ``cute_dsl_fused_moe`` (on SM8x)."""
+    """The SM80 body of ``cute_dsl_fused_moe`` (on SM8x), and SM90's entry to its driver."""
     from ..utils import check_shape_dtype_device
-    from .cute_dsl.fused_moe import _check_gemm2_input_scale
+    from .cute_dsl.fused_moe import (
+        _check_clamped_relu2_supported,
+        _check_gemm2_input_scale,
+    )
     from .cute_dsl.moe_utils import (
         normalize_cute_dsl_moe_activation_type,
         validate_cute_dsl_moe_clamped_relu2_config,
@@ -1102,7 +1118,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     # On SM8x the packed weights (prepare_sm80_nvfp4_weights; W4A8 prepare_sm80_mxfp4_weights,
     # global scales in the alphas) come in the weight-scale slots: the weights give only shapes.
     # localized_* only steer the SM100 kernels.
-    if swap_ab:  # SM100 and SM103 only, as SM100's check below
+    if swap_ab:  # SM90, SM100 and SM103 only, as SM100's check below
         from .prepare import _cute_dsl_gated_weight_group_size
 
         _cute_dsl_gated_weight_group_size(x.device, swap_ab)
@@ -1113,10 +1129,32 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
     w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
     w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
+    sm90 = get_compute_capability(x.device)[0] == 9
+    if sm90:  # SM90's W4A16 has SM100's ClampedRelu2 rejection, at SM100's place
+        _check_clamped_relu2_supported(activation, quant_mode, x.device)
     validate_pre_fc2_routing(
         routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab,
         per_token_scale=pt, localized_weights=localized_weights is not None,
     )  # fmt: skip
+    if sm90:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver).
+        from .sm90.driver import cute_dsl_fp4_sm90_moe
+
+        if quant_mode == "w4a16":  # its checks, in SM100's order, are the driver's
+            return cute_dsl_fp4_sm90_moe(a, activation, swap_ab)
+        shape = (x.shape[0], w2_weight.shape[1])
+        if moe_output is None:
+            moe_output = x.new_empty(shape, dtype=output_dtype)
+        else:
+            check_shape_dtype_device(
+                moe_output, shape, output_dtype, x.device, "moe_output"
+            )
+        if pt and nvfp4_4over6 is not _UNSET:  # as on SM100
+            recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+            _check_gemm2_input_scale(fc2_input_scale, recipe)
+        return cute_dsl_fp4_sm90_moe(
+            {**a, "moe_output": moe_output}, activation, swap_ab
+        )
     x16 = (torch.bfloat16, torch.float16)
     if quant_mode == "w4a16" and (x_sf is not None or fc2_input_scale is not None):
         raise ValueError(  # as on SM100

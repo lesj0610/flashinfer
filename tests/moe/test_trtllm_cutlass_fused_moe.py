@@ -44,6 +44,9 @@ from flashinfer import (
     mxfp4_dequantize_host,
 )
 from tests.quantization.test_helpers.utils_fp4 import nvfp4_global_encode_scale_te
+from tests.utils.test_helpers.sm90_operands import (
+    skip_if_sm90_cannot_build_fp4_operands,
+)
 
 from . import utils as moe_utils
 
@@ -73,6 +76,16 @@ FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 FP8_DTYPE = torch.float8_e4m3fn
 
 set_nvfp4_4over6_env = moe_utils.set_nvfp4_4over6_env
+
+
+def _skip_unless_sm90_runs(activation_type) -> None:
+    """On SM90, skip the NVFP4 tuples flashinfer.fused_moe.sm90 does not run yet."""
+    if torch.cuda.get_device_capability()[0] == 9 and not moe_utils.sm90_fp4_moe_runs(
+        "cutlass",
+        per_token=False,
+        activation_type=activation_type,
+    ):
+        pytest.skip("SM90 does not run this NVFP4 MoE tuple yet.")
 
 
 def make_situ_scales(num_experts):
@@ -1338,8 +1351,8 @@ def test_moe_fp8(
 # use_autotune=True is regression coverage for issue #4003 (NVFP4 autotune crash).
 @pytest.mark.parametrize("use_autotune", [False, True])
 @pytest.mark.skipif(
-    torch.cuda.get_device_capability()[0] not in [10, 11, 12],
-    reason="NVFP4 is only supported on SM100, SM110 and SM120/SM121",
+    torch.cuda.get_device_capability()[0] not in [9, 10, 11, 12],
+    reason="NVFP4 is only supported on SM90, SM100, SM110 and SM120/SM121",
 )
 @_CUTLASS_MOE_ARCH_SKIP
 def test_moe_nvfp4(
@@ -1355,6 +1368,7 @@ def test_moe_nvfp4(
     use_4over6,
     use_autotune,
 ):
+    _skip_unless_sm90_runs(activation_type)
     _run_moe_nvfp4(
         batch_size,
         hidden_size,
@@ -1388,6 +1402,7 @@ def _run_moe_nvfp4(
         pytest.skip(
             f"top_k ({top_k}) cannot be greater than num_experts ({num_experts})"
         )
+    skip_if_sm90_cannot_build_fp4_operands()
 
     torch.manual_seed(42)
     quant_blocksize = 16
@@ -1658,6 +1673,7 @@ def test_moe_nvfp4_pinned_4over6_requires_nvfp4():
 def _nvfp4_recipe_case(device):
     """Small NVFP4×NVFP4 call with unquantized BF16 input, so both CUTLASS
     activation quantizations (GEMM1 input and GEMM2 input) run in-kernel."""
+    skip_if_sm90_cannot_build_fp4_operands(device)
     torch.manual_seed(42)
     e, m, n, k = 8, 64, 512, 1024
     w1 = torch.randn((e, 2 * n, k), device=device, dtype=torch.bfloat16) / 10
@@ -1716,13 +1732,14 @@ def _nvfp4_recipe_case(device):
     ],
 )
 @pytest.mark.skipif(
-    torch.cuda.get_device_capability()[0] not in [10, 11, 12],
-    reason="NVFP4 is only supported on SM100, SM110 and SM120/SM121",
+    torch.cuda.get_device_capability()[0] not in [9, 10, 11, 12],
+    reason="NVFP4 is only supported on SM90, SM100, SM110 and SM120/SM121",
 )
 @_CUTLASS_MOE_ARCH_SKIP
 def test_moe_nvfp4_pinned_recipe_matches_env(recipe, use_4over6):
     """``nvfp4_4over6=`` selects, bit for bit, the quantizer the environment
     selects, and ``None`` ignores an environment that turns 4over6 on."""
+    _skip_unless_sm90_runs(ActivationType.Swiglu)
     device = torch.device("cuda:0")
     kwargs = _nvfp4_recipe_case(device)
 
@@ -4006,8 +4023,9 @@ def test_moe_mxfp8_mxfp8_unswizzled_input_sf(hidden_size):
 @pytest.mark.parametrize("use_4over6", [False, True])
 @pytest.mark.skipif(
     not is_sm100a_supported(torch.device("cuda"))
-    and not is_sm12x_supported(torch.device("cuda")),
-    reason="NVFP4 is only supported on SM100+",
+    and not is_sm12x_supported(torch.device("cuda"))
+    and torch.cuda.get_device_capability()[0] != 9,
+    reason="NVFP4 is only supported on SM90 and SM100+",
 )
 @_CUTLASS_MOE_ARCH_SKIP
 def test_moe_nvfp4_unaligned_hidden_size(
@@ -4028,10 +4046,12 @@ def test_moe_nvfp4_unaligned_hidden_size(
     pads the scale columns, inflating numel(). This caused weight_scale_vec_size
     to be computed incorrectly (e.g. 31 instead of 32). See issue #2847.
     """
+    _skip_unless_sm90_runs(activation_type)
     if top_k > num_experts:
         pytest.skip(
             f"top_k ({top_k}) cannot be greater than num_experts ({num_experts})"
         )
+    skip_if_sm90_cannot_build_fp4_operands()
 
     torch.manual_seed(42)
     quant_blocksize = 16
