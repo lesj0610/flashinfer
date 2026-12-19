@@ -75,6 +75,7 @@ from ..autotuner import (
     cake_auto_candidate_open,
     is_in_profile_measurement,
 )
+from ..autotuner.initializers import autotuner_initializer_empty
 from ..fused_moe.utils import (
     get_hybrid_num_tokens_buckets,
     map_to_hybrid_bucket_uncapped,
@@ -1034,6 +1035,20 @@ def _check_mm_bf16_problem_size(
             raise ValueError(
                 f"Output dtype mismatch. Expected {out_dtype}, got {out.dtype}."
             )
+        if not out.is_contiguous():
+            raise ValueError(
+                f"mm_bf16 with backend={backend!r} requires contiguous out."
+            )
+
+    if bias is not None and not bias.is_contiguous():
+        raise ValueError(f"mm_bf16 with backend={backend!r} requires contiguous bias.")
+
+    # A contiguous view can still start at a misaligned storage offset.
+    for name, tensor in (("a", a), ("b", b), ("out", out), ("bias", bias)):
+        if tensor is not None and tensor.data_ptr() % 16:
+            raise ValueError(
+                f"mm_bf16 with backend={backend!r} requires 16-byte aligned {name}."
+            )
 
     return True
 
@@ -1164,9 +1179,9 @@ def mm_bf16(
         Weight tensor, shape (k, n), bf16 in column-major layout.
 
     bias: Optional[torch.Tensor]
-        Optional bias tensor, shape (n,). Enabled for TGV, TinyGEMM, and
-        CuTeDSL backends; cuBLASLt supports bias with BF16 output. Defaults to
-        ``None``.
+        Optional bias tensor, shape (n,). Enabled for cuDNN, TGV, TinyGEMM,
+        and CuTeDSL backends; cuBLASLt supports bias with BF16 output.
+        Must be contiguous. Defaults to ``None``.
 
     pdl: Optional[bool]
         Whether to use Programmatic Dependent Launch. TGV, TinyGEMM, and
@@ -1185,7 +1200,8 @@ def mm_bf16(
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16, fp16, or fp32. FP16 and FP32 output are enabled
         for CUTLASS and cuDNN backends, FP32 output also for TGV; TinyGEMM and
-        CuTeDSL require bf16 output.
+        CuTeDSL require bf16 output. Must be contiguous, with no padding
+        between rows.
 
     out_dtype: torch.dtype
         Output dtype, bf16, fp16, or fp32. Enabled for CUTLASS, cuDNN, and cuBLASLt backends;
@@ -1195,6 +1211,7 @@ def mm_bf16(
 
     backend: Literal["cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cutile", "cute-dsl", "cake", "auto"]
         The backend to use for the operation. Defaults to ``"cudnn"``.
+        All backends require 16-byte aligned tensor addresses.
         ``"cudnn"`` uses the cuDNN backend.
         ``"cutlass"`` uses the CUTLASS backend.
         ``"tgv"`` uses the TGV backend.
@@ -6958,12 +6975,18 @@ def _cudnn_gemm_fp8_runner():
             a, b, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             batch = a.shape[0]
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            # Tuning enumerates and times tactics on one all-plans graph per
+            # (n, k, dtypes) instead of one per M bucket; serving still builds
+            # the winner at the bucket's cache_m.
+            if shared:
+                cache_m, tactic = _OVERRIDE_SHAPE_CACHE_M, 0
+            else:
+                cache_m = _effective_cache_m(self._tuning_config, actual_m)
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_fp8_graph_override_shape,
@@ -6984,9 +7007,8 @@ def _cudnn_gemm_fp8_runner():
             profile: OptimizationProfile,
         ) -> List[tuple]:
             a, b, _, _, out, _ = inputs
-            # build all plans by setting tactic=0
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, out, tactic=0)
+                graph = self._get_override_graph(a, b, out, shared=True)
             else:
                 graph = build_cudnn_gemm_fp8_graph(
                     a_shape=a.shape,
@@ -7011,7 +7033,14 @@ def _cudnn_gemm_fp8_runner():
             a, b, scale_a, scale_b, out, workspace_buffer = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=is_in_profile_measurement()
+                        and _is_cudnn_engine_knob_tactic(tactic),
+                    )
                     execute_cudnn_gemm_fp8_graph_override_shape(
                         graph,
                         a,
@@ -12326,6 +12355,10 @@ def _cake_per_token_auto_candidate():
 _MM_FP4_TUNING_CONFIG_8x4 = TuningConfig(
     use_cuda_graph=True,
     use_cold_l2_cache=True,
+    tensor_initializers=(
+        (6, autotuner_initializer_empty),
+        (9, autotuner_initializer_empty),
+    ),
     dynamic_tensor_specs=(
         DynamicTensorSpec(
             (0,),  # a_tensor_index
@@ -12357,6 +12390,10 @@ _MM_FP4_TUNING_CONFIG_8x4 = TuningConfig(
 _MM_FP4_TUNING_CONFIG_128x4 = TuningConfig(
     use_cuda_graph=True,
     use_cold_l2_cache=True,
+    tensor_initializers=(
+        (6, autotuner_initializer_empty),
+        (9, autotuner_initializer_empty),
+    ),
     dynamic_tensor_specs=(
         DynamicTensorSpec(
             (0,),  # a_tensor_index
