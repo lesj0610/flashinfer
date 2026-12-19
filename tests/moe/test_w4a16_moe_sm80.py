@@ -652,9 +652,11 @@ def test_mxfp4_wide_scales(gated):
     g1, g2 = m["w1_g"], m["w2_g"]
     out = _trt(m, x, None, ids, weights, None, g1, g2)
     _close(out, _reference(m, x.float(), ids, weights, lambda a: a.float()), 2e-2)
-    codes, sf, _ = _mxfp8(x)
+    codes, sf, xr = _mxfp8(x)
     x8 = codes.view(torch.float8_e4m3fn)
+    ref8 = _reference(m, xr, ids, weights, lambda a: _mxfp8(a)[2], gemm1_bf16=False)
     out8 = _trt(m, x8, sf, ids, weights, None, g1, g2)
+    _close(out8, ref8)
     _eq(_cute(m, x8, sf, ids, weights, g1, None, g2, quant_mode="w4a8"), out8)
     with pytest.raises(ValueError, match="FP16 activations take at most 30 binades"):
         fm.cutlass_fused_moe(
