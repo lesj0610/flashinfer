@@ -145,6 +145,17 @@ _SM80_NO_EPILOGUE_EXT = (None,) * 3 + (0.0,) * 3 + (0, None, False) + (None,) * 
 _W4A16_SM80_PER_TOKEN_TACTICS = W4A16_SM80_TACTICS[:4]
 
 
+def _default_sm80_tactic(m: int, num_experts: int) -> Tuple[int, int, int]:
+    """Pick an SM80 base row-tile tactic from routed entries per expert when autotuning is off."""
+    if m <= 6 * num_experts:
+        return W4A16_SM80_TACTICS[0]  # (8, 0, 0)
+    if m <= 32 * num_experts:
+        return W4A16_SM80_TACTICS[1]  # (16, 0, 0)
+    if m <= 96 * num_experts:
+        return W4A16_SM80_TACTICS[2]  # (32, 0, 0)
+    return W4A16_SM80_TACTICS[3]  # (64, 0, 0)
+
+
 def _check_sm80_device(x: torch.Tensor, *given: Any) -> None:
     """As SM100's launchers: every tensor (also in a tuple or list) on the input's device."""
     for v in given:
@@ -162,7 +173,8 @@ def _w4a16_moe_sm80(
     disable_fp4_quant_fast_math=False, ext=None,
 ) -> torch.Tensor:  # fmt: skip
     """SM80 W4A16 MoE for NVFP4 weights on SM8x (prep routing, GEMM1 with the activation, GEMM2
-    and the top-k sum) at ``tactic`` of ``W4A16_SM80_TACTICS`` (-1: row tile 64). ``x``: BF16 or
+    and the top-k sum) at ``tactic`` of ``W4A16_SM80_TACTICS`` (-1: base row tile chosen from
+    routed entries per expert). ``x``: BF16 or
     FP16 (an FP16 module end to end) [tokens, K], or
     NVFP4 codes [tokens, K / 2] with ``x_scale`` their E4M3 block scales as uint8 (linear
     [tokens, >= K / 16], or 128x4 ``sf_swizzled``), restored by the prep; per token (ReLU2) the
@@ -184,7 +196,14 @@ def _w4a16_moe_sm80(
         raise ValueError(f"On SM8x the MoE's input is 2D, got {tuple(x.shape)}.")
     pt = per_token_scale is not None
     tactics = _W4A16_SM80_PER_TOKEN_TACTICS if pt else W4A16_SM80_TACTICS
-    tactic = W4A16_SM80_TACTICS[3] if tactic in (None, -1) else tuple(tactic)
+    if tactic in (None, -1):
+        tactic = (
+            _default_sm80_tactic(topk_ids.numel(), r1.shape[0])
+            if r1.dim() >= 1
+            else W4A16_SM80_TACTICS[3]
+        )
+    else:
+        tactic = tuple(tactic)
     if tactic not in tactics:
         raise ValueError(f"On SM8x the tactic is one of {tactics}, got {tactic}.")
     row_tile, gemm1, gemm2 = tactic

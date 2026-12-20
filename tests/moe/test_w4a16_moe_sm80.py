@@ -708,3 +708,54 @@ def test_unified_moe_sm80(case, tokens):
         graph.replay()
         _eq(replayed, layer(act, pack))
         assert not torch.equal(replayed, out)
+
+
+def test_default_sm80_tactic_heuristic_and_graph():
+    from flashinfer.fused_moe.w4a16_moe_sm80 import _default_sm80_tactic
+
+    e = 512
+    assert _default_sm80_tactic(10, e) == W4A16_SM80_TACTICS[0]
+    assert _default_sm80_tactic(6 * e, e) == W4A16_SM80_TACTICS[0]
+    assert _default_sm80_tactic(6 * e + 1, e) == W4A16_SM80_TACTICS[1]
+    assert _default_sm80_tactic(32 * e, e) == W4A16_SM80_TACTICS[1]
+    assert _default_sm80_tactic(32 * e + 1, e) == W4A16_SM80_TACTICS[2]
+    assert _default_sm80_tactic(96 * e, e) == W4A16_SM80_TACTICS[2]
+    assert _default_sm80_tactic(96 * e + 1, e) == W4A16_SM80_TACTICS[3]
+
+    torch.manual_seed(7)
+    experts, top_k, tokens, h, i = 8, 2, 4, 256, 256
+    u8 = {"dtype": torch.uint8, "device": "cuda"}
+    w1 = torch.randint(256, (experts, i, h // 2), **u8)
+    s1 = torch.randint(120, 126, (experts, i, h // 32), **u8)
+    w2 = torch.randint(256, (experts, h, i // 2), **u8)
+    s2 = torch.randint(120, 126, (experts, h, i // 32), **u8)
+    u1, a1 = fm.prepare._mxfp4_scales_to_u5(w1, s1, 1)
+    u2, a2 = fm.prepare._mxfp4_scales_to_u5(w2, s2, 1)
+    a1 = a1.view(experts).contiguous()
+    a2 = a2.view(experts).contiguous()
+    r1 = fm.prepare._sm80_pack_weights(w1, u1, False, u5=True)
+    r2 = fm.prepare._sm80_pack_weights(w2, u2, False, u5=True)
+    x = torch.randn(tokens, h, dtype=torch.bfloat16, device="cuda") / 4
+    ids = torch.randint(experts, (tokens, top_k), dtype=torch.int32, device="cuda")
+    weights = torch.randn(tokens, top_k, device="cuda").softmax(-1)
+    out_eager = torch.empty(tokens, h, dtype=torch.bfloat16, device="cuda")
+    out_graph = torch.empty(tokens, h, dtype=torch.bfloat16, device="cuda")
+    out_ref = torch.empty(tokens, h, dtype=torch.bfloat16, device="cuda")
+
+    _sm80_moe([x, ids, weights, r1, a1, r2, a2, out_eager], i, False, tokens, tactic=-1)
+    _sm80_moe(
+        [x, ids, weights, r1, a1, r2, a2, out_ref],
+        i,
+        False,
+        tokens,
+        tactic=_default_sm80_tactic(ids.numel(), experts),
+    )
+    assert torch.equal(out_eager, out_ref)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _sm80_moe(
+            [x, ids, weights, r1, a1, r2, a2, out_graph], i, False, tokens, tactic=-1
+        )
+    g.replay()
+    assert torch.equal(out_graph, out_ref)
