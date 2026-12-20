@@ -125,6 +125,35 @@ __device__ __forceinline__ void apply_pair(uint32_t w8, uint32_t s, uint32_t uni
   }
 }
 
+// Byte-SIMD FP16 nibble placement directly from packed row bytes p = [B0, B1, B2, B3]
+// (B0/B2 = row g, B1/B3 = row g + 8; low nibble = lo half, high nibble = hi half), bypassing
+// w8_from_bytes and word-wise place2<true>.
+template <bool kUnit>
+__device__ __forceinline__ void apply_pair_f16_bytes(uint32_t p, uint32_t s, uint32_t unit,
+                                                     uint32_t (&a)[4]) {
+  const uint32_t s0 = ptx::prmt(s, 0u, 0x1010u);  // row g
+  const uint32_t s1 = ptx::prmt(s, 0u, 0x3232u);  // row g + 8
+  const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+  const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+  // prmt(a, b, 0x5140u) bytes LSB->MSB: [a0, b0, a1, b1] = [lo0, hi0, lo1, hi1]
+  const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);  // [lo0, hi0, lo1, hi1]
+  const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);  // [lo2, hi2, lo3, hi3]
+  uint32_t v0 = ptx::prmt(p01, 0u, 0x1404u);            // [0, lo0, 0, hi0] -> a[0] (s0, row g)
+  uint32_t v1 = ptx::prmt(p01, 0u, 0x3424u);            // [0, lo1, 0, hi1] -> a[1] (s1, row g+8)
+  uint32_t v2 = ptx::prmt(p23, 0u, 0x1404u);            // [0, lo2, 0, hi2] -> a[2] (s0, row g)
+  uint32_t v3 = ptx::prmt(p23, 0u, 0x3424u);            // [0, lo3, 0, hi3] -> a[3] (s1, row g+8)
+  if constexpr (kUnit) {
+    v0 = mul_f16x2(v0, unit);
+    v1 = mul_f16x2(v1, unit);
+    v2 = mul_f16x2(v2, unit);
+    v3 = mul_f16x2(v3, unit);
+  }
+  a[0] = mul_f16x2(v0, s0);
+  a[1] = mul_f16x2(v1, s1);
+  a[2] = mul_f16x2(v2, s0);
+  a[3] = mul_f16x2(v3, s1);
+}
+
 // E4M3 pair -> BF16 pair of scale * 2^-112 with the scale's sign; NaN halves become 0xFFFF.
 // FP16 bits >> 3 re-bias the exponent by 112 for every finite E4M3 (incl. subnormals); the mask
 // drops the sign (and the other half's bits) that the shift moves into bits 12-15.
@@ -226,6 +255,17 @@ __device__ __forceinline__ void dq_nvfp4(uint32_t w8, uint16_t sf2, uint32_t (&a
     } else {
       dq::apply_pair<false, true>(w8, dq::mul_bf16x2(m, dq::kBf16x2_2p112), dq::kBf16x2_2p126, a);
     }
+  }
+}
+
+template <int DQ>
+__device__ __forceinline__ void dq_nvfp4_bytes(uint32_t p, uint16_t sf2, uint32_t (&a)[4]) {
+  static_assert(DQ == 0 || DQ == 1, "DQ is 0 (fold7) or 1 (exact)");
+  const uint32_t z = dq::cvt_e4m3x2_f16x2(sf2);
+  if constexpr (DQ == 0) {
+    dq::apply_pair_f16_bytes<false>(p, dq::mul_f16x2(z, dq::kF16x2_2p7), 0u, a);
+  } else {
+    dq::apply_pair_f16_bytes<true>(p, z, dq::kF16x2_2p14, a);
   }
 }
 

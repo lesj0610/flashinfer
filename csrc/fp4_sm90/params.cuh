@@ -414,7 +414,7 @@ struct FinalizeArgs {
 // F16 is the wgmma operand type (FP16 instead of BF16); the output dtype is EpiArgs::out_f16.
 // Named barriers 1 and 2 are reserved for the epilogue of consumer warp groups 0 and 1.
 // ---------------------------------------------------------------------------------------------
-enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
+enum class APath : uint8_t { kN1 = 0, kN2 = 1, kCoop = 2 };
 
 // CROSS_N_: GEMM1 writes GEMM2's B tiles of another n (CrossN); a separate instance, so that a
 // call whose GEMMs share n runs the kernels without it.
@@ -443,8 +443,11 @@ struct Cfg {
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
   static constexpr int kTileK = 128;  // 8 x k16 per stage
+  static constexpr bool kCoop = AP_ == APath::kCoop;
+  static constexpr int kMaxCtasPerSm = kCoop ? 2 : 1;
+  static constexpr int kSmemBudget = kCoop ? 114688 : kSmemLimit;
   static constexpr int kConsumerWarpGroups = 2;
-  static constexpr int kThreads = 128 * (1 + kConsumerWarpGroups);  // 384
+  static constexpr int kThreads = kCoop ? 256 : 128 * (1 + kConsumerWarpGroups);
   static constexpr int kM64PerWarpGroup = kCtaM / 128;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
@@ -458,11 +461,14 @@ struct Cfg {
                 "N must be a power of two in [8, 256]");
   static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
   static_assert(kStages >= 2, "at least two stages");
+  static_assert(!kCoop || (!kRaw && kCtaM == 128 && kN <= 64),
+                "kCoop: non-raw CTA_M 128, N <= 32");
   static_assert(!kRaw || ((kQ8 ? !kF16 : kF16) && !kCrossN && kN >= 16 && kAccPerThread <= 64),
                 "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
                 "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
                 "again)");
-  static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 && kConsumerRegs >= 168,
+  static_assert(kCoop || (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
+                          kConsumerRegs >= 168),
                 "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
 

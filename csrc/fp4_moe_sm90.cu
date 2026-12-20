@@ -110,17 +110,24 @@ enum Variant : int {
   kG2Q8Trtllm = 10,  // GEMM2, TRTLLM-shuffled MXFP4 weights
   kG2Q8Swz = 11,     // GEMM2, 128x4 weights
 };
-// Parts 0-11: variant part / 2, APath part % 2; MXFP4 modules add parts 12 and 13 (variants 6 and
-// 7, kN1); the Q8 module adds parts 12-15 (variants 8-11, kN1). FP4_MOE_SM90_PARTS (+
-// FP4_MOE_SM90_MXFP4_PARTS / FP4_MOE_SM90_Q8_PARTS) in Python.
-constexpr int kNumParts = kNumNvfp4Variants * 2 + (kModuleMxfp4 ? 2 : 0) + (kModuleQ8 ? 4 : 0);
+// Parts 0-17: variant part / 3, APath part % 3 (kN1, kN2, kCoop); MXFP4 modules add parts 18
+// and 19 (variants 6 and 7, kN1); the Q8 module adds parts 18-21 (variants 8-11, kN1).
+// FP4_MOE_SM90_PARTS (+ FP4_MOE_SM90_MXFP4_PARTS / FP4_MOE_SM90_Q8_PARTS) in Python.
+constexpr int kNumAPaths = 3;
+constexpr int kNumParts = kNumNvfp4Variants * kNumAPaths + (kModuleMxfp4 ? 2 : 0) + (kModuleQ8 ? 4 : 0);
 constexpr int part_variant(int part) {
-  return part < kNumNvfp4Variants * 2
-             ? part / 2
-             : (kModuleQ8 ? part - kNumNvfp4Variants * 2 + kG1Q8Trtllm : part - kNumNvfp4Variants);
+  return part < kNumNvfp4Variants * kNumAPaths
+             ? part / kNumAPaths
+             : (kModuleQ8 ? part - kNumNvfp4Variants * kNumAPaths + kG1Q8Trtllm
+                          : part - kNumNvfp4Variants * kNumAPaths + kG1TokenMxTrtllm);
 }
 constexpr APath part_apath(int part) {
-  return part < kNumNvfp4Variants * 2 ? static_cast<APath>(part % 2) : APath::kN1;
+  return part < kNumNvfp4Variants * kNumAPaths ? static_cast<APath>(part % kNumAPaths) : APath::kN1;
+}
+inline APath ap_from_int(int64_t a_path) {
+  TVM_FFI_ICHECK(a_path >= 0 && a_path <= 2) << "a_path must be 0 (n1), 1 (n2) or 2 (coop), got "
+                                             << a_path;
+  return static_cast<APath>(a_path);
 }
 
 template <int V>
@@ -167,11 +174,13 @@ template <int CM, int N, int V, APath AP, int S = kMaxStages>
 constexpr int max_stages() {
   if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
                 ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
+                (AP == APath::kCoop && (CM != 128 || N > 64 || kModuleRaw)) ||
                 (kModuleRaw && !raw_shape(CM, N))) {
     return 0;
   } else if constexpr (fp4_sm90_gemm_smem_bytes<Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16,
                                                     VariantOf<V>::kEpi, AP, false, kModuleRaw>>() <=
-                       size_t(kSmemLimit)) {
+                       size_t(Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP,
+                                  false, kModuleRaw>::kSmemBudget)) {
     return S;
   } else {
     return max_stages<CM, N, V, AP, S - 1>();
@@ -283,7 +292,8 @@ namespace moe {
   extern template int run_gemm_cross<V, AP>(const GemmArgs&, int, int, int, cudaStream_t);
 #define FP4_MOE_SM90_EXTERN_V(V)     \
   FP4_MOE_SM90_EXTERN(V, APath::kN1) \
-  FP4_MOE_SM90_EXTERN(V, APath::kN2)
+  FP4_MOE_SM90_EXTERN(V, APath::kN2) \
+  FP4_MOE_SM90_EXTERN(V, APath::kCoop)
 FP4_MOE_SM90_EXTERN_V(0)
 FP4_MOE_SM90_EXTERN_V(1)
 FP4_MOE_SM90_EXTERN_V(2)
@@ -310,11 +320,16 @@ int dispatch_gemm(int variant, APath ap, bool cross, const GemmArgs& args, int c
 #define FP4_MOE_SM90_CASE(V)                                                                    \
   case V:                                                                                       \
     if (cross) {                                                                                \
-      return ap == APath::kN1 ? run_gemm_cross<V, APath::kN1>(args, cta_m, n, num_sms, stream)  \
-                              : run_gemm_cross<V, APath::kN2>(args, cta_m, n, num_sms, stream); \
+      return ap == APath::kN1                                                                   \
+                 ? run_gemm_cross<V, APath::kN1>(args, cta_m, n, num_sms, stream)               \
+                 : (ap == APath::kN2                                                            \
+                        ? run_gemm_cross<V, APath::kN2>(args, cta_m, n, num_sms, stream)        \
+                        : run_gemm_cross<V, APath::kCoop>(args, cta_m, n, num_sms, stream));    \
     }                                                                                           \
-    return ap == APath::kN1 ? run_gemm<V, APath::kN1>(args, cta_m, n, num_sms, stream)          \
-                            : run_gemm<V, APath::kN2>(args, cta_m, n, num_sms, stream);
+    return ap == APath::kN1                                                                     \
+               ? run_gemm<V, APath::kN1>(args, cta_m, n, num_sms, stream)                       \
+               : (ap == APath::kN2 ? run_gemm<V, APath::kN2>(args, cta_m, n, num_sms, stream)   \
+                                   : run_gemm<V, APath::kCoop>(args, cta_m, n, num_sms, stream));
   switch (variant) {
     FP4_MOE_SM90_CASE(0)
     FP4_MOE_SM90_CASE(1)
@@ -348,9 +363,12 @@ int dispatch_gemm(int variant, APath ap, bool cross, const GemmArgs& args, int c
 }
 
 void stages_of(int variant, APath ap, int* out) {
-#define FP4_MOE_SM90_CASE(V) \
-  case V:                    \
-    return ap == APath::kN1 ? stage_table<V, APath::kN1>(out) : stage_table<V, APath::kN2>(out);
+#define FP4_MOE_SM90_CASE(V)                                                           \
+  case V:                                                                              \
+    return ap == APath::kN1                                                            \
+               ? stage_table<V, APath::kN1>(out)                                       \
+               : (ap == APath::kN2 ? stage_table<V, APath::kN2>(out)                   \
+                                   : stage_table<V, APath::kCoop>(out));
   switch (variant) {
     FP4_MOE_SM90_CASE(0)
     FP4_MOE_SM90_CASE(1)
@@ -582,7 +600,7 @@ Array<int64_t> fp4_moe_sm90_scratch(int64_t tokens, int64_t top_k, int64_t num_l
 Array<int64_t> fp4_moe_sm90_tactics(bool per_token, int64_t w1_fmt, int64_t w2_fmt, int64_t a_path,
                                     int64_t gemm) {
   TVM_FFI_ICHECK(gemm >= 0 && gemm <= 2) << "gemm must be 0 (both), 1 or 2";
-  const APath ap = a_path ? APath::kN2 : APath::kN1;
+  const APath ap = ap_from_int(a_path);
   int s1[kNumShapes], s2[kNumShapes];
   stages_of(gemm1_variant(per_token, static_cast<AFmt>(w1_fmt)), ap, s1);
   stages_of(gemm2_variant(static_cast<AFmt>(w2_fmt)), ap, s2);
@@ -675,7 +693,7 @@ void fp4_moe_sm90_run(
   TVM_FFI_ICHECK(valid_n(n1) && valid_n(n2)) << "n1 and n2 must be powers of two in [8, 256]";
   TVM_FFI_ICHECK((cta_m1 == 128 || cta_m1 == 256) && (cta_m2 == 128 || cta_m2 == 256))
       << "cta_m1 and cta_m2 must be 128 or 256";
-  TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
+  TVM_FFI_ICHECK(a_path >= 0 && a_path <= 2) << "a_path must be 0 (n1), 1 (n2) or 2 (coop)";
 #if defined(FP4_SM90_W4A16)
   // W4A16: BF16 activations (no quantization, no token scales, no scale chain) x NVFP4 weights.
   // GEMM1's BF16 rows are copied (row_copy) into GEMM2's B tiles; the epilogue arithmetic is the
@@ -964,7 +982,7 @@ void fp4_moe_sm90_run(
       << "workspace must be 256 B aligned";
   auto at = [ws](size_t off) { return ws + off; };
 
-  const APath ap = a_path ? APath::kN2 : APath::kN1;
+  const APath ap = ap_from_int(a_path);
   const int v1 = gemm1_variant(per_token, a1.fmt), v2 = gemm2_variant(a2.fmt);
   // Per GEMM: the (cta_m, n) must be a built shape and stages 0 or the module's stage count of it.
   auto check_tactic = [&](int variant, int64_t cta_m, int64_t n, int64_t stages, const char* name) {
@@ -1364,7 +1382,7 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
     CHECK_DEVICE(t, x);
   }
   TVM_FFI_ICHECK_EQ(act, kModuleAct) << "activation " << act << " is not this module's";
-  TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
+  TVM_FFI_ICHECK(a_path >= 0 && a_path <= 2) << "a_path must be 0 (n1), 1 (n2) or 2 (coop)";
   const float* const alpha = raw_alpha(alpha1, x, num_local_experts, "alpha1");
   const int tokens = static_cast<int>(topk_ids.size(0));
   const int top_k = static_cast<int>(topk_ids.size(1));
@@ -1403,7 +1421,7 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   TVM_FFI_ICHECK(rows_out.size(0) >= rows && rows_out.size(1) >= inter && rows_out.stride(1) == 1 &&
                  rows_out.stride(0) >= inter)
       << "rows_out must be [>= num_tokens * top_k, >= " << inter << "] with unit column stride";
-  const APath ap = a_path ? APath::kN2 : APath::kN1;
+  const APath ap = ap_from_int(a_path);
   const int v1 = gemm1_variant(true, a1.fmt);
   check_raw_tactic(v1, ap, cta_m, n, stages, "GEMM1");
   const moe_layout::LayoutRaw l =
@@ -1485,7 +1503,7 @@ void fp4_moe_sm90_run_raw_g2(TensorView fc2_codes, TensorView fc2_sf, Optional<T
     CHECK_DEVICE(t, fc2_codes);
   }
   TVM_FFI_ICHECK(y.dtype() == dl_bfloat16 || y.dtype() == dl_float16) << "y must be BF16 or FP16";
-  TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
+  TVM_FFI_ICHECK(a_path >= 0 && a_path <= 2) << "a_path must be 0 (n1), 1 (n2) or 2 (coop)";
   const float* const alpha = raw_alpha(alpha2, fc2_codes, num_local_experts, "alpha2");
   const int tokens = static_cast<int>(topk_ids.size(0));
   const int top_k = static_cast<int>(topk_ids.size(1));
@@ -1556,7 +1574,7 @@ void fp4_moe_sm90_run_raw_g2(TensorView fc2_codes, TensorView fc2_sf, Optional<T
           << "topk_weights must be FP32, BF16 or FP16";
     }
   }
-  const APath ap = a_path ? APath::kN2 : APath::kN1;
+  const APath ap = ap_from_int(a_path);
   const int v2 = gemm2_variant(a2.fmt);
   check_raw_tactic(v2, ap, cta_m, n, stages, "GEMM2");
   const moe_layout::LayoutRaw l =

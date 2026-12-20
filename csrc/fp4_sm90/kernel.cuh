@@ -86,6 +86,35 @@ __global__ void __launch_bounds__(384, 1)
   }
 }
 
+template <class Cfg>
+__global__ void __launch_bounds__(256, 2)
+    fp4_sm90_gemm_coop(const __grid_constant__ GemmArgs args,
+                       const __grid_constant__ CUtensorMap map0,
+                       const __grid_constant__ CUtensorMap map1) {
+  using P = SmemPlan<Cfg>;
+  static_assert(Cfg::kCoop && Cfg::kThreads == 256, "two cooperative consumer warp groups");
+  static_assert(fp4_sm90_gemm_smem_bytes<Cfg>() <= size_t(Cfg::kSmemBudget),
+                "cooperative shared memory budget");
+  constexpr int kStaging = epi_staging_bytes<Cfg>();
+  extern __shared__ __align__(1024) uint8_t fp4_sm90_smem[];
+  const uint32_t smem = (ptx::smem_u32(fp4_sm90_smem) + 1023u) & ~1023u;
+  const uint32_t bar0 = smem + uint32_t(P::kStagingOff + kStaging);
+  const Bars bars{bar0, bar0, bar0};
+  const int tid = threadIdx.x;
+  if (tid == 0) {
+    // full: thread 0 (expect_tx or plain) + 256 cp.async noinc (+ 256 byte-loaded scale stores).
+    const uint32_t full_count =
+        257u + (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes ? 256u : 0u);
+#pragma unroll 1
+    for (int s = 0; s < Cfg::kStages; ++s) {
+      ptx::mbar_init(bars.full + 8u * s, full_count);
+    }
+    ptx::fence_mbar_init();
+  }
+  __syncthreads();
+  coop_loop<Cfg>(args, &map0, &map1, smem, bars, tid);
+}
+
 // Checks of the arguments the kernel relies on (layout contracts of params.cuh).
 template <class Cfg>
 inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
@@ -200,16 +229,30 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   TVM_FFI_CHECK(num_sms > 0, ValueError) << "SM90 FP4 GEMM: num_sms must be positive";
   CUtensorMap map0, map1;
   make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1);
-  auto* kernel = fp4_sm90_gemm<Cfg>;
-  cudaError_t err =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));
-  TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
-      << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
-  const int grid = int(tiles < num_sms ? tiles : num_sms);
-  kernel<<<grid, Cfg::kThreads, kSmem, stream>>>(args, map0, map1);
-  err = cudaGetLastError();
-  TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
-      << "SM90 FP4 GEMM: launch failed: " << cudaGetErrorString(err);
+  if constexpr (Cfg::kCoop) {
+    auto* kernel = fp4_sm90_gemm_coop<Cfg>;
+    cudaError_t err =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));
+    TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
+        << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
+    const int max_ctas = Cfg::kMaxCtasPerSm * num_sms;
+    const int grid = int(tiles < max_ctas ? tiles : max_ctas);
+    kernel<<<grid, Cfg::kThreads, kSmem, stream>>>(args, map0, map1);
+    err = cudaGetLastError();
+    TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
+        << "SM90 FP4 GEMM: launch failed: " << cudaGetErrorString(err);
+  } else {
+    auto* kernel = fp4_sm90_gemm<Cfg>;
+    cudaError_t err =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));
+    TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
+        << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
+    const int grid = int(tiles < num_sms ? tiles : num_sms);
+    kernel<<<grid, Cfg::kThreads, kSmem, stream>>>(args, map0, map1);
+    err = cudaGetLastError();
+    TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
+        << "SM90 FP4 GEMM: launch failed: " << cudaGetErrorString(err);
+  }
 }
 
 }  // namespace fp4_sm90

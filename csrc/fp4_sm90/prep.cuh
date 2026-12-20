@@ -306,10 +306,10 @@ using RouteScan = cub::BlockScan<int, kScanThreads>;
 // The kernel's static shared memory (scan temporaries) with slack for alignment: the 48 KB opt-in
 // has to cover it together with the dynamic part.
 constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 64;
-__global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
+__device__ __forceinline__ int route_small_body(PrepArgs a, int total,
+                                                typename RouteScan::TempStorage& scan_tmp,
+                                                int* smem) {
   using Scan = RouteScan;
-  __shared__ typename Scan::TempStorage scan_tmp;
-  extern __shared__ int smem[];
   int const E = a.num_local_experts, n = a.n;
   int* const run = smem;               // [E] rows per expert, then the expert's first expanded row
   int* const tile_base = smem + E;     // [E] first tile of each expert
@@ -387,6 +387,13 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
     }
     __syncthreads();
   }
+  return num_tiles;
+}
+
+__global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
+  __shared__ typename RouteScan::TempStorage scan_tmp;
+  extern __shared__ int smem[];
+  (void)route_small_body(a, total, scan_tmp, smem);
 }
 
 // B tile store of 16 values (chunk j along the padded K): two 16-byte rows of the SW128 layout.
@@ -424,17 +431,43 @@ __device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
   return w;
 }
 
+// Byte-SIMD FP16 dequantization of 16 FP4 values (shared E4M3 scale byte): exact match to
+// e4m3_to_fp32_sw * e2m1_to_fp32_sw -> __floats2half2_rn across all 4096 (sf, nibble) pairs.
+__device__ __forceinline__ void dequant16_f16_bytes(uint64_t codes, uint8_t sf, uint4& lo,
+                                                    uint4& hi) {
+  const uint32_t sf2 = uint32_t(sf) | (uint32_t(sf) << 8);
+  const uint32_t s = dq::cvt_e4m3x2_f16x2(sf2);
+  auto conv4 = [&](uint32_t p, uint4& out) {
+    const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+    const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+    const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);  // [lo0, hi0, lo1, hi1]
+    const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);  // [lo2, hi2, lo3, hi3]
+    const uint32_t v0 = dq::mul_f16x2(ptx::prmt(p01, 0u, 0x1404u), dq::kF16x2_2p14);
+    const uint32_t v1 = dq::mul_f16x2(ptx::prmt(p01, 0u, 0x3424u), dq::kF16x2_2p14);
+    const uint32_t v2 = dq::mul_f16x2(ptx::prmt(p23, 0u, 0x1404u), dq::kF16x2_2p14);
+    const uint32_t v3 = dq::mul_f16x2(ptx::prmt(p23, 0u, 0x3424u), dq::kF16x2_2p14);
+    out = make_uint4(dq::mul_f16x2(v0, s), dq::mul_f16x2(v1, s), dq::mul_f16x2(v2, s),
+                     dq::mul_f16x2(v3, s));
+  };
+  conv4(uint32_t(codes), lo);
+  conv4(uint32_t(codes >> 32), hi);
+}
+
 // code * SF of 16 FP4 values (value i in bits 4i..4i+3). The product is exact in FP32 and in
 // BF16/FP16, so the B value is the exact dequantized value.
 __device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
                                           uint4& hi) {
+  if (f16) {
+    dequant16_f16_bytes(codes, sf, lo, hi);
+    return;
+  }
   float const s = tk::e4m3_to_fp32_sw(sf);
   uint32_t w[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float const x = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i))), s);
     float const y = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i + 4))), s);
-    w[i] = pack2(f16, x, y);
+    w[i] = pack2(false, x, y);
   }
   lo = make_uint4(w[0], w[1], w[2], w[3]);
   hi = make_uint4(w[4], w[5], w[6], w[7]);
@@ -675,6 +708,94 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
   }
 }
 
+// Single-row B-tile writer shared by the fused small-M route+tiles kernel (no per-token BlockReduce
+// or cross-group barriers; identical math and byte layout to prep_tiles).
+template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
+__device__ __forceinline__ void write_tile_row_simple(const PrepArgs& a, int t, int r, int token,
+                                                      int e, int k, int k_tiles, int chunks, int n,
+                                                      int lane_tid) {
+  static_assert(kMode == TileMode::kCopy || kMode == TileMode::kFp4 || kMode == TileMode::kQuant,
+                "write_tile_row_simple supports kCopy, kFp4 and non-per-token kQuant");
+  char* const tiles = static_cast<char*>(a.x_tiles);
+  uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+  if (token < 0) {
+    for (int j = lane_tid; j < chunks; j += kTileThreads) {
+      store16(tiles, t, k_tiles, n, r, j, zero, zero);
+    }
+    return;
+  }
+  if constexpr (kMode == TileMode::kCopy) {
+    uint16_t const* const xrow = static_cast<uint16_t const*>(a.x) + int64_t(token) * a.x_ld;
+    for (int j = lane_tid; j < chunks; j += kTileThreads) {
+      int const v = j * 16;  // k % 8 == 0: a half is all in or all out
+      uint4 const lo = v < k ? *reinterpret_cast<uint4 const*>(xrow + v) : zero;
+      uint4 const hi = v + 8 < k ? *reinterpret_cast<uint4 const*>(xrow + v + 8) : zero;
+      store16(tiles, t, k_tiles, n, r, j, lo, hi);
+    }
+  } else if constexpr (kMode == TileMode::kFp4) {
+    uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(token) * a.x_ld;
+    int const k16 = k / 16;
+    for (int j = lane_tid; j < chunks; j += kTileThreads) {
+      uint4 lo = zero, hi = zero;
+      if (j < k16) {
+        uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
+        if (a.x_fmt == XFmt::kMxfp4Swz128x4) {
+          dequant16_mx(codes, a.x_sf[tk::get_sf_out_offset_128x4(token, j / 2, a.x_sf_cols)], lo,
+                       hi);
+        } else {
+          int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
+                                     ? int64_t(token) * a.x_sf_cols + j
+                                     : tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols);
+          dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
+        }
+      }
+      store16(tiles, t, k_tiles, n, r, j, lo, hi);
+    }
+  } else {
+    using Vec = tk::PackedVec<TIn, 16>;
+    TIn const* const xrow = static_cast<TIn const*>(a.x) + int64_t(token) * a.x_ld;
+    float const enc = a.x_global ? a.x_global[a.x_global_per_expert ? e : 0] : 1.0f;
+    for (int j = lane_tid; j < chunks; j += kTileThreads) {
+      uint4 lo = zero, hi = zero;
+      if (j * 16 < k) {
+        Vec v;
+        load16(v, xrow + j * 16);
+        uint8_t sf;
+        uint64_t const codes =
+            tk::cvt_warp_fp16_to_fp4<TIn, 16, 16, false, kExact, Cfg4o6>(v, enc, &sf, 0.0f);
+        dequant16(codes, sf, a.f16, lo, hi);
+      }
+      store16(tiles, t, k_tiles, n, r, j, lo, hi);
+    }
+  }
+}
+
+// Fused routing + GEMM1 B-tile write for small single-chunk MoE calls (one launch instead of two,
+// eliminating the inter-kernel barrier/gap between prep_route_small and prep_tiles).
+template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
+__global__ void __launch_bounds__(kScanThreads) prep_route_tiles_small(PrepArgs a, int total) {
+  __shared__ typename RouteScan::TempStorage scan_tmp;
+  extern __shared__ int smem[];
+  int const num_tiles = route_small_body(a, total, scan_tmp, smem);
+  __syncthreads();  // publish global routing arrays written by this CTA before tile writes
+  int const n = a.n, k = a.k;
+  int const k_tiles = (k + 127) / 128;
+  int const chunks = k_tiles * 8;
+  int const tiles_capped = num_tiles < a.max_tiles ? num_tiles : a.max_tiles;
+  int const rows = tiles_capped * n;
+  constexpr int kGroups = kScanThreads / kTileThreads;
+  int const grp = threadIdx.x / kTileThreads;
+  int const lane_tid = threadIdx.x % kTileThreads;
+  for (int g = grp; g < rows; g += kGroups) {
+    int const t = g / n, r = g % n;
+    int const e = a.tile_expert[t];
+    int const p = a.tile_n0[t] + r;
+    int const token = p < a.expert_offset[e + 1] ? a.permuted_src[p] / a.top_k : -1;
+    write_tile_row_simple<kMode, TIn, Cfg4o6, kExact>(a, t, r, token, e, k, k_tiles, chunks, n,
+                                                      lane_tid);
+  }
+}
+
 inline void check_launch(char const* what) {
   cudaError_t const err = cudaGetLastError();
   FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: ", what,
@@ -730,6 +851,35 @@ inline void dispatch_recipe(uint8_t recipe, F&& f) {
     }
   };
   e256 ? by_err(std::integral_constant<int, 256>{}) : by_err(std::integral_constant<int, 448>{});
+#endif
+}
+
+template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
+inline void launch_route_tiles_small(const PrepArgs& a, int total, size_t route_smem,
+                                     cudaStream_t stream) {
+  auto kernel = prep_route_tiles_small<kMode, TIn, Cfg4o6, kExact>;
+  set_smem(kernel, route_smem + kRouteStaticSmem);
+  kernel<<<1, kScanThreads, route_smem, stream>>>(a, total);
+  check_launch("route_tiles");
+}
+
+template <class TIn>
+inline void launch_quant_route_tiles_small(const PrepArgs& a, int total, size_t route_smem,
+                                           cudaStream_t stream) {
+#if defined(FLASHINFER_FP4_SM90_EXACT)
+  constexpr bool kExact = FLASHINFER_FP4_SM90_EXACT != 0;
+  dispatch_recipe(a.recipe, [&](auto cfg) {
+    launch_route_tiles_small<TileMode::kQuant, TIn, decltype(cfg), kExact>(a, total, route_smem,
+                                                                           stream);
+  });
+#else
+  bool const exact = tensorrt_llm::common::getEnvDisableFP4QuantFastMath();
+  dispatch_recipe(a.recipe, [&](auto cfg) {
+    exact ? launch_route_tiles_small<TileMode::kQuant, TIn, decltype(cfg), true>(
+                a, total, route_smem, stream)
+          : launch_route_tiles_small<TileMode::kQuant, TIn, decltype(cfg), false>(
+                a, total, route_smem, stream);
+  });
 #endif
 }
 
@@ -882,6 +1032,23 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     size_t const scatter_smem = size_t(E) * (1 + kSortWarps) * sizeof(int);
     size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
     if (chunks == 1 && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
+      bool const can_fuse_tiles = a.x_tiles != nullptr && total > 0 &&
+                                  int64_t(a.max_tiles) * n <= 128 && !q8 && !a.raw &&
+                                  (fp4_in || !a.quantize || !a.per_token);
+      if (can_fuse_tiles) {
+        if (fp4_in) {
+          launch_route_tiles_small<TileMode::kFp4, __nv_bfloat16, std::false_type, false>(
+              a, total, route_smem, stream);
+        } else if (!a.quantize) {
+          launch_route_tiles_small<TileMode::kCopy, __nv_bfloat16, std::false_type, false>(
+              a, total, route_smem, stream);
+        } else if (f16_in) {
+          launch_quant_route_tiles_small<half>(a, total, route_smem, stream);
+        } else {
+          launch_quant_route_tiles_small<__nv_bfloat16>(a, total, route_smem, stream);
+        }
+        return;
+      }
       set_smem(prep_route_small, route_smem + kRouteStaticSmem);
       prep_route_small<<<1, kScanThreads, route_smem, stream>>>(a, total);
       check_launch("route");

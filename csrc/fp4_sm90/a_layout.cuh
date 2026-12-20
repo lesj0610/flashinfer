@@ -404,6 +404,80 @@ __device__ __forceinline__ void a_sf_load_stage(const ASrc& a, ASfLoad mode,
 }
 
 // ---------------------------------------------------------------------------------------------
+// Cooperative (256-thread, APath::kCoop) producer loaders: CTA_M 128, all threads load A.
+// ---------------------------------------------------------------------------------------------
+template <class Cfg>
+__device__ __forceinline__ void a_codes_cp_async_coop(const ASrc& a, uint32_t dst, int e, int m0,
+                                                      int kt, int tid) {
+  constexpr bool kGated = epi_gated(Cfg::kEpi);
+  const int64_t rb = a.k_phys / 2;
+  const uint8_t* base = a.codes + int64_t(e) * a.codes_expert_stride;
+#pragma unroll 1
+  for (int it = tid; it < Cfg::kCtaM * 8; it += 256) {
+    const int r = it >> 3, h8 = it & 7;
+    const int p = a_phys_row(a, Cfg::kAFmt, kGated, m0 + r);
+    const int64_t k2 = int64_t(kt) * 64 + 8 * h8;
+    const bool ok = p >= 0 && k2 < rb;
+    const int rho = a_smem_row(a.pair, a.pair_g, kGated, Cfg::kCtaM, r);
+    ptx::cp_async_8(dst + a_code_chunk(rho, h8 >> 1) + uint32_t(h8 & 1) * 8u,
+                    ok ? base + int64_t(p) * rb + k2 : a.codes, ok ? 8u : 0u);
+  }
+}
+
+template <class Cfg>
+struct ASfRowsCoop {
+  static constexpr int kWords = sf_block(Cfg::kAFmt) == 32 ? 1 : 2;
+  static constexpr int kItems = Cfg::kCtaM * kWords;
+  static constexpr int kTrips = (kItems + 255) / 256;
+  static_assert(kTrips == 1, "kCoop CTA_M 128 fits at most 256 scale words");
+  static constexpr uint32_t kNoRow = kSfNoRow;
+  uint32_t off;
+};
+
+template <class Cfg, bool kWide>
+__device__ __forceinline__ ASfRowsCoop<Cfg> a_sf_rows_coop(const ASrc& a, ASfLoad mode, int m0,
+                                                           int tid) {
+  using R = ASfRowsCoop<Cfg>;
+  constexpr bool kGated = epi_gated(Cfg::kEpi);
+  R t;
+  const int p = tid < R::kItems ? a_phys_row(a, Cfg::kAFmt, kGated, m0 + tid / R::kWords) : -1;
+  t.off = p >= 0 ? a_sf_row_unit<kWide>(a, Cfg::kAFmt, mode, p) : R::kNoRow;
+  return t;
+}
+
+template <class Cfg, bool kWide>
+__device__ __forceinline__ void a_sf_load_stage_coop(const ASrc& a, ASfLoad mode,
+                                                     const ASfRowsCoop<Cfg>& rows, uint32_t dst,
+                                                     int e, int kt, int tid) {
+  using R = ASfRowsCoop<Cfg>;
+  constexpr AFmt kF = Cfg::kAFmt;
+  constexpr int kColsPerTile = 128 / sf_block(kF);
+  if (R::kItems < 256 && tid >= R::kItems) return;
+  const int j = tid % R::kWords;
+  const int c0 = kt * kColsPerTile + 4 * j;
+  int nv = a_sf_cols_valid(a, kF) - c0;
+  nv = nv < 0 ? 0 : (nv > 4 ? 4 : nv);
+  const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride;
+  const uint8_t* base_col = base + a_sf_col_off(kF, c0);
+  const uint32_t d = dst + uint32_t(8 * (tid / R::kWords) + 4 * j);
+  const uint32_t off = rows.off;
+  const int n = off != R::kNoRow ? nv : 0;
+  if (mode == ASfLoad::kCp4) {
+    ptx::cp_async_4(
+        d,
+        n > 0 ? base_col + (kWide ? a_sf_row_term_phys(a, kF, off) : a_sf_row_term_cp4(off)) : a.sf,
+        uint32_t(n));
+  } else {
+    uint32_t word = 0;
+    for (int b = 0; b < n; ++b) {
+      word |= uint32_t(__ldg(base + a_sf_row_term_phys(a, kF, off) + a_sf_col_off(kF, c0 + b)))
+              << (8 * b);
+    }
+    ptx::sts32(d, word);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Consumer reads
 // ---------------------------------------------------------------------------------------------
 // W8 of k16 step 2 * (chunk index) + (i / 2) from 16-byte chunks of rows g (c0) and g + 8 (c1):
@@ -422,11 +496,16 @@ __device__ __forceinline__ uint32_t u4_word(const uint4& v, int i) {
   return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
 }
 
-__device__ __forceinline__ uint32_t w8_from_rows(const uint4& c0, const uint4& c1, int i,
-                                                 uint32_t selq) {
+__device__ __forceinline__ uint32_t p_from_rows(const uint4& c0, const uint4& c1, int i,
+                                                uint32_t selq) {
   const uint32_t x = ptx::prmt(u4_word(c0, i), u4_word(c1, i), selq);          // [B0 B1 . .]
   const uint32_t y = ptx::prmt(u4_word(c0, i + 1), u4_word(c1, i + 1), selq);  // [B2 B3 . .]
-  return w8_from_bytes(ptx::prmt(x, y, 0x5410u));
+  return ptx::prmt(x, y, 0x5410u);                                             // [B0 B1 B2 B3]
+}
+
+__device__ __forceinline__ uint32_t w8_from_rows(const uint4& c0, const uint4& c1, int i,
+                                                 uint32_t selq) {
+  return w8_from_bytes(p_from_rows(c0, c1, i, selq));
 }
 
 // Scale pairs of one K tile: sf[k] holds the 16-bit pairs (row g byte, row g + 8 byte) of

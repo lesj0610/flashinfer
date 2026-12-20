@@ -455,7 +455,7 @@ struct StagingN {
   static constexpr int pick() {
     for (int nc = 32; nc >= 8; nc /= 2) {
       const int m = nc < C::kN ? nc : C::kN;
-      if (bytes(m) <= kSmemLimit) return m;
+      if (bytes(m) <= C::kSmemBudget) return m;
     }
     return 0;
   }
