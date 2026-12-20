@@ -662,6 +662,9 @@ class Driver:
                 raise EmuError(f"{name}={val} (expected a positive integer)")
         self.inventory = os.environ.get("WGEMU_INVENTORY")
         self.translated: set[str] = set()
+        self._ptxas_ver: dict[str, bytes] = {}
+        self.cubin_cache_enabled = os.environ.get("WGEMU_CUBIN_CACHE", "1") != "0"
+        self.cubin_cache_log = os.environ.get("WGEMU_CUBIN_CACHE_LOG") == "1"
         self.stems: dict[str, int] = {}
         self.script: list[str] = [
             "#!/usr/bin/env bash",
@@ -788,9 +791,84 @@ class Driver:
             ]
         (self.kd / f"{stem}.wgemu_check.txt").write_text("\n".join(lines) + "\n")
 
+    def _ptxas_cache_plan(
+        self, cmd: str, env: dict[str, str]
+    ) -> tuple[Path, Path] | None:
+        if not self.cubin_cache_enabled or self.p.dryrun:
+            return None
+        toks = shlex.split(cmd)
+        if not toks:
+            return None
+        inps = ptxas_inputs(cmd)
+        if not inps:
+            return None
+        inp_set = set(inps)
+        outs: list[str] = []
+        flags: list[str] = []
+        i = 1
+        while i < len(toks):
+            t = toks[i]
+            if t in ("-o", "--output-file"):
+                if i + 1 >= len(toks):
+                    return None
+                outs.append(toks[i + 1])
+                i += 2
+                continue
+            if t.startswith("--output-file="):
+                outs.append(t.split("=", 1)[1])
+                i += 1
+                continue
+            if t.startswith("-o="):
+                outs.append(t.split("=", 1)[1])
+                i += 1
+                continue
+            if t not in inp_set:
+                flags.append(t)
+            i += 1
+        if len(outs) != 1:
+            return None
+        ptxas_bin = toks[0]
+        if ptxas_bin not in self._ptxas_ver:
+            vr = subprocess.run(
+                [ptxas_bin, "--version"],
+                env=env,
+                cwd=self.cwd,
+                capture_output=True,
+                check=False,
+            )
+            if vr.returncode != 0:
+                return None
+            self._ptxas_ver[ptxas_bin] = vr.stdout + b"\0" + vr.stderr
+        h = hashlib.sha256()
+        h.update(b"wgemu-cubin-v1\0")
+        h.update(self._ptxas_ver[ptxas_bin])
+        h.update(b"\0flags\0")
+        for f in flags:
+            h.update(f.encode("utf-8", "surrogateescape") + b"\0")
+        h.update(b"inputs\0")
+        for inp in inps:
+            p = Path(inp)
+            if not p.is_absolute():
+                p = self.cwd / p
+            if not p.is_file():
+                return None
+            h.update(b"\x01")
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        out_p = Path(outs[0])
+        if not out_p.is_absolute():
+            out_p = self.cwd / out_p
+        cache_root = Path(
+            os.environ.get("WGEMU_CACHE_DIR") or Path.home() / ".cache" / "wgemu"
+        )
+        key = h.hexdigest()[:32]
+        return cache_root / "cubin_cache" / f"{key}.cubin", out_p
+
     def run_cmd(self, cmd: str, env: dict[str, str]) -> None:
         tool = tool_of(cmd)
         post = None
+        cubin_plan: tuple[Path, Path] | None = None
         if tool == "cicc":
             post = cicc_output(cmd)
         elif tool == "ptxas":
@@ -803,6 +881,7 @@ class Driver:
                 dst = self.kd / f"{stem}.wgemu_input.ptx"
                 self.translate(inp, str(dst))
                 cmd = replace_path(cmd, inp, str(dst))
+            cubin_plan = self._ptxas_cache_plan(cmd, env)
         elif tool == "nvlink":
             cmd = _rewrite_arch(cmd)
         elif tool == "fatbinary":
@@ -810,6 +889,16 @@ class Driver:
         self.script.append(cmd)
         self.echo(cmd)
         if not self.p.dryrun:
+            if cubin_plan is not None:
+                cache_path, out_path = cubin_plan
+                if cache_path.is_file():
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cache_path, out_path)
+                    if self.cubin_cache_log:
+                        log(f"cubin-cache HIT {cache_path.stem[:12]} -> {out_path.name}")
+                    return
+                if self.cubin_cache_log:
+                    log(f"cubin-cache MISS {cache_path.stem[:12]} -> {out_path.name}")
             r = subprocess.run(["bash", "-c", cmd], env=env, cwd=self.cwd, check=False)
             if r.returncode != 0:
                 if tool == "rm":
@@ -818,6 +907,15 @@ class Driver:
                     raise EmuError(
                         f"command failed (rc={r.returncode}): {cmd}", r.returncode
                     )
+            if cubin_plan is not None:
+                cache_path, out_path = cubin_plan
+                if out_path.is_file():
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_name(
+                        f".tmp.{os.getpid()}.{cache_path.name}"
+                    )
+                    shutil.copyfile(out_path, tmp)
+                    os.replace(tmp, cache_path)
         if post is not None:
             _, out = post
             self.translate(out, out)
