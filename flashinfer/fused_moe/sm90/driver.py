@@ -26,7 +26,7 @@ import functools
 import math
 import operator
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -78,13 +78,8 @@ __all__ = [
 ]
 
 #: One tactic per GEMM, ``((cta_m1, n1, stages1), (cta_m2, n2, stages2))``: the runner's input of
-#: ``profile_ids`` launches only; the autotuner's n1 candidates and every ``SM90_TACTIC``
-#: consumer see 3-tuples.
+#: ``profile_ids`` launches only; the autotuner and every ``SM90_TACTIC`` consumer see 3-tuples.
 Sm90GemmTactics = Tuple[SM90_TACTIC, SM90_TACTIC]
-
-#: An n2 candidate of the autotuner, ``(cta_m, n, stages, 1)``: the n2 table's (cta_m, n, stages)
-#: of GEMM1 (GEMM2 runs ``(cta_m, n, 0)``) and the weight staging path ``APath::kN2``.
-Sm90N2Tactic = Tuple[int, int, int, int]
 
 #: Tactic shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
 #: ``Sm90Fp4MoeRunner.get_valid_tactics`` reports the built stage counts and drops shapes
@@ -241,28 +236,6 @@ def _module_tactics(
     )
 
 
-def _candidate_tactics(
-    module_key, per_token, w1_fmt, w2_fmt, a_path: Optional[int], gemm: int = 0
-) -> List[Union[SM90_TACTIC, Sm90N2Tactic]]:
-    """The autotuner's candidates of a module: ``a_path`` 0, 1 or 2 its (cta_m, n, stages) of
-    that A path; None those of n1 (3-tuples), then n2 as ``(cta_m, n, stages, 1)``, then coop
-    (256-thread 2 CTA/SM) as ``(cta_m, n, stages, 2)`` (MXFP4 weights run n1 only)."""
-    recipe, exact, act, w4a16 = module_key
-
-    def tactics(path: int) -> Tuple[SM90_TACTIC, ...]:
-        return _module_tactics(
-            recipe, exact, act, w4a16, per_token, w1_fmt, w2_fmt, path, gemm
-        )
-
-    if a_path is not None:
-        return list(tactics(a_path))
-    if AFmt.MXFP4_TRTLLM_SHUFFLED in (w1_fmt, w2_fmt):
-        return list(tactics(0))
-    n2 = tuple((*t, 1) for t in tactics(1))
-    coop = tuple((*t, 2) for t in tactics(2))
-    return [*tactics(0), *n2, *coop]
-
-
 #: Weight layout of each entry point's view (``fp4_sm90::AFmt``; CuTe DSL's SF is 128x4 bytes).
 _ENTRY_AFMT = {
     "trtllm": AFmt.NVFP4_TRTLLM_SHUFFLED,
@@ -347,20 +320,21 @@ def sm90_fp4_valid_tactics(
     recipe,
     act: int,
     per_token: bool,
-    a_path: Optional[int] = None,
+    a_path: int = 0,
     w4a16: bool = False,
-) -> List[Union[SM90_TACTIC, Sm90N2Tactic]]:
+) -> List[SM90_TACTIC]:
     """Tactics of ``entry``'s (``"trtllm"``, ``"cutlass"`` or ``"cute_dsl"``) M3 tuple, as
     ``Sm90Fp4MoeRunner.get_valid_tactics`` reports them (builds the module); TRT-LLM's with
-    ``w4a16`` on its MXFP4 weights. ``a_path`` None: the n1 tactics, then the n2 and coop ones
-    as 4-tuples; 0, 1 or 2: that path's 3-tuples."""
+    ``w4a16`` on its MXFP4 weights."""
     fmt = (
         AFmt.MXFP4_TRTLLM_SHUFFLED
         if w4a16 and entry == "trtllm"
         else _ENTRY_AFMT[entry]
     )
-    return _candidate_tactics(
-        (recipe, _exact(), int(act), w4a16), per_token, fmt, fmt, a_path
+    return list(
+        _module_tactics(
+            recipe, _exact(), int(act), w4a16, per_token, fmt, fmt, a_path, 0
+        )
     )
 
 
@@ -503,10 +477,8 @@ def _w4a16_consts_tensor(consts: Tuple[float, ...]) -> torch.Tensor:
 
 class Sm90Fp4MoeRunner(TunableRunner):
     """``sm90_fp4_moe`` on fixed weights and epilogues; inputs [x, topk_ids, topk_weights,
-    x_sf, token_scale, out], tactic (cta_m, n, stages) (GEMM1's; GEMM2 runs ``(cta_m, n, 0)``;
-    n1 staging unless ``a_path`` is 1), the n2 candidate (cta_m, n, stages, 1) or, for
-    ``profile_ids``, one such tuple per GEMM. ``a_path`` None: the autotuner chooses n1 or n2
-    per shape and the untuned default is n1; 0 or 1 force that path. ``w4a16`` (BF16 ``x``, no ``x_sf`` or
+    x_sf, token_scale, out], tactic (cta_m, n, stages) (GEMM1's; GEMM2 runs ``(cta_m, n, 0)``) or,
+    for ``profile_ids``, one such tuple per GEMM. ``w4a16`` (BF16 ``x``, no ``x_sf`` or
     ``token_scale``) runs the module of that mode (``fp4_moe_sm90_run_w4a16``)."""
 
     def __init__(
@@ -524,7 +496,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
         x_global: Optional[torch.Tensor] = None,
         x_sf_swizzled: bool = False,
         do_finalize: bool = True,
-        a_path: Optional[int] = None,
+        a_path: int = 0,
         localized: Optional[Tuple[List[Sm90WeightView], List[int], int]] = None,
         keep_unrouted: bool = False,
         w4a16: Optional[Sm90W4A16] = None,
@@ -597,13 +569,15 @@ class Sm90Fp4MoeRunner(TunableRunner):
 
     def get_valid_tactics(
         self, inputs, profile: OptimizationProfile
-    ) -> List[Union[SM90_TACTIC, Sm90N2Tactic]]:
-        return _candidate_tactics(
-            self.module_key,
-            self.per_token,
-            self.w1.a_fmt,
-            self.w2.a_fmt,
-            self.a_path,
+    ) -> List[SM90_TACTIC]:
+        return list(
+            _module_tactics(
+                *self.module_key,
+                self.per_token,
+                self.w1.a_fmt,
+                self.w2.a_fmt,
+                self.a_path,
+            )
         )
 
     def gemm_tactics(
@@ -619,7 +593,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
                 self.per_token,
                 self.w1.a_fmt,
                 self.w2.a_fmt,
-                self.a_path or 0,
+                self.a_path,
                 gemm,
             )
             for gemm in (1, 2)
@@ -633,7 +607,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
                 )
             return min(
                 tactics,
-                key=lambda t: (abs(t[1].bit_length() - n.bit_length()), t[0] != cta_m),
+                key=lambda t: (abs(t[1] - n), t[0] != cta_m),
             )
 
         first = 0
@@ -667,24 +641,17 @@ class Sm90Fp4MoeRunner(TunableRunner):
         tokens, top_k = ids.shape
         if tactic is None or tactic == -1:
             tactic = default_sm90_fp4_tactic(tokens, top_k, self.num_local_experts)
-        # A 3-tuple (the autotuner's n1 candidates) runs GEMM2 with the shape of GEMM1 and its
-        # table's stages; a 4-tuple (its n2 or coop candidates) ends in its A path (1 or 2).
-        a_path = self.a_path or 0
+        # A 3-tuple (the autotuner's) runs GEMM2 with the shape of GEMM1 and its table's stages.
+        # A 4-tuple selects an explicit a_path (0 or 1).
+        call_a_path = self.a_path
         if len(tactic) == 2:
             (cta_m1, n1, stages1), (cta_m2, n2, stages2) = tactic
+        elif len(tactic) == 4:
+            cta_m1, n1, stages1, call_a_path = tactic
+            if call_a_path not in (0, 1):
+                raise ValueError(f"SM90 FP4 MoE: invalid tactic a_path {call_a_path}")
+            cta_m2, n2, stages2 = cta_m1, n1, 0
         else:
-            if len(tactic) == 4:
-                *tactic, tactic_path = tactic
-                if self.a_path is not None and tactic_path != self.a_path:
-                    raise ValueError(
-                        f"SM90 FP4 MoE: tactic a_path {tactic_path} on a runner of "
-                        f"a_path {self.a_path}"
-                    )
-                if tactic_path not in (0, 1, 2):
-                    raise ValueError(
-                        f"SM90 FP4 MoE: invalid tactic a_path {tactic_path}"
-                    )
-                a_path = tactic_path
             cta_m1, n1, stages1 = tactic
             cta_m2, n2, stages2 = cta_m1, n1, 0
         if x.dtype == torch.uint8:
@@ -818,7 +785,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             cta_m2,
             n2,
             stages2,
-            a_path,
+            call_a_path,
             *self._localized_args(),
             self.keep_unrouted,
             *w4a16_args,
@@ -848,7 +815,7 @@ def sm90_fp4_moe(
     x_sf_swizzled: bool = False,
     do_finalize: bool = True,
     tune_max_num_tokens: int = 8192,
-    a_path: Optional[int] = None,
+    a_path: int = 0,
     localized: Optional[Tuple[List[Sm90WeightView], List[int], int]] = None,
     fc2_input_out: Optional[Sequence[torch.Tensor]] = None,
     gemm1_lora_delta: Optional[torch.Tensor] = None,
@@ -883,9 +850,8 @@ def sm90_fp4_moe(
         Finalized output ``[num_tokens, <= hidden]``, the leading columns of GEMM2's rows
         (allocated ``hidden`` wide if None).
     tactic : tuple or int
-        ``(cta_m, n, stages)`` (GEMM2 runs ``(cta_m, n, 0)``) or ``(cta_m, n, stages, a_path)``
-        (the autotuner's n2 candidates); -1 autotunes (or the untuned default, n1, outside
-        tuning).
+        ``(cta_m, n, stages)`` (GEMM2 runs ``(cta_m, n, 0)``); -1 autotunes (or the untuned
+        default outside tuning).
     profile_ids : Optional[Sequence[int]]
         SM100's ``[gemm1_profile, gemm2_profile]``, absolute indices of the combined list of
         GEMM1's tactics then GEMM2's (``fp4_moe_sm90_tactics`` with ``gemm`` 1 and 2); -1 keeps
@@ -907,10 +873,8 @@ def sm90_fp4_moe(
         of each (token, slot), -1 for other ranks' experts.
     tune_max_num_tokens : int
         Largest token bucket profiled.
-    a_path : Optional[int]
-        Weight staging path of the GEMM kernels: 0 (n1) or 1 (n2); None lets the autotuner
-        choose per shape between n1 and n2 (n2 is not offered for MXFP4 weights) and runs n1
-        untuned.
+    a_path : int
+        Weight staging path of the GEMM kernels: 0 (n1) or 1 (n2).
     localized : Optional[tuple]
         SM100's ``localized_*``: per locality domain the views of its ``w1`` and ``w2`` shards
         (the domain's rows), the domain streams (``cudaStream_t`` handles) and the SMs of each

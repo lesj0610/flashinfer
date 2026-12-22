@@ -52,6 +52,7 @@
 #include <type_traits>
 
 #include "a_layout.cuh"
+#include "dequant.cuh"
 #include "params.cuh"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/common.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
@@ -404,16 +405,20 @@ __device__ __forceinline__ uint64_t nvfp4_block(tk::PackedVec<TI, 16>& v, float 
   sf = 0;
   const uint64_t c =
       tk::cvt_warp_fp16_to_fp4<TI, 16, 16, false, EXACT, RecipeCfg<R>>(v, enc, &sf, row_amax);
-  const float s = tk::e4m3_to_fp32_sw(sf);
-  uint32_t w[8];
+  if constexpr (std::is_same_v<TO, half>) {
+    dequant16_f16_bytes(c, sf, o[0], o[1]);
+  } else {
+    const float s = tk::e4m3_to_fp32_sw(sf);
+    uint32_t w[8];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const TO lo = from_f<TO>(tk::e2m1_to_fp32_sw(static_cast<uint32_t>(c >> (8 * i))) * s);
-    const TO hi = from_f<TO>(tk::e2m1_to_fp32_sw(static_cast<uint32_t>(c >> (8 * i + 4))) * s);
-    w[i] = bits(lo) | static_cast<uint32_t>(bits(hi)) << 16;
+    for (int i = 0; i < 8; ++i) {
+      const TO lo = from_f<TO>(tk::e2m1_to_fp32_sw(static_cast<uint32_t>(c >> (8 * i))) * s);
+      const TO hi = from_f<TO>(tk::e2m1_to_fp32_sw(static_cast<uint32_t>(c >> (8 * i + 4))) * s);
+      w[i] = bits(lo) | static_cast<uint32_t>(bits(hi)) << 16;
+    }
+    o[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    o[1] = make_uint4(w[4], w[5], w[6], w[7]);
   }
-  o[0] = make_uint4(w[0], w[1], w[2], w[3]);
-  o[1] = make_uint4(w[4], w[5], w[6], w[7]);
   return c;
 }
 
@@ -455,7 +460,8 @@ struct StagingN {
   static constexpr int pick() {
     for (int nc = 32; nc >= 8; nc /= 2) {
       const int m = nc < C::kN ? nc : C::kN;
-      if (bytes(m) <= C::kSmemBudget) return m;
+      if (C::kN % m != 0) continue;
+      if (bytes(m) <= kSmemLimit) return m;
     }
     return 0;
   }
@@ -464,6 +470,26 @@ struct StagingN {
 template <class C>
 struct StagingN<C, std::void_t<decltype(C::kStagingN)>> {
   static constexpr int value = C::kStagingN;
+};
+
+template <class C, class = void>
+struct G2StagingN {
+  static constexpr int value = 8;
+};
+template <class C>
+struct G2StagingN<C, std::void_t<decltype(C::kG2StagingN)>> {
+  static constexpr int value = C::kG2StagingN;
+};
+
+// Number of consumer warp groups executing the epilogue (2 for wgmma CTAs, 1 for 128-thread
+// mma.sync decode CTAs). Defaulting to 2 keeps every existing wgmma kernel unchanged.
+template <class C, class = void>
+struct EpiWgs {
+  static constexpr int value = 2;
+};
+template <class C>
+struct EpiWgs<C, std::void_t<decltype(C::kEpiWgs)>> {
+  static constexpr int value = C::kEpiWgs;
 };
 
 }  // namespace epi
@@ -510,9 +536,13 @@ struct Epilogue {
   static constexpr int kUnits = kWgCols / 8;
   static constexpr int kBlocks = kWgCols / 16;
   static constexpr int kNc = kFqNvfp4 ? epi::StagingN<Cfg>::value : 0;
-  static_assert(!kFqNvfp4 || (kNc >= 8 && kN % kNc == 0), "no staging chunk fits");
+  static_assert(!kFqNvfp4 || (kNc >= 8 && kNc % 8 == 0), "no staging chunk fits");
+  static constexpr bool kG2VecStore =
+      kGemm2 && !kFqNvfp4 && !epi::kW4a16 && !Cfg::kRaw && !Cfg::kQ8;
+  static constexpr int kG2Nc = kG2VecStore ? epi::G2StagingN<Cfg>::value : 0;
   // CTA staging bytes (both warp groups), 16-byte aligned by the caller.
-  static constexpr int kStagingBytes = kFqNvfp4 ? 2 * kWgCols * kNc * 2 : 0;
+  static constexpr int kStagingBytes =
+      kFqNvfp4 ? 2 * kWgCols * kNc * 2 : (kG2VecStore ? 2 * kWgCols * kG2Nc * 2 : 0);
 
   __device__ static void apply(const float (&acc)[Cfg::kAccPerThread], const GemmArgs& args,
                                int expert, int m0, int tile, int n0, int n_valid, int wg, int warp,
@@ -666,6 +696,59 @@ struct Epilogue {
     };
 
     if constexpr (!kFqNvfp4) {
+      bool g2_done = false;
+      if constexpr (kG2VecStore) {
+        const int wcol0 = m0 + wg * (kCtaM / 2);
+        const bool g2_vec_ok = !ep.out_tiled && (wcol0 + kWgCols <= ncols) &&
+                               (ep.out_ld % 8 == 0) &&
+                               ((reinterpret_cast<uintptr_t>(ep.out) & 15) == 0);
+        if (g2_vec_ok) {
+          g2_done = true;
+          const uint32_t st = staging_smem + wg * (kWgCols * kG2Nc * 2);
+          const int tid = warp * 32 + lane;
+          constexpr int kChunks = kWgCols / 8;
+          constexpr int kJPerBlk = kG2Nc / 8;
+#pragma unroll
+          for (int jb = 0; jb < kJ / kJPerBlk; ++jb) {
+            epi::wg_bar(1 + wg);
+#pragma unroll
+            for (int jj = 0; jj < kJPerBlk; ++jj) {
+              const int j = jb * kJPerBlk + jj;
+#pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                const int tl = 8 * jj + lc + h;
+                const int r = 8 * j + tl - 8 * jj;
+                const bool pv = n0 + r < p_end;
+                const float rs = pt && pv ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
+                const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+#pragma unroll
+                for (int mi = 0; mi < kM64; ++mi)
+#pragma unroll
+                  for (int hh = 0; hh < 2; ++hh) {
+                    const int lcol = 64 * mi + 16 * warp + lr + 8 * hh;
+                    const float y =
+                        pv ? plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh) : 0.f;
+                    epi::sts16(row + (((lcol >> 3) ^ (tl & 7)) << 4) + (lcol & 7) * 2,
+                               epi::bits(epi::from_f<T>(scaled(y))));
+                  }
+              }
+            }
+            epi::wg_bar(1 + wg);
+            for (int it = tid; it < kG2Nc * kChunks; it += 128) {
+              const int tl = it / kChunks, ch = it % kChunks;
+              const int r = jb * kG2Nc + tl;
+              if (n0 + r < p_end) {
+                const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+                const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
+                *reinterpret_cast<uint4*>(static_cast<T*>(ep.out) +
+                                          static_cast<int64_t>(n0 + r) * ep.out_ld + wcol0 +
+                                          ch * 8) = v;
+              }
+            }
+          }
+        }
+      }
+      if (!g2_done) {
 #pragma unroll
       for (int j = 0; j < kJ; ++j)
 #pragma unroll
@@ -698,6 +781,7 @@ struct Epilogue {
             }
           }
         }
+      }
     } else {
       // Stage kNc tokens of T(y) per chunk, then one thread per (token, 16-column block).
       const int wcol0 = kGated ? (m0 >> 1) + wg * (kCtaM / 4) : m0 + wg * (kCtaM / 2);
@@ -774,25 +858,28 @@ struct Epilogue {
           }
         }
       }
+      constexpr int kChChunks = (kN + kNc - 1) / kNc;
 #pragma unroll
-      for (int ch = 0; ch < kN / kNc; ++ch) {
+      for (int ch = 0; ch < kChChunks; ++ch) {
         epi::wg_bar(1 + wg);  // the previous chunk (or tile) has been read
 #pragma unroll
         for (int jj = 0; jj < kNc / 8; ++jj) {
           const int j = ch * (kNc / 8) + jj;
+          if (j < kJ) {
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            const int tl = 8 * jj + lc + h;
-            const uint32_t row = st + tl * (kUnits * 16);
+            for (int h = 0; h < 2; ++h) {
+              const int tl = 8 * jj + lc + h;
+              const uint32_t row = st + tl * (kUnits * 16);
 #pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
+              for (int mi = 0; mi < kM64; ++mi) {
 #pragma unroll
-              for (int hh = 0; hh < (kGated ? 1 : 2); ++hh) {
-                const int lcol =
-                    kGated ? 32 * mi + 8 * warp + lr : 64 * mi + 16 * warp + lr + 8 * hh;
-                const int i = kGated ? mi * kJ + j : (mi * kJ + j) * 2 + hh;
-                epi::sts16(row + (((lcol >> 3) ^ (tl % kUnits)) << 4) + (lcol & 7) * 2,
-                           static_cast<uint16_t>(yp[i] >> (16 * h)));
+                for (int hh = 0; hh < (kGated ? 1 : 2); ++hh) {
+                  const int lcol =
+                      kGated ? 32 * mi + 8 * warp + lr : 64 * mi + 16 * warp + lr + 8 * hh;
+                  const int i = kGated ? mi * kJ + j : (mi * kJ + j) * 2 + hh;
+                  epi::sts16(row + (((lcol >> 3) ^ (tl % kUnits)) << 4) + (lcol & 7) * 2,
+                             static_cast<uint16_t>(yp[i] >> (16 * h)));
+                }
               }
             }
           }
@@ -800,7 +887,8 @@ struct Epilogue {
         epi::wg_bar(1 + wg);
         const float fq_global =
             ep.fq_global != nullptr ? __ldg(ep.fq_global + (ep.fq_per_expert ? expert : 0)) : 1.f;
-        for (int it = tid; it < kNc * kBlocks; it += 128) {
+        const int ch_rows = (ch + 1) * kNc <= kN ? kNc : (kN - ch * kNc);
+        for (int it = tid; it < ch_rows * kBlocks; it += 128) {
           const int tl = it / kBlocks, blk = it % kBlocks;
           const int r = ch * kNc + tl, c0 = wcol0 + 16 * blk;
           const bool ok = n0 + r < p_end && c0 < ncols;
@@ -821,14 +909,17 @@ struct Epilogue {
     }
 
     // The last m-tile zeroes GEMM2's K padding past the columns any m-tile covers (whole 64-value
-    // halves: kN x 128 contiguous bytes each). Both warp groups share it. Cross n: the same
+    // halves: kN x 128 contiguous bytes each). Consumer warp groups share it. Cross n: the same
     // halves of the n_valid rows of this n-tile, each at its n2 place (128 contiguous bytes).
+    constexpr int kEpiWgs = epi::EpiWgs<Cfg>::value;
+    constexpr int kTileM = kEpiWgs == 1 ? kCtaM / 2 : kCtaM;
+    constexpr int kEpiThreads = kEpiWgs * 128;
     if constexpr (Cfg::kCrossN) {
-      const int cover_end = kGated ? (m0 + kCtaM) >> 1 : m0 + kCtaM;
-      if (m0 + kCtaM >= rows && cover_end < kp) {
-        const int t256 = wg * 128 + warp * 32 + lane;
+      const int cover_end = kGated ? (m0 + kTileM) >> 1 : m0 + kTileM;
+      if (m0 + kTileM >= rows && cover_end < kp) {
+        const int t_epi = wg * 128 + warp * 32 + lane;
         const int h0 = cover_end >> 6, nh = (kp >> 6) - h0;
-        for (int i = t256; i < n_valid * nh * 8; i += 256) {
+        for (int i = t_epi; i < n_valid * nh * 8; i += kEpiThreads) {
           const int r = i / (nh * 8), hf = h0 + (i / 8) % nh;
           const int off = cx_off0 + r;
           *reinterpret_cast<uint4*>(outb +
@@ -839,13 +930,13 @@ struct Epilogue {
         }
       }
     } else if (ep.out_tiled) {
-      const int cover_end = kGated ? (m0 + kCtaM) >> 1 : m0 + kCtaM;
-      if (m0 + kCtaM >= rows && cover_end < kp) {
-        const int t256 = wg * 128 + warp * 32 + lane;
+      const int cover_end = kGated ? (m0 + kTileM) >> 1 : m0 + kTileM;
+      if (m0 + kTileM >= rows && cover_end < kp) {
+        const int t_epi = wg * 128 + warp * 32 + lane;
         for (int hf = cover_end >> 6; hf < kp >> 6; ++hf) {
           uint4* dst = reinterpret_cast<uint4*>(
               outb + b_tile_byte(tile, k_tiles, hf >> 1, hf & 1, kN, 0, 0));
-          for (int i = t256; i < kN * 8; i += 256) dst[i] = make_uint4(0, 0, 0, 0);
+          for (int i = t_epi; i < kN * 8; i += kEpiThreads) dst[i] = make_uint4(0, 0, 0, 0);
         }
       }
     }

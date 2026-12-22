@@ -309,5 +309,28 @@ __host__ __device__ constexpr int dq_fold_log2_fmt() {
   return dq_fold_log2<sf_kind(AF), F16, (sf_kind(AF) == SfKind::kE4M3 ? DQ : 0)>();
 }
 
+// Byte-SIMD FP16 dequantization of 8 FP4 values (packed in `p`, shared pre-converted f16x2 scale `s`).
+__device__ __forceinline__ void dequant8_f16_bytes(uint32_t p, uint32_t s, uint4& out) {
+  const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+  const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+  const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);  // [lo0, hi0, lo1, hi1]
+  const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);  // [lo2, hi2, lo3, hi3]
+  const uint32_t v0 = dq::mul_f16x2(ptx::prmt(p01, 0u, 0x1404u), dq::kF16x2_2p14);
+  const uint32_t v1 = dq::mul_f16x2(ptx::prmt(p01, 0u, 0x3424u), dq::kF16x2_2p14);
+  const uint32_t v2 = dq::mul_f16x2(ptx::prmt(p23, 0u, 0x1404u), dq::kF16x2_2p14);
+  const uint32_t v3 = dq::mul_f16x2(ptx::prmt(p23, 0u, 0x3424u), dq::kF16x2_2p14);
+  out = {dq::mul_f16x2(v0, s), dq::mul_f16x2(v1, s), dq::mul_f16x2(v2, s), dq::mul_f16x2(v3, s)};
+}
+
+// Byte-SIMD FP16 dequantization of 16 FP4 values (shared E4M3 scale byte): exact match to
+// e4m3_to_fp32_sw * e2m1_to_fp32_sw -> __floats2half2_rn across all 4096 (sf, nibble) pairs.
+__device__ __forceinline__ void dequant16_f16_bytes(uint64_t codes, uint8_t sf, uint4& lo,
+                                                    uint4& hi) {
+  const uint32_t sf2 = uint32_t(sf) | (uint32_t(sf) << 8);
+  const uint32_t s = dq::cvt_e4m3x2_f16x2(sf2);
+  dequant8_f16_bytes(uint32_t(codes), s, lo);
+  dequant8_f16_bytes(uint32_t(codes >> 32), s, hi);
+}
+
 }  // namespace fp4_sm90
 }  // namespace flashinfer

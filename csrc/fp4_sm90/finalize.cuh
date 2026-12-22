@@ -259,6 +259,8 @@ void launch_v(const FinalizeArgs& a, bool vec, cudaStream_t stream) {
   if (vec) {
     if (grid <= one_wave_blocks<YT, WT, OT, 8>())
       finalize_kernel<YT, WT, OT, 8, kSlots><<<grid, kThreads, 0, stream>>>(a);
+    else if (a.top_k >= 4)
+      finalize_kernel<YT, WT, OT, 8, 4><<<grid, kThreads, 0, stream>>>(a);
     else
       finalize_kernel<YT, WT, OT, 8, 1><<<grid, kThreads, 0, stream>>>(a);
   } else {

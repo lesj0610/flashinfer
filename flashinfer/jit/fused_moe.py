@@ -334,7 +334,7 @@ def gen_w4a16_moe_sm80_module(
 
 #: GEMM instantiation parts of ``csrc/fp4_moe_sm90.cu`` (variant x APath), one source each
 #: so that the wgmma kernels compile in parallel. Must match ``kNumParts`` there.
-FP4_MOE_SM90_PARTS = 18
+FP4_MOE_SM90_PARTS = 12
 #: The parts the W4A16 SwiGLU module adds: the TRT-LLM MXFP4 weight variants (GEMM1, GEMM2)
 #: of ``trtllm_fp4_block_scale_moe``'s MxE2m1 x BF16.
 FP4_MOE_SM90_MXFP4_PARTS = 2

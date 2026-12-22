@@ -26,7 +26,7 @@ namespace fp4_sm90 {
 namespace moe_layout {
 
 constexpr size_t kAlign = 256;
-constexpr int kPrepChunk = 4096;  // routing entries per prep sort CTA
+constexpr int kPrepChunk = 1024;  // routing entries per prep sort CTA
 // Bytes a query adds so that a 128 B aligned buffer holds the scratch from a kAlign boundary.
 constexpr size_t kQueryLead = 128;
 constexpr int kMinN = 8, kMaxN = 256;  // n: powers of two in [kMinN, kMaxN]
@@ -56,7 +56,8 @@ inline size_t prep_workspace_bytes(int tokens, int top_k, int num_local_experts)
 struct Layout {
   size_t expert_offset, expert_tile_base, permuted_src, tile_expert, tile_n0, num_tiles;
   size_t tok1, tok2, x_tiles, act, x2_tiles, prep;
-  size_t expert_tile_base2, tile_expert2, tile_n02, num_tiles2, total;
+  size_t expert_tile_base2, tile_expert2, tile_n02, num_tiles2;
+  size_t total;
 };
 
 // n1 / n2: the n of GEMM1 / GEMM2. x_tiles are n1 tiles, act and x2_tiles (GEMM2's B tiles) n2

@@ -156,19 +156,24 @@ struct ASrc {
 };
 
 struct BSrc {
-  const void* x;  // BF16/FP16 activations: [tokens, k] (tiled == 0) or B tiles
+  const void* x;  // BF16/FP16 activations: [tokens, k] (tiled == 0), B tiles (tiled == 1), or
+                  // NVFP4 packed codes [tokens, k / 2] (tiled == 2, on-the-fly MoE gather)
   int tokens;     // expanded rows (MoE: tokens * top_k after routing) or dense M
   int k;
-  int64_t x_ld;   // elements between rows of x (tiled == 0)
-  uint8_t tiled;  // 1: x is written by prep / row_quant in expert order as SW128 tiles
+  int64_t x_ld;   // elements between rows of x (tiled == 0), or bytes between rows (tiled == 2)
+  uint8_t tiled;  // 0: row-major, 1: SW128 B tiles, 2: on-the-fly NVFP4 MoE gather (sa = x_sf)
   // Cfg::kQ8: log2 correction of the e4m3 embeddings, 6 (MXFP8 activations: weights are
   // E2M1 * 2^-6) or 12 (MXFP4 activations: both operands are E2M1 * 2^-6).
   uint8_t q8_c;
+  uint8_t x_sf_swz;   // tiled == 2: 0 = XFmt::kNvfp4Linear, 1 = XFmt::kNvfp4Swz128x4
+  int32_t x_sf_cols;  // tiled == 2: scale columns per row (>= k / 16)
   // Cfg::kRaw: x holds raw FP16-embedded FP4 codes and sa the compact E4M3 scale tiles of prep
   // (b_sa_byte layout), one (kN * 8)-byte block per (n-tile, K tile). Cfg::kQ8: x holds e4m3
   // bytes (b_tile_byte8 layout) and sa the u16 scale + flag blocks of b_sa_byte8, (kN * 9) bytes
-  // per (n-tile, K tile). Null otherwise.
+  // per (n-tile, K tile). tiled == 2: NVFP4 activation block scales (x_sf). Null otherwise.
   const uint8_t* sa;
+  const int32_t* permuted_src;  // tiled == 2: [tokens] expanded row -> token * top_k + slot
+  int32_t top_k;                // tiled == 2: top_k divisor for permuted_src -> token index
 };
 
 struct EpiArgs {
@@ -414,7 +419,7 @@ struct FinalizeArgs {
 // F16 is the wgmma operand type (FP16 instead of BF16); the output dtype is EpiArgs::out_f16.
 // Named barriers 1 and 2 are reserved for the epilogue of consumer warp groups 0 and 1.
 // ---------------------------------------------------------------------------------------------
-enum class APath : uint8_t { kN1 = 0, kN2 = 1, kCoop = 2 };
+enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 
 // CROSS_N_: GEMM1 writes GEMM2's B tiles of another n (CrossN); a separate instance, so that a
 // call whose GEMMs share n runs the kernels without it.
@@ -443,11 +448,8 @@ struct Cfg {
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
   static constexpr int kTileK = 128;  // 8 x k16 per stage
-  static constexpr bool kCoop = AP_ == APath::kCoop;
-  static constexpr int kMaxCtasPerSm = kCoop ? 2 : 1;
-  static constexpr int kSmemBudget = kCoop ? 114688 : kSmemLimit;
   static constexpr int kConsumerWarpGroups = 2;
-  static constexpr int kThreads = kCoop ? 256 : 128 * (1 + kConsumerWarpGroups);
+  static constexpr int kThreads = 128 * (1 + kConsumerWarpGroups);  // 384
   static constexpr int kM64PerWarpGroup = kCtaM / 128;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
@@ -457,18 +459,17 @@ struct Cfg {
   static constexpr int kConsumerRegs = kN <= 32 ? 200 : 232;
 
   static_assert(kCtaM == 128 || kCtaM == 256, "CTA_M must be 128 or 256");
-  static_assert(kN >= 8 && kN <= 256 && (kN & (kN - 1)) == 0,
-                "N must be a power of two in [8, 256]");
+  static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0,
+                "N must be a multiple of 8 in [8, 256]");
+  static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,
+                "kRaw, kQ8 and kCrossN require power-of-two N");
   static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
   static_assert(kStages >= 2, "at least two stages");
-  static_assert(!kCoop || (!kRaw && kCtaM == 128 && kN <= 64),
-                "kCoop: non-raw CTA_M 128, N <= 32");
   static_assert(!kRaw || ((kQ8 ? !kF16 : kF16) && !kCrossN && kN >= 16 && kAccPerThread <= 64),
                 "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
                 "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
                 "again)");
-  static_assert(kCoop || (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
-                          kConsumerRegs >= 168),
+  static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 && kConsumerRegs >= 168,
                 "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
 
