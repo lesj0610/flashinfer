@@ -567,7 +567,9 @@ struct Epilogue {
     const int k_tiles = (static_cast<int>(ep.out_ld) + 127) / 128;  // out_tiled
     const int kp = (ncols + 127) / 128 * 128;
     const float alpha = ep.alpha != nullptr ? ep.alpha[expert] : 1.f;
-    const float a = alpha * kAccScale;
+    // b_gather_fp4 (tiled == 2) emits fold7 B values (scaled by 2^-7), so fold 2^7 into acc_scale.
+    const float acc_scale = (!kGemm2 && args.b.tiled == 2) ? (kAccScale * 128.f) : kAccScale;
+    const float a = alpha * acc_scale;
     const bool pt = ep.tok_scale != nullptr;
     const int act = ep.act;
     const epi::ActQ q = kGemm2 ? epi::ActQ{1.f, 0.f, 0.f}
@@ -635,9 +637,9 @@ struct Epilogue {
       return epi::w4::mul(v, pt ? rs : alpha);
 #else
       if constexpr (kGemm2) {
-        return pt ? epi::mul_ftz(v * kAccScale, rs) : v * a;
+        return pt ? epi::mul_ftz(v * acc_scale, rs) : v * a;
       } else {
-        if (pt) return epi::round_x<T>(epi::mul_ftz(v * kAccScale, rs));
+        if (pt) return epi::round_x<T>(epi::mul_ftz(v * acc_scale, rs));
         return kFqNvfp4 ? epi::round_x<T>(v * a) : v * a;
       }
 #endif
@@ -681,7 +683,7 @@ struct Epilogue {
     const float os = !kGemm2 && ep.out_scale != nullptr ? __ldg(ep.out_scale + expert) : 1.f;
     // W4A16: the host rejects out_scale, and y x 1 under -use_fast_math is a flushing mul.ftz
     auto scaled = [&](float y) {
-      if constexpr (epi::kW4a16) return y;
+      if constexpr (epi::kW4a16 || kGemm2) return y;
       return y * os;
     };
     auto put = [&](int c, int r, bool ok, float y) {
@@ -719,15 +721,14 @@ struct Epilogue {
                 const int tl = 8 * jj + lc + h;
                 const int r = 8 * j + tl - 8 * jj;
                 const bool pv = n0 + r < p_end;
-                const float rs = pt && pv ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
+                const float rs = (pt && pv) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
                 const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
 #pragma unroll
                 for (int mi = 0; mi < kM64; ++mi)
 #pragma unroll
                   for (int hh = 0; hh < 2; ++hh) {
                     const int lcol = 64 * mi + 16 * warp + lr + 8 * hh;
-                    const float y =
-                        pv ? plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh) : 0.f;
+                    const float y = plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh);
                     epi::sts16(row + (((lcol >> 3) ^ (tl & 7)) << 4) + (lcol & 7) * 2,
                                epi::bits(epi::from_f<T>(scaled(y))));
                   }

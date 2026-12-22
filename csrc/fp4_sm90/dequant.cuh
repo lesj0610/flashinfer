@@ -322,6 +322,22 @@ __device__ __forceinline__ void dequant8_f16_bytes(uint32_t p, uint32_t s, uint4
   out = {dq::mul_f16x2(v0, s), dq::mul_f16x2(v1, s), dq::mul_f16x2(v2, s), dq::mul_f16x2(v3, s)};
 }
 
+// Fold-7 variant for b_gather_fp4: `s_p7` = E4M3 scale * 2^7, output = E2M1 * scale * 2^-7
+// (single mul.rn.f16x2 per pair). Exact for all finite (E2M1, E4M3) pairs; caller folds 2^7 into
+// the epilogue accumulator scale.
+__device__ __forceinline__ void dequant8_f16_bytes_fold7(uint32_t p, uint32_t s_p7, uint4& out) {
+  const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+  const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+  const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);
+  const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);
+  out = {
+      dq::mul_f16x2(ptx::prmt(p01, 0u, 0x1404u), s_p7),
+      dq::mul_f16x2(ptx::prmt(p01, 0u, 0x3424u), s_p7),
+      dq::mul_f16x2(ptx::prmt(p23, 0u, 0x1404u), s_p7),
+      dq::mul_f16x2(ptx::prmt(p23, 0u, 0x3424u), s_p7),
+  };
+}
+
 // Byte-SIMD FP16 dequantization of 16 FP4 values (shared E4M3 scale byte): exact match to
 // e4m3_to_fp32_sw * e2m1_to_fp32_sw -> __floats2half2_rn across all 4096 (sf, nibble) pairs.
 __device__ __forceinline__ void dequant16_f16_bytes(uint64_t codes, uint8_t sf, uint4& lo,

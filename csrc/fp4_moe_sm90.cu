@@ -1061,7 +1061,7 @@ void fp4_moe_sm90_run(
   prep.num_tiles = reinterpret_cast<int32_t*>(at(l.num_tiles));
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
-  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
+  const bool g1_fp4_gather = (ap == APath::kN1 && (n1 <= 16 || n1 >= 64)) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
   prep.x_tiles = g1_fp4_gather ? nullptr : at(l.x_tiles);
   prep.tok_scale = nullptr;

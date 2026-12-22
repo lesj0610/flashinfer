@@ -97,10 +97,12 @@ struct EpiCfg : C {
         epi_gemm2(C::kEpi) && (epi_fq(C::kEpi) != Fq::kNvfp4) && !C::kRaw && !C::kQ8;
     if constexpr (!kG2Vec) return 8;
     constexpr int kWgCols = C::kCtaM / 2;
-    if (C::kN % 16 == 0) {
-      const long bytes = 1024L + long(C::kStages) * SmemPlan<C>::kStageBytes +
-                         2L * kWgCols * 16 * 2 + SmemPlan<C>::kBarBytes;
-      if (bytes <= long(kSmemLimit)) return 16;
+    for (int nc = (C::kCtaM <= 256 ? 32 : 16); nc >= 16; nc /= 2) {
+      if (C::kN % nc == 0) {
+        const long bytes = 1024L + long(C::kStages) * SmemPlan<C>::kStageBytes +
+                           2L * kWgCols * nc * 2 + SmemPlan<C>::kBarBytes;
+        if (bytes <= long(kSmemLimit)) return nc;
+      }
     }
     return 8;
   }
@@ -213,20 +215,21 @@ __device__ __forceinline__ void b_gather_fp4(const BSrc& b, uint32_t dst, int to
                                    ? tensorrt_llm::kernels::get_sf_out_offset_128x4(tok, jg, b.x_sf_cols)
                                    : (int64_t(tok) * b.x_sf_cols + jg);
         const uint8_t sfb = __ldg(b.sa + sf_off);
-        s = dq::cvt_e4m3x2_f16x2(uint32_t(sfb) | (uint32_t(sfb) << 8));
+        s = dq::mul_f16x2(dq::cvt_e4m3x2_f16x2(uint32_t(sfb) | (uint32_t(sfb) << 8)),
+                          dq::kF16x2_2p7);
       }
       const uint32_t addr_lo = dst + base_off + uint32_t(i * 2048);
       const uint32_t a_first = flip ? (addr_lo ^ 16u) : addr_lo;
       const uint32_t a_second = flip ? addr_lo : (addr_lo ^ 16u);
       uint4 v;
       if (ok) {
-        dequant8_f16_bytes(flip ? uint32_t(codes >> 32) : uint32_t(codes), s, v);
+        dequant8_f16_bytes_fold7(flip ? uint32_t(codes >> 32) : uint32_t(codes), s, v);
       } else {
         v = {0u, 0u, 0u, 0u};
       }
       ptx::sts128(a_first, v);
       if (ok) {
-        dequant8_f16_bytes(flip ? uint32_t(codes) : uint32_t(codes >> 32), s, v);
+        dequant8_f16_bytes_fold7(flip ? uint32_t(codes) : uint32_t(codes >> 32), s, v);
       } else {
         v = {0u, 0u, 0u, 0u};
       }
