@@ -391,11 +391,19 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
 }
 
 // B tile store of 16 values (chunk j along the padded K): two 16-byte rows of the SW128 layout.
+template <bool kStream = false>
 __device__ __forceinline__ void store16(char* tiles, int t, int k_tiles, int n, int r, int j,
                                         uint4 lo, uint4 hi) {
   int const kt = j >> 3, kh = (j >> 2) & 1, c = (j & 3) * 16;
-  *reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c)) = lo;
-  *reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c + 8)) = hi;
+  uint4* const p0 = reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c));
+  uint4* const p1 = reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c + 8));
+  if constexpr (kStream) {
+    __stcs(p0, lo);
+    __stcs(p1, hi);
+  } else {
+    *p0 = lo;
+    *p1 = hi;
+  }
 }
 
 // Two FP4 codes of one byte (low nibble first) as FP16 bit patterns, E2M1 * 2^-14: sign to bit 15,
@@ -584,7 +592,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
     }
     if (token < 0) {  // uniform over the CTA
       for (int j = threadIdx.x; j < chunks; j += kTileThreads) {
-        store16(tiles, t, k_tiles, n, r, j, zero, zero);
+        store16<kMode == TileMode::kFp4>(tiles, t, k_tiles, n, r, j, zero, zero);
         if constexpr (kMode == TileMode::kFp4Raw) {
           a.x_sa_tiles[b_sa_byte(t, k_tiles, j >> 3, n, r, j & 7)] = 0;
         }
@@ -616,7 +624,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
             dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
           }
         }
-        store16(tiles, t, k_tiles, n, r, j, lo, hi);
+        store16<true>(tiles, t, k_tiles, n, r, j, lo, hi);
       }
     } else if constexpr (kMode == TileMode::kFp4Raw) {
       // NVFP4 only (Linear or 128x4 swizzled scales); K padding keeps code 0 and scale 0.

@@ -453,12 +453,16 @@ struct Cfg {
   static constexpr int kM64PerWarpGroup = kCtaM / 128;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
-  // Register split of the 168 x 384 launch allocation. Consumers of tiles with N <= 32 stay below
-  // 140 registers, so the producer gets 56; wider tiles keep 40 / 232.
-  static constexpr int kProducerRegs = kN <= 32 ? 56 : 40;
-  static constexpr int kConsumerRegs = kN <= 32 ? 200 : 232;
+  // Register split of the 168 x 384 launch allocation. Tiles with N <= 32 and at most 32
+  // accumulators (plus CTA_M == 512 with N <= 32, whose 8-entry ASfRows table needs >48 producer
+  // regs and whose single-buffered consumer fits in 200 regs) use 56 / 200; all others keep
+  // 40 / 232 unchanged (128x64 stays 40 / 232).
+  static constexpr int kProducerRegs =
+      (kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 56 : 40;
+  static constexpr int kConsumerRegs =
+      (kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 200 : 232;
 
-  static_assert(kCtaM == 128 || kCtaM == 256, "CTA_M must be 128 or 256");
+  static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
   static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0,
                 "N must be a multiple of 8 in [8, 256]");
   static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,

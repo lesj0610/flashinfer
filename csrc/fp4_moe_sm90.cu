@@ -153,16 +153,17 @@ struct VariantOf {
       epi_code(kFq, kFq == Fq::kNone ? 0 : kModuleRecipe, !kGemm2 && kModuleGated, kGemm2);
 };
 
-// Tactic shapes: CTA_M in {128, 256} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
-// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}) are instantiated for kN1 non-raw,
-// non-Q8, non-cross. {128, 24} is unused.
+// Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
+// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}) and CTA_M == 512 ({512, 8/16/24/32})
+// are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross. {128, 24} is unused.
 struct Shape {
   int cta_m, n;
 };
-constexpr Shape kShapes[] = {{128, 8},  {128, 16}, {128, 24}, {128, 32},  {128, 64},
-                             {128, 128}, {128, 256}, {256, 8}, {256, 16}, {256, 24},
-                             {256, 32}, {256, 40}, {256, 48}, {256, 64},  {256, 72},
-                             {256, 80}, {256, 88}, {256, 96}, {256, 112}, {256, 128}};
+constexpr Shape kShapes[] = {{128, 8},   {128, 16},  {128, 24}, {128, 32}, {128, 64},
+                             {128, 128}, {128, 256}, {256, 8},  {256, 16}, {256, 24},
+                             {256, 32},  {256, 40},  {256, 48}, {256, 64}, {256, 72},
+                             {256, 80},  {256, 88},  {256, 96}, {256, 112}, {256, 128},
+                             {512, 8},   {512, 16},  {512, 24}, {512, 32}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -174,8 +175,10 @@ template <int CM, int N, int V, APath AP, int S = kMaxStages>
 constexpr int max_stages() {
   if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
                 ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
+                (CM == 512 && (AP != APath::kN1 || !kModuleF16 || kModuleRaw || kModuleQ8 ||
+                               VariantOf<V>::kMx || VariantOf<V>::kQ8)) ||
                 (!is_pow2(N) &&
-                 (CM != 256 || AP != APath::kN1 || kModuleRaw || kModuleQ8 || VariantOf<V>::kQ8)) ||
+                 (CM < 256 || AP != APath::kN1 || kModuleRaw || kModuleQ8 || VariantOf<V>::kQ8)) ||
                 (kModuleRaw && !raw_shape(CM, N))) {
     return 0;
   } else if constexpr (fp4_sm90_gemm_smem_bytes<Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16,
@@ -231,12 +234,12 @@ int run_gemm_cross_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cu
     constexpr int CM = kShapes[I].cta_m, N = kShapes[I].n;
     constexpr int S = max_stages<CM, N, V, AP>();
     if (cta_m == CM && n == N) {
-      if constexpr (S >= 2 && is_pow2(N)) {
+      if constexpr (CM != 512 && S >= 2 && is_pow2(N)) {
         launch_fp4_sm90_gemm<
             Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP, true>>(
             args, num_sms, stream);
       }
-      return is_pow2(N) ? S : 0;
+      return (CM != 512 && is_pow2(N)) ? S : 0;
     }
     return run_gemm_cross_shape<V, AP, I + 1>(args, cta_m, n, num_sms, stream);
   }
@@ -683,8 +686,9 @@ void fp4_moe_sm90_run(
   TVM_FFI_ICHECK(y.dtype() == dl_bfloat16 || y.dtype() == dl_float16) << "y must be BF16 or FP16";
   TVM_FFI_ICHECK_EQ(act, kModuleAct) << "activation " << act << " is not this module's";
   TVM_FFI_ICHECK(valid_n(n1) && valid_n(n2)) << "n1 and n2 must be powers of two in [8, 256]";
-  TVM_FFI_ICHECK((cta_m1 == 128 || cta_m1 == 256) && (cta_m2 == 128 || cta_m2 == 256))
-      << "cta_m1 and cta_m2 must be 128 or 256";
+  TVM_FFI_ICHECK((cta_m1 == 128 || cta_m1 == 256 || cta_m1 == 512) &&
+                 (cta_m2 == 128 || cta_m2 == 256 || cta_m2 == 512))
+      << "cta_m1 and cta_m2 must be 128, 256, or 512";
   TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
 #if defined(FP4_SM90_W4A16)
   // W4A16: BF16 activations (no quantization, no token scales, no scale chain) x NVFP4 weights.
@@ -1057,8 +1061,7 @@ void fp4_moe_sm90_run(
   prep.num_tiles = reinterpret_cast<int32_t*>(at(l.num_tiles));
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
-  const bool g1_fp4_gather =
-      (ap == APath::kN1 && (n1 <= 32 || rows <= 2048)) && kModuleF16 &&
+  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
   prep.x_tiles = g1_fp4_gather ? nullptr : at(l.x_tiles);
   prep.tok_scale = nullptr;

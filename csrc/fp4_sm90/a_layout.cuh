@@ -307,7 +307,12 @@ __device__ __forceinline__ void a_issue_tma(bool halves, const CUtensorMap* map0
   } else if constexpr (afmt_trtllm(Cfg::kAFmt)) {
     ptx::tma_5d(dst, map0, kt * 64, 0, 0, m0 / 32, e, bar);
   } else {
-    ptx::tma_3d(dst, map0, kt * 64, m0, e, bar);
+    if constexpr (Cfg::kCtaM > 256) {
+      ptx::tma_3d(dst, map0, kt * 64, m0, e, bar);
+      ptx::tma_3d(dst + uint32_t(256) * 64u, map0, kt * 64, m0 + 256, e, bar);
+    } else {
+      ptx::tma_3d(dst, map0, kt * 64, m0, e, bar);
+    }
   }
 }
 
@@ -651,7 +656,8 @@ inline void make_a_tmaps(const ASrc& a, AFmt f, bool gated, int cta_m, CUtensorM
   if (mode == ACodeLoad::kTma) {
     const cuuint64_t dims[3] = {rb, cuuint64_t(a.rows_phys), experts};
     const cuuint64_t strides[2] = {rb, estride};
-    const cuuint32_t box[3] = {64, cuuint32_t(cta_m), 1};
+    const cuuint32_t box_m = cta_m > 256 ? 256u : cuuint32_t(cta_m);
+    const cuuint32_t box[3] = {64, box_m, 1};
     encode_a_map(map0, a.codes, 3, dims, strides, box, "weight code");
   } else if (mode == ACodeLoad::kTmaHalves) {
     const cuuint64_t dims[3] = {rb, cuuint64_t(a.half_rows), experts};

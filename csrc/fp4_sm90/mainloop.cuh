@@ -445,9 +445,11 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
       for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk);
 
       // Code words of this stage: (n2) 2 x LDS.128 per m64 block; native: 16-byte chunks of
-      // rows g / g + 8, double buffered over chunk pairs.
+      // rows g / g + 8, double buffered over chunk pairs for kM64 < 4 and single buffered for
+      // kM64 >= 4 to keep register usage within the consumer budget (no spills).
+      constexpr int kChBuf = (kM64 >= 4 ? 1 : 2);
       uint4 cw[kM64][2];
-      uint4 ch[2][kM64][2];
+      uint4 ch[kChBuf][kM64][2];
       if constexpr (P::kN2) {
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) {
@@ -461,34 +463,41 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
 
       static_for<0, 8>([&](auto step) {
         constexpr int s = decltype(step)::value;
-        if constexpr (!P::kN2 && (s & 1) == 0 && s < 6) {
+        if constexpr (!P::kN2 && kChBuf == 2 && (s & 1) == 0 && s < 6) {
 #pragma unroll
           for (int mi = 0; mi < kM64; ++mi) {
             a_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
                          ch[((s >> 1) + 1) & 1][mi][1]);
           }
+        } else if constexpr (!P::kN2 && kChBuf == 1 && (s & 1) == 0 && s > 0) {
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            a_load_chunk(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
+          }
         }
+        constexpr int cbuf = kChBuf == 1 ? 0 : ((s >> 1) & 1);
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) {
           if constexpr (!P::kN2 && kF16 && sf_kind(kF) == SfKind::kE4M3) {
             const uint32_t p =
-                p_from_rows(ch[(s >> 1) & 1][mi][0], ch[(s >> 1) & 1][mi][1], (s & 1) * 2, selq);
+                p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
             dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
           } else {
             uint32_t w8;
             if constexpr (P::kN2) {
               w8 = u4_word(cw[mi][s >> 2], s & 3);
             } else {
-              w8 = w8_from_rows(ch[(s >> 1) & 1][mi][0], ch[(s >> 1) & 1][mi][1], (s & 1) * 2,
-                                selq);
+              w8 = w8_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
             }
             dq_step<kF, kF16, 0>(w8, sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
           }
         }
         const uint64_t desc = ptx::b_desc<kN>(b_st, s);
         ptx::wgmma_fence();
-        Mma::template run<0>(acc, areg[s & 1][0], desc);
-        if constexpr (kM64 == 2) Mma::template run<kN / 2>(acc, areg[s & 1][kM64 - 1], desc);
+        static_for<0, kM64>([&](auto mi_c) {
+          constexpr int mi = decltype(mi_c)::value;
+          Mma::template run<mi * (kN / 2)>(acc, areg[s & 1][mi], desc);
+        });
         ptx::wgmma_commit();
         ptx::wgmma_wait<1>();
         if constexpr (s == 0) {
