@@ -154,16 +154,20 @@ struct VariantOf {
 };
 
 // Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
-// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}) and CTA_M == 512 ({512, 8/16/24/32})
-// are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross. {128, 24} is unused.
+// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}), and
+// K_TILE == 256 ({128, 8/16}, {256, 8/16/24/32}) are instantiated for kN1 FP16 non-raw, non-Q8,
+// non-Mx, non-cross. {128, 24} is unused.
 struct Shape {
   int cta_m, n;
+  bool k256;
 };
-constexpr Shape kShapes[] = {{128, 8},   {128, 16},  {128, 24}, {128, 32}, {128, 64},
-                             {128, 128}, {128, 256}, {256, 8},  {256, 16}, {256, 24},
-                             {256, 32},  {256, 40},  {256, 48}, {256, 64}, {256, 72},
-                             {256, 80},  {256, 88},  {256, 96}, {256, 112}, {256, 128},
-                             {512, 8},   {512, 16},  {512, 24}, {512, 32}};
+constexpr Shape kShapes[] = {
+    {128, 8, false},   {128, 16, false},  {128, 24, false}, {128, 32, false},  {128, 64, false},
+    {128, 128, false}, {128, 256, false}, {256, 8, false},  {256, 16, false},  {256, 24, false},
+    {256, 32, false},  {256, 40, false},  {256, 48, false}, {256, 64, false},  {256, 72, false},
+    {256, 80, false},  {256, 88, false},  {256, 96, false}, {256, 112, false}, {256, 128, false},
+    {512, 8, false},   {512, 16, false},  {512, 24, false}, {512, 32, false},  {128, 8, true},
+    {128, 16, true},   {256, 8, true},    {256, 16, true},  {256, 24, true},   {256, 32, true}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -171,56 +175,58 @@ constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 constexpr bool raw_shape(int cta_m, int n) { return n >= 16 && (cta_m / 128) * n / 2 <= 64; }
 
 // Largest stage count whose shared memory fits; 0 when fewer than 2 fit (shape dropped).
-template <int CM, int N, int V, APath AP, int S = kMaxStages>
+template <int CM, int N, int V, APath AP, bool K256 = false, int S = kMaxStages>
 constexpr int max_stages() {
   if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
                 ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
-                (CM == 512 && (AP != APath::kN1 || !kModuleF16 || kModuleRaw || kModuleQ8 ||
-                               VariantOf<V>::kMx || VariantOf<V>::kQ8)) ||
+                ((CM == 512 || K256) && (AP != APath::kN1 || !kModuleF16 || kModuleRaw || kModuleQ8 ||
+                                         VariantOf<V>::kMx || VariantOf<V>::kQ8)) ||
                 (!is_pow2(N) &&
                  (CM < 256 || AP != APath::kN1 || kModuleRaw || kModuleQ8 || VariantOf<V>::kQ8)) ||
                 (kModuleRaw && !raw_shape(CM, N))) {
     return 0;
   } else if constexpr (fp4_sm90_gemm_smem_bytes<Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16,
-                                                    VariantOf<V>::kEpi, AP, false, kModuleRaw>>() <=
-                       size_t(kSmemLimit)) {
+                                                    VariantOf<V>::kEpi, AP, false, kModuleRaw,
+                                                    false, K256>>() <= size_t(kSmemLimit)) {
     return S;
   } else {
-    return max_stages<CM, N, V, AP, S - 1>();
+    return max_stages<CM, N, V, AP, K256, S - 1>();
   }
 }
 
 template <int V, APath AP, int I = 0>
 void stage_table(int* out) {
   if constexpr (I < kNumShapes) {
-    out[I] = max_stages<kShapes[I].cta_m, kShapes[I].n, V, AP>();
+    out[I] = max_stages<kShapes[I].cta_m, kShapes[I].n, V, AP, kShapes[I].k256>();
     stage_table<V, AP, I + 1>(out);
   }
 }
 
 template <int V, APath AP, int I = 0>
-int run_gemm_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStream_t stream) {
+int run_gemm_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStream_t stream,
+                   bool k256) {
   if constexpr (I == kNumShapes) {
     return 0;
   } else {
     constexpr int CM = kShapes[I].cta_m, N = kShapes[I].n;
-    constexpr int S = max_stages<CM, N, V, AP>();
-    if (cta_m == CM && n == N) {
+    constexpr bool K256 = kShapes[I].k256;
+    constexpr int S = max_stages<CM, N, V, AP, K256>();
+    if (cta_m == CM && n == N && K256 == k256) {
       if constexpr (S >= 2) {
-        launch_fp4_sm90_gemm<
-            Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP, false, kModuleRaw>>(
-            args, num_sms, stream);
+        launch_fp4_sm90_gemm<Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP,
+                                 false, kModuleRaw, false, K256>>(args, num_sms, stream);
       }
       return S;
     }
-    return run_gemm_shape<V, AP, I + 1>(args, cta_m, n, num_sms, stream);
+    return run_gemm_shape<V, AP, I + 1>(args, cta_m, n, num_sms, stream, k256);
   }
 }
 
-// Launches the (cta_m, n) kernel of a variant; returns its stage count (0: not instantiated).
+// Launches the (cta_m, n, k256) kernel of a variant; returns its stage count (0: not instantiated).
 template <int V, APath AP>
-int run_gemm(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStream_t stream) {
-  return run_gemm_shape<V, AP>(args, cta_m, n, num_sms, stream);
+int run_gemm(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStream_t stream,
+             bool k256 = false) {
+  return run_gemm_shape<V, AP>(args, cta_m, n, num_sms, stream, k256);
 }
 
 // The same shapes with Cfg::kCrossN, for the per-tensor GEMM1 of a call whose GEMM2 has another n
@@ -232,16 +238,21 @@ int run_gemm_cross_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cu
     return 0;
   } else {
     constexpr int CM = kShapes[I].cta_m, N = kShapes[I].n;
-    constexpr int S = max_stages<CM, N, V, AP>();
-    if (cta_m == CM && n == N) {
-      if constexpr (CM != 512 && S >= 2 && is_pow2(N)) {
-        launch_fp4_sm90_gemm<
-            Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP, true>>(
-            args, num_sms, stream);
+    constexpr bool K256 = kShapes[I].k256;
+    if constexpr (K256 || CM == 512) {
+      return run_gemm_cross_shape<V, AP, I + 1>(args, cta_m, n, num_sms, stream);
+    } else {
+      constexpr int S = max_stages<CM, N, V, AP, false>();
+      if (cta_m == CM && n == N) {
+        if constexpr (S >= 2 && is_pow2(N)) {
+          launch_fp4_sm90_gemm<
+              Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP, true>>(
+              args, num_sms, stream);
+        }
+        return is_pow2(N) ? S : 0;
       }
-      return (CM != 512 && is_pow2(N)) ? S : 0;
+      return run_gemm_cross_shape<V, AP, I + 1>(args, cta_m, n, num_sms, stream);
     }
-    return run_gemm_cross_shape<V, AP, I + 1>(args, cta_m, n, num_sms, stream);
   }
 }
 
@@ -269,7 +280,7 @@ static_assert(FP4_MOE_SM90_PART >= 0 && FP4_MOE_SM90_PART < flashinfer::fp4_sm90
 template int
 flashinfer::fp4_sm90::moe::run_gemm<flashinfer::fp4_sm90::moe::part_variant(FP4_MOE_SM90_PART),
                                     flashinfer::fp4_sm90::moe::part_apath(FP4_MOE_SM90_PART)>(
-    const flashinfer::fp4_sm90::GemmArgs&, int, int, int, cudaStream_t);
+    const flashinfer::fp4_sm90::GemmArgs&, int, int, int, cudaStream_t, bool);
 template int flashinfer::fp4_sm90::moe::run_gemm_cross<
     flashinfer::fp4_sm90::moe::part_variant(FP4_MOE_SM90_PART),
     flashinfer::fp4_sm90::moe::part_apath(FP4_MOE_SM90_PART)>(const flashinfer::fp4_sm90::GemmArgs&,
@@ -290,8 +301,8 @@ namespace fp4_sm90 {
 namespace moe {
 
 #if defined(FP4_MOE_SM90_SPLIT) && FP4_MOE_SM90_SPLIT
-#define FP4_MOE_SM90_EXTERN(V, AP)                                                   \
-  extern template int run_gemm<V, AP>(const GemmArgs&, int, int, int, cudaStream_t); \
+#define FP4_MOE_SM90_EXTERN(V, AP)                                                         \
+  extern template int run_gemm<V, AP>(const GemmArgs&, int, int, int, cudaStream_t, bool); \
   extern template int run_gemm_cross<V, AP>(const GemmArgs&, int, int, int, cudaStream_t);
 #define FP4_MOE_SM90_EXTERN_V(V)     \
   FP4_MOE_SM90_EXTERN(V, APath::kN1) \
@@ -318,15 +329,15 @@ FP4_MOE_SM90_EXTERN(11, APath::kN1)
 
 // cross: the kCrossN kernel of the variant (GEMM1, GEMM2 with another n).
 int dispatch_gemm(int variant, APath ap, bool cross, const GemmArgs& args, int cta_m, int n,
-                  int num_sms, cudaStream_t stream) {
+                  int num_sms, cudaStream_t stream, bool k256 = false) {
 #define FP4_MOE_SM90_CASE(V)                                                                    \
   case V:                                                                                       \
     if (cross) {                                                                                \
       return ap == APath::kN1 ? run_gemm_cross<V, APath::kN1>(args, cta_m, n, num_sms, stream)  \
                               : run_gemm_cross<V, APath::kN2>(args, cta_m, n, num_sms, stream); \
     }                                                                                           \
-    return ap == APath::kN1 ? run_gemm<V, APath::kN1>(args, cta_m, n, num_sms, stream)          \
-                            : run_gemm<V, APath::kN2>(args, cta_m, n, num_sms, stream);
+    return ap == APath::kN1 ? run_gemm<V, APath::kN1>(args, cta_m, n, num_sms, stream, k256)    \
+                            : run_gemm<V, APath::kN2>(args, cta_m, n, num_sms, stream, k256);
   switch (variant) {
     FP4_MOE_SM90_CASE(0)
     FP4_MOE_SM90_CASE(1)
@@ -981,20 +992,37 @@ void fp4_moe_sm90_run(
   const APath ap = a_path ? APath::kN2 : APath::kN1;
   const int v1 = gemm1_variant(per_token, a1.fmt), v2 = gemm2_variant(a2.fmt);
   // Per GEMM: the (cta_m, n) must be a built shape and stages 0 or the module's stage count of it.
-  auto check_tactic = [&](int variant, int64_t cta_m, int64_t n, int64_t stages, const char* name) {
+  // Duplicate (cta_m, n) entries differ by k256 and stage count; stages == 0 prefers prefer_k256,
+  // nonzero stages selects the matching entry and outputs its k256 flag.
+  auto check_tactic = [&](int variant, int64_t cta_m, int64_t n, int64_t stages, const char* name,
+                          bool prefer_k256, bool& out_k256) {
     int st[kNumShapes];
     stages_of(variant, ap, st);
     int index = -1;
+    int fallback = -1;
     for (int i = 0; i < kNumShapes; ++i) {
-      if (kShapes[i].cta_m == cta_m && kShapes[i].n == n) index = i;
+      if (kShapes[i].cta_m == cta_m && kShapes[i].n == n && st[i] >= 2) {
+        if (stages == 0) {
+          if (kShapes[i].k256 == prefer_k256) {
+            index = i;
+            break;
+          }
+          if (fallback < 0) fallback = i;
+        } else if (st[i] == stages) {
+          index = i;
+          break;
+        }
+      }
     }
-    TVM_FFI_ICHECK(index >= 0) << name << " tactic (" << cta_m << ", " << n
+    if (index < 0 && stages == 0) index = fallback;
+    TVM_FFI_ICHECK(index >= 0) << name << " tactic (" << cta_m << ", " << n << ", " << stages
                                << ") is not a built shape";
-    TVM_FFI_ICHECK(stages == 0 || stages == st[index])
-        << name << " tactic stages " << stages << " differ from the module's " << st[index];
+    out_k256 = kShapes[index].k256;
   };
-  check_tactic(v1, cta_m1, n1, stages1, "GEMM1");
-  check_tactic(v2, cta_m2, n2, stages2, "GEMM2");
+  bool k256_1 = false, k256_2 = false;
+  check_tactic(v1, cta_m1, n1, stages1, "GEMM1", false, k256_1);
+  const bool inherit_k256 = (stages2 == 0 && cta_m2 == cta_m1 && n2 == n1 && k256_1);
+  check_tactic(v2, cta_m2, n2, stages2, "GEMM2", inherit_k256, k256_2);
   // GEMM1 of a per-tensor call writes GEMM2's B tiles: of n2 rows, by its cross-n kernel if n1 !=
   // n2 (per token, row_quant writes them and GEMM1's rows do not depend on n).
   const bool cross = n1 != n2 && !per_token;
@@ -1013,11 +1041,11 @@ void fp4_moe_sm90_run(
                                 loc_stream[1] != stream))
       << "localized streams must be distinct and differ from the current stream";
   // One GEMM: plain, or localized with part(d, args) narrowing it to domain d.
-  auto gemm = [&](int variant, bool cross_n, int64_t cta_m, int64_t n, const GemmArgs& g,
-                  const char* name, auto part) {
+  auto gemm = [&](int variant, bool cross_n, bool k256, int64_t cta_m, int64_t n,
+                  const GemmArgs& g, const char* name, auto part) {
     auto launch = [&](const GemmArgs& args, int sms, cudaStream_t s) {
       const int st = dispatch_gemm(variant, ap, cross_n, args, static_cast<int>(cta_m),
-                                   static_cast<int>(n), sms, s);
+                                   static_cast<int>(n), sms, s, k256);
       TVM_FFI_ICHECK_GE(st, 2)
           << name << " tactic (" << cta_m << ", " << n << ") has no kernel (fewer than 2 stages)";
     };
@@ -1191,7 +1219,7 @@ void fp4_moe_sm90_run(
     g1.cross.expert_tile_base2 = prep.expert_tile_base2;
     g1.cross.n2_shift = __builtin_ctz(static_cast<unsigned>(n2));
   }
-  gemm(v1, cross, cta_m1, n1, g1, "GEMM1", [&](int d, GemmArgs& g) {
+  gemm(v1, cross, k256_1, cta_m1, n1, g1, "GEMM1", [&](int d, GemmArgs& g) {
     g.a = loc1[d];
     // GEMM2's B tiles (n2 rows each) from K tile d I / 256 (out_ld keeps their K)
     g.epi.out = at(l.act) + int64_t(d) * (inter / 256) * 2 * n2 * 128;
@@ -1252,7 +1280,7 @@ void fp4_moe_sm90_run(
   g2.epi.out_f16 = y.dtype() == dl_float16;
   g2.epi.out_tiled = 0;
   g2.sched = sched2;
-  gemm(v2, false, cta_m2, n2, g2, "GEMM2", [&](int d, GemmArgs& g) {
+  gemm(v2, false, k256_2, cta_m2, n2, g2, "GEMM2", [&](int d, GemmArgs& g) {
     g.a = loc2[d];
     g.epi.out = static_cast<char*>(y.data_ptr()) + int64_t(d) * (hidden / 2) * 2;  // 16-bit y
   });
