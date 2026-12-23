@@ -85,7 +85,15 @@ constexpr int kMaxTileCtas = 4096;
 // kFp4Raw: an NVFP4 input as raw FP16-embedded codes plus its E4M3 scale bytes (PrepArgs::raw).
 // kQ8Fp8 / kQ8Fp4: an MXFP8 / MXFP4 input as e4m3 bytes in the slot order of the k32 wgmma A
 // fragment plus its UE8M0 scale as bf16 bits and a per-tile flag (PrepArgs::raw, Cfg::kQ8).
-enum class TileMode : int { kCopy = 0, kQuant = 1, kFp4 = 2, kFp4Raw = 3, kQ8Fp8 = 4, kQ8Fp4 = 5 };
+enum class TileMode : int {
+  kCopy = 0,
+  kQuant = 1,
+  kFp4 = 2,
+  kFp4Raw = 3,
+  kQ8Fp8 = 4,
+  kQ8Fp4 = 5,
+  kFp4Flat = 6
+};
 
 struct TileParams {
   int dense_tiles;       // dense: n-tiles of the B rows written (no tile list is read)
@@ -538,6 +546,27 @@ __device__ __forceinline__ void q8_fp4_block(const uint8_t* src, uint4& c0, uint
 // are written as 0.
 template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParams tp) {
+  if constexpr (kMode == TileMode::kFp4Flat) {
+    int const k = a.k;
+    int const k16 = k / 16;
+    uint16_t* const out_x = static_cast<uint16_t*>(a.x_tiles);
+    for (int tok = blockIdx.x; tok < a.tokens; tok += gridDim.x) {
+      uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
+      uint16_t* const orow = out_x + int64_t(tok) * k;
+      for (int j = threadIdx.x; j < k16; j += kTileThreads) {
+        uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
+        int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
+                                   ? int64_t(tok) * a.x_sf_cols + j
+                                   : tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
+        uint4 lo, hi;
+        dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
+        uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
+        dst[0] = lo;
+        dst[1] = hi;
+      }
+    }
+    return;
+  }
   bool const dense = a.topk_ids == nullptr;
   int const n = a.n, k = a.k;
   int const k_tiles = (k + 127) / 128;
@@ -886,6 +915,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
       }
     }
   }
+  FLASHINFER_CHECK(!a.x_flat || (!dense && fp4_in && !mx_in && !a.raw && a.x_tiles != nullptr &&
+                                 !a.tiles_only),
+                   "fp4_sm90 prep: x_flat is an MoE NVFP4 non-raw call with x_tiles and no "
+                   "tiles_only");
   if (a.quantize) dispatch_recipe(a.recipe, [](auto) {});  // recipe check before any launch
 
   if (a.tiles_only) {
@@ -939,6 +972,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     }
   } else if (fp4_in && a.raw) {
     launch_tiles<TileMode::kFp4Raw, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
+  } else if (a.x_flat) {
+    int const flat_grid = int(std::min<int64_t>(a.tokens, kMaxTileCtas));
+    launch_tiles<TileMode::kFp4Flat, __nv_bfloat16, std::false_type, false>(a, tp, flat_grid,
+                                                                            stream);
   } else if (fp4_in) {
     launch_tiles<TileMode::kFp4, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
   } else if (!a.quantize) {

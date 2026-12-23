@@ -190,6 +190,26 @@ __device__ __forceinline__ void b_gather(const BSrc& b, uint32_t dst, int n0, in
   }
 }
 
+// Gathered B from flat L2-warm [tokens, k] FP16/BF16 rows (BSrc::tiled == 3, MoE):
+// token indices are preloaded into 1-2 regs (tok0, tok1) per n-tile and broadcast via warp shuffle.
+template <class Cfg>
+__device__ __forceinline__ void b_gather_moe(const BSrc& b, uint32_t dst, int tok0, int tok1,
+                                             int kt, int tid) {
+  constexpr int kN = Cfg::kN;
+  const int c = tid & 15, nb = tid >> 4;
+  const int k = kt * 128 + 8 * c;
+  const bool k_ok = k < b.k;
+  const uint32_t d0 = dst + uint32_t((c >> 3) * kN * 128 + nb * 128 + (((c & 7) ^ nb) << 4));
+  const uint8_t* x = static_cast<const uint8_t*>(b.x);
+#pragma unroll 4
+  for (int i = 0; i < kN / 8; ++i) {
+    const int tok = __shfl_sync(0xFFFFFFFFu, (i < 16 ? tok0 : tok1), i & 15, 16);
+    const bool ok = k_ok && (tok >= 0);
+    const uint8_t* src = ok ? (x + (int64_t(tok) * b.x_ld + k) * 2) : x;
+    ptx::cp_async_16(d0 + uint32_t(i * 1024), src, ok ? 16u : 0u);
+  }
+}
+
 // On-the-fly NVFP4 MoE gather (BSrc::tiled == 2): producer threads read packed FP4 codes + E4M3
 // scales directly from activations and store dequantized FP16 values into B SMEM (SW128 layout)
 // with zero extra SMEM and zero extra barriers.
@@ -270,6 +290,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
   constexpr bool a_tma = kATma;
   const bool a_halves = cmode == ACodeLoad::kTmaHalves;
   const bool b_bulk = !kBFp4 && (g.b.tiled == 1);
+  const bool b_moe_flat = !kBFp4 && !Cfg::kRaw && !Cfg::kQ8 && (g.b.tiled == 3);
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + 127) / 128;
   const int b_k_tiles = (g.b.k + 127) / 128;
@@ -294,6 +315,18 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
         if constexpr (Cfg::kN > 128) {
           const int r1 = rb + 128 + 16 * j;
           if (r1 < ti.n_valid) tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+        }
+      }
+      int m_tok0 = -1, m_tok1 = -1;
+      if constexpr (!kBFp4 && !Cfg::kRaw && !Cfg::kQ8) {
+        if (b_moe_flat) {
+          const int c = tid & 15, nb = tid >> 4;
+          const int r0 = nb + 8 * c;
+          if (r0 < ti.n_valid) m_tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
+          if constexpr (Cfg::kN > 128) {
+            const int r1 = nb + 128 + 8 * c;
+            if (r1 < ti.n_valid) m_tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+          }
         }
       }
 #pragma unroll 1
@@ -344,9 +377,24 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
           ptx::mbar_arrive(full);
         } else {
           if (!b_bulk) {
-            b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
-            if (has_hi) {
-              b_gather<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), ti.n0, kt + 1, tid);
+            if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
+              if (b_moe_flat) {
+                b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff), m_tok0, m_tok1, kt, tid);
+                if (has_hi) {
+                  b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), m_tok0, m_tok1,
+                                    kt + 1, tid);
+                }
+              } else {
+                b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
+                if (has_hi) {
+                  b_gather<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), ti.n0, kt + 1, tid);
+                }
+              }
+            } else {
+              b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
+              if (has_hi) {
+                b_gather<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), ti.n0, kt + 1, tid);
+              }
             }
           }
           ptx::cp_async_arrive_noinc(full);
@@ -372,6 +420,18 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
       if constexpr (Cfg::kN > 128) {
         const int r1 = rb + 128 + 16 * j;
         if (r1 < ti.n_valid) tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+      }
+    }
+    int m_tok0 = -1, m_tok1 = -1;
+    if constexpr (!kBFp4 && !Cfg::kRaw && !Cfg::kQ8) {
+      if (b_moe_flat) {
+        const int c = tid & 15, nb = tid >> 4;
+        const int r0 = nb + 8 * c;
+        if (r0 < ti.n_valid) m_tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
+        if constexpr (Cfg::kN > 128) {
+          const int r1 = nb + 128 + 8 * c;
+          if (r1 < ti.n_valid) m_tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+        }
       }
     }
 #pragma unroll 1
@@ -416,7 +476,17 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
         ptx::fence_proxy_async_smem();
         ptx::mbar_arrive(full);
       } else {
-        if (!b_bulk) b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
+        if (!b_bulk) {
+          if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
+            if (b_moe_flat) {
+              b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff), m_tok0, m_tok1, kt, tid);
+            } else {
+              b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
+            }
+          } else {
+            b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
+          }
+        }
         ptx::cp_async_arrive_noinc(full);
         if (smode == ASfLoad::kBytes) ptx::mbar_arrive(full);
       }

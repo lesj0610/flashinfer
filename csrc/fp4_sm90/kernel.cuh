@@ -167,6 +167,13 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
         << "SM90 FP4 GEMM: invalid on-the-fly NVFP4 gather arguments";
     TVM_FFI_CHECK(g.sched.expert_offset != nullptr, ValueError)
         << "SM90 FP4 GEMM: on-the-fly NVFP4 gather requires an expert schedule";
+  } else if (b.tiled == 3) {
+    TVM_FFI_CHECK(!Cfg::kRaw && !Cfg::kQ8, ValueError)
+        << "SM90 FP4 GEMM: flat MoE gather (tiled == 3) is not supported for raw/Q8";
+    TVM_FFI_CHECK(b.permuted_src != nullptr && b.top_k >= 1 && b.x_ld >= b.k && b.x_ld % 8 == 0 &&
+                      g.sched.expert_offset != nullptr,
+                  ValueError)
+        << "SM90 FP4 GEMM: invalid flat MoE gather (tiled == 3) arguments";
   }
   if constexpr (Cfg::kRaw) {
     TVM_FFI_CHECK(b.tiled == 1 && b.sa != nullptr && (reinterpret_cast<uintptr_t>(b.sa) & 15) == 0,

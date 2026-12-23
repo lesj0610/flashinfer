@@ -160,12 +160,14 @@ struct ASrc {
 };
 
 struct BSrc {
-  const void* x;  // BF16/FP16 activations: [tokens, k] (tiled == 0), B tiles (tiled == 1), or
-                  // NVFP4 packed codes [tokens, k / 2] (tiled == 2, on-the-fly MoE gather)
+  const void* x;  // BF16/FP16 activations: [tokens, k] (tiled == 0), B tiles (tiled == 1),
+                  // NVFP4 packed codes [tokens, k / 2] (tiled == 2, on-the-fly MoE gather), or
+                  // flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k (tiled == 3)
   int tokens;     // expanded rows (MoE: tokens * top_k after routing) or dense M
   int k;
-  int64_t x_ld;   // elements between rows of x (tiled == 0), or bytes between rows (tiled == 2)
-  uint8_t tiled;  // 0: row-major, 1: SW128 B tiles, 2: on-the-fly NVFP4 MoE gather (sa = x_sf)
+  int64_t x_ld;   // elements between rows of x (tiled == 0 or 3), or bytes between rows (tiled == 2)
+  uint8_t tiled;  // 0: row-major, 1: SW128 B tiles, 2: on-the-fly NVFP4 MoE gather (sa = x_sf),
+                  // 3: flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k
   // Cfg::kQ8: log2 correction of the e4m3 embeddings, 6 (MXFP8 activations: weights are
   // E2M1 * 2^-6) or 12 (MXFP4 activations: both operands are E2M1 * 2^-6).
   uint8_t q8_c;
@@ -176,8 +178,8 @@ struct BSrc {
   // bytes (b_tile_byte8 layout) and sa the u16 scale + flag blocks of b_sa_byte8, (kN * 9) bytes
   // per (n-tile, K tile). tiled == 2: NVFP4 activation block scales (x_sf). Null otherwise.
   const uint8_t* sa;
-  const int32_t* permuted_src;  // tiled == 2: [tokens] expanded row -> token * top_k + slot
-  int32_t top_k;                // tiled == 2: top_k divisor for permuted_src -> token index
+  const int32_t* permuted_src;  // tiled == 2 or 3: [tokens] expanded row -> token * top_k + slot
+  int32_t top_k;                // tiled == 2 or 3: top_k divisor for permuted_src -> token index
 };
 
 struct EpiArgs {
@@ -364,6 +366,9 @@ struct PrepArgs {
   // Null: none (per token, row_quant writes those tiles whole).
   void* act_tiles;
   int act_k;
+  // 1: dequantize NVFP4 input once into flat [tokens, k] FP16/BF16 rows in x_tiles (L2-warm)
+  // for GEMM1's b_gather_moe (BSrc::tiled == 3).
+  uint8_t x_flat;
 };
 
 // Token-wise quantization of the GEMM2 input after the GEMM1 epilogue (K3 row_quant.cuh).

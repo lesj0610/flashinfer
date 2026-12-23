@@ -1094,7 +1094,15 @@ void fp4_moe_sm90_run(
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16) && kModuleF16 &&
+      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  if (g1_fp4_flat) {
+    TVM_FFI_ICHECK_GE(moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)),
+                      size_t(tokens) * size_t(hidden) * 2)
+        << "x_tiles workspace too small for flat FP16 activations";
+  }
   prep.x_tiles = g1_fp4_gather ? nullptr : at(l.x_tiles);
+  prep.x_flat = g1_fp4_flat ? 1 : 0;
   prep.tok_scale = nullptr;
   prep.workspace = at(l.prep);
   if (n1 != n2) {
@@ -1173,6 +1181,14 @@ void fp4_moe_sm90_run(
     g1.b.sa = prep.x_sf;
     g1.b.x_sf_cols = prep.x_sf_cols;
     g1.b.x_sf_swz = (x_fmt == int64_t(XFmt::kNvfp4Swz128x4)) ? 1 : 0;
+    g1.b.permuted_src = prep.permuted_src;
+    g1.b.top_k = top_k;
+  } else if (g1_fp4_flat) {
+    g1.b.x = prep.x_tiles;
+    g1.b.tokens = rows;
+    g1.b.k = hidden;
+    g1.b.x_ld = hidden;
+    g1.b.tiled = 3;
     g1.b.permuted_src = prep.permuted_src;
     g1.b.top_k = top_k;
   } else {
