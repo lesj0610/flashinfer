@@ -115,8 +115,7 @@ __device__ __forceinline__ void nvfp4_sf4_to_packed2x2(uint8_t b0, uint8_t b1, u
 
 template <typename DTypeQ>
 __device__ __forceinline__ void nvfp4_sf2_to_packed2_pair(
-    uint16_t sf2,
-    std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>& scale0,
+    uint16_t sf2, std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>& scale0,
     std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>& scale1) {
   using packed2 = std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>;
 #if !defined(FLASHINFER_HARDWARE_FP8_CONVERSION_ENABLED)
@@ -136,8 +135,7 @@ __device__ __forceinline__ void nvfp4_sf2_to_packed2_pair(
     const uint32_t out = (q & 0x80008000u) | ((q & 0x7f007f00u) >> 4);
     constexpr uint32_t BIAS = (120u + 127u) << 23;
     const __nv_bfloat162 bias_reg = __float2bfloat162_rn(*reinterpret_cast<const float*>(&BIAS));
-    const __nv_bfloat162 s01 =
-        __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&out), bias_reg);
+    const __nv_bfloat162 s01 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&out), bias_reg);
     const uint32_t s01_u = *reinterpret_cast<const uint32_t*>(&s01);
     const uint32_t s0_u = __byte_perm(s01_u, s01_u, 0x1010u);
     const uint32_t s1_u = __byte_perm(s01_u, s01_u, 0x3232u);
@@ -183,8 +181,8 @@ __host__ __device__ __forceinline__ constexpr bool can_use_compact_fp4_smem(bool
   return repack_active && is_fp4_type_v<typename KTraits::DTypeKV> &&
          (KTraits::POS_ENCODING_MODE != PosEncodingMode::kRoPELlama) &&
          !KTraits::USE_KV_SHARED_SMEM && !KTraits::USE_VO_SPLIT &&
-         (KTraits::SWIZZLE_MODE_KV == SwizzleMode::k128B) &&
-         (KTraits::HEAD_DIM_QK % 128 == 0) && (KTraits::HEAD_DIM_VO % 128 == 0) &&
+         (KTraits::SWIZZLE_MODE_KV == SwizzleMode::k128B) && (KTraits::HEAD_DIM_QK % 128 == 0) &&
+         (KTraits::HEAD_DIM_VO % 128 == 0) &&
          (KTraits::CTA_TILE_KV % (KTraits::NUM_WARPS * 8) == 0);
 }
 
@@ -3341,9 +3339,8 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
 template <typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void SinglePrefillWithKVCacheKernel(
     const __grid_constant__ Params params) {
-#if defined(__CUDA_ARCH__) &&                               \
-    ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) ||   \
-     (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) || \
+                               (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
   if constexpr (allow_compact_fp4_v<KTraits>) {
     (void)params;
     __trap();
@@ -3528,11 +3525,11 @@ cudaError_t SinglePrefillWithKVCacheDispatched(Params params, typename Params::D
               // Host-side 16B alignment check selects the compact 128b kernel on SM8x without
               // adding a runtime branch inside the KV loop; unaligned inputs use the
               // bit-identical padded kernel.
-              const bool aligned_16b =
-                  is_16b_aligned_ptr(params.k) && is_16b_aligned_ptr(params.v) &&
-                  (((params.k_stride_n | params.k_stride_h | params.v_stride_n |
-                     params.v_stride_h) &
-                    15u) == 0u);
+              const bool aligned_16b = is_16b_aligned_ptr(params.k) &&
+                                       is_16b_aligned_ptr(params.v) &&
+                                       (((params.k_stride_n | params.k_stride_h |
+                                          params.v_stride_n | params.v_stride_h) &
+                                         15u) == 0u);
               if (cc_major == FLASHINFER_COMPACT_FP4_ARCH_MAJOR && !disable_repack && aligned_16b) {
                 kernel = SinglePrefillWithKVCacheKernel<CompactFp4KernelTraits<KTraits>, Params>;
               }
@@ -3643,9 +3640,8 @@ __device__ __forceinline__ void vosplit_write_o(
 template <typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKVCacheKernel(
     const __grid_constant__ Params params) {
-#if defined(__CUDA_ARCH__) &&                               \
-    ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) ||   \
-     (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) || \
+                               (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
   if constexpr (allow_compact_fp4_v<KTraits>) {
     (void)params;
     __trap();
@@ -3906,11 +3902,11 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
       if constexpr (kCompactFp4Smem) {
         const uint32_t row_base = warp_idx * 8 + lane_idx / 4;
         const uint32_t col_base = lane_idx % 4;
-        k_ptr = k + static_cast<size_t>(kv_indptr[request_idx] + chunk_start + row_base) *
-                        k_stride_n +
+        k_ptr = k +
+                static_cast<size_t>(kv_indptr[request_idx] + chunk_start + row_base) * k_stride_n +
                 static_cast<size_t>(kv_head_idx) * k_stride_h + col_base * 16;
-        v_ptr = v + static_cast<size_t>(kv_indptr[request_idx] + chunk_start + row_base) *
-                        v_stride_n +
+        v_ptr = v +
+                static_cast<size_t>(kv_indptr[request_idx] + chunk_start + row_base) * v_stride_n +
                 static_cast<size_t>(kv_head_idx) * v_stride_h + col_base * 16;
       } else {
         k_ptr = k +
@@ -5032,8 +5028,7 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
 #pragma unroll
             for (uint32_t i = 0; i < NUM_COMPACT_KV_OFFSETS; ++i) {
               uint32_t page_iter, entry_idx;
-              const uint32_t logical_row =
-                  warp_idx * 8 + lane_idx / 4 + KTraits::NUM_WARPS * 8 * i;
+              const uint32_t logical_row = warp_idx * 8 + lane_idx / 4 + KTraits::NUM_WARPS * 8 * i;
               paged_kv.page_size.divmod(packed_page_iter_base + logical_row, page_iter, entry_idx);
               const uint32_t feat_idx = (lane_idx % 4) * 16;
               thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
@@ -5053,7 +5048,8 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
                                             lane_idx / KV_THR_LAYOUT_COL +
                                             KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
                                         page_iter, entry_idx);
-              // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to fp8
+              // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to
+              // fp8
               constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
               const uint32_t feat_idx =
                   (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
@@ -5371,9 +5367,8 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
 template <bool SAME_KV_STRIDES, typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVCacheKernel(
     const __grid_constant__ Params params) {
-#if defined(__CUDA_ARCH__) &&                               \
-    ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) ||   \
-     (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) || \
+                               (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
   if constexpr (allow_compact_fp4_v<KTraits>) {
     (void)params;
     __trap();
@@ -5818,8 +5813,7 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
                 (((params.paged_kv.stride_page | params.paged_kv.stride_n |
                    params.paged_kv.stride_h |
                    (SAME_KV_STRIDES ? 0u
-                                    : (params.paged_kv.v_stride_page |
-                                       params.paged_kv.v_stride_n |
+                                    : (params.paged_kv.v_stride_page | params.paged_kv.v_stride_n |
                                        params.paged_kv.v_stride_h))) &
                   15u) == 0u);
             if (cc_major == FLASHINFER_COMPACT_FP4_ARCH_MAJOR && !disable_repack && aligned_16b) {
