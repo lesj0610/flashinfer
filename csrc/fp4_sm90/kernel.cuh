@@ -51,39 +51,46 @@ constexpr size_t fp4_sm90_gemm_smem_bytes() {
 }
 
 template <class Cfg>
-__global__ void __launch_bounds__(384, 1)
+__global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
     fp4_sm90_gemm(const __grid_constant__ GemmArgs args, const __grid_constant__ CUtensorMap map0,
                   const __grid_constant__ CUtensorMap map1) {
   using P = SmemPlan<Cfg>;
-  static_assert(Cfg::kThreads == 384, "one producer and two consumer warp groups");
-  static_assert(fp4_sm90_gemm_smem_bytes<Cfg>() <= size_t(kSmemLimit), "shared memory");
+  static_assert(Cfg::kThreads == (Cfg::kCp2 ? 256 : 384),
+                "two compute warp groups (cp2) or one producer and two consumer warp groups");
+  static_assert(fp4_sm90_gemm_smem_bytes<Cfg>() <=
+                    size_t(Cfg::kCp2 ? kSmemLimitCp2 : kSmemLimit),
+                "shared memory");
   constexpr int kStaging = epi_staging_bytes<Cfg>();
   extern __shared__ __align__(1024) uint8_t fp4_sm90_smem[];
   const uint32_t smem = (ptx::smem_u32(fp4_sm90_smem) + 1023u) & ~1023u;
-  const uint32_t bar0 = smem + uint32_t(P::kStagingOff + kStaging);
-  const Bars bars{bar0, bar0 + 8u * Cfg::kStages, bar0 + 16u * Cfg::kStages};
   const int tid = threadIdx.x;
-  if (tid == 0) {
-    // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4 gather stores).
-    const bool need_sts_arrive =
-        (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || (kFp4Gather<Cfg> && args.b.tiled == 2);
-    const uint32_t full_count = 129u + (need_sts_arrive ? 128u : 0u);
-#pragma unroll 1
-    for (int s = 0; s < Cfg::kStages; ++s) {
-      ptx::mbar_init(bars.full + 8u * s, full_count);
-      ptx::mbar_init(bars.empty + 8u * s, 8u);  // one arrival per consumer warp
-      if constexpr (P::kN2) ptx::mbar_init(bars.full2 + 8u * s, 128u);
-    }
-    ptx::fence_mbar_init();
-  }
-  __syncthreads();
-  if (tid < 128) {
-    ptx::setmaxnreg_dec<Cfg::kProducerRegs>();
-    producer_loop<Cfg>(args, &map0, &map1, smem, bars, tid);
+  if constexpr (Cfg::kCp2) {
+    cp2_loop<Cfg>(args, smem, tid);
   } else {
-    ptx::setmaxnreg_inc<Cfg::kConsumerRegs>();
-    const int ct = tid - 128;
-    consumer_loop<Cfg>(args, smem, bars, ct >> 7, (ct >> 5) & 3, ct & 31);
+    const uint32_t bar0 = smem + uint32_t(P::kStagingOff + kStaging);
+    const Bars bars{bar0, bar0 + 8u * Cfg::kStages, bar0 + 16u * Cfg::kStages};
+    if (tid == 0) {
+      // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4 gather stores).
+      const bool need_sts_arrive =
+          (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || (kFp4Gather<Cfg> && args.b.tiled == 2);
+      const uint32_t full_count = 129u + (need_sts_arrive ? 128u : 0u);
+#pragma unroll 1
+      for (int s = 0; s < Cfg::kStages; ++s) {
+        ptx::mbar_init(bars.full + 8u * s, full_count);
+        ptx::mbar_init(bars.empty + 8u * s, 8u);  // one arrival per consumer warp
+        if constexpr (P::kN2) ptx::mbar_init(bars.full2 + 8u * s, 128u);
+      }
+      ptx::fence_mbar_init();
+    }
+    __syncthreads();
+    if (tid < 128) {
+      ptx::setmaxnreg_dec<Cfg::kProducerRegs>();
+      producer_loop<Cfg>(args, &map0, &map1, smem, bars, tid);
+    } else {
+      ptx::setmaxnreg_inc<Cfg::kConsumerRegs>();
+      const int ct = tid - 128;
+      consumer_loop<Cfg>(args, smem, bars, ct >> 7, (ct >> 5) & 3, ct & 31);
+    }
   }
 }
 
@@ -197,7 +204,8 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
 template <class Cfg>
 void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream) {
   constexpr size_t kSmem = fp4_sm90_gemm_smem_bytes<Cfg>();
-  static_assert(kSmem <= size_t(kSmemLimit), "configuration exceeds the shared memory limit");
+  constexpr size_t kLim = Cfg::kCp2 ? size_t(kSmemLimitCp2) : size_t(kSmemLimit);
+  static_assert(kSmem <= kLim, "configuration exceeds the shared memory limit");
   check_fp4_sm90_gemm_args<Cfg>(args);
   if constexpr (!Cfg::kWide) {
     // After the argument checks: the scale row terms are only derived from a validated geometry.
@@ -211,13 +219,19 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   if (tiles == 0) return;
   TVM_FFI_CHECK(num_sms > 0, ValueError) << "SM90 FP4 GEMM: num_sms must be positive";
   CUtensorMap map0, map1;
-  make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kK256);
+  if constexpr (!Cfg::kCp2) {
+    make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kK256);
+  } else {
+    std::memset(&map0, 0, sizeof(map0));
+    std::memset(&map1, 0, sizeof(map1));
+  }
   auto* kernel = fp4_sm90_gemm<Cfg>;
   cudaError_t err =
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
-  const int grid = int(tiles < num_sms ? tiles : num_sms);
+  const int64_t max_grid = Cfg::kCp2 ? int64_t(num_sms) * 2 : int64_t(num_sms);
+  const int grid = int(tiles < max_grid ? tiles : max_grid);
   kernel<<<grid, Cfg::kThreads, kSmem, stream>>>(args, map0, map1);
   err = cudaGetLastError();
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
