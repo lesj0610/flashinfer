@@ -657,14 +657,16 @@ class TuningConfig:
             samples. Candidates near the leader are always fully sampled.
             ``None`` disables it.
         early_stop_samples: Samples taken before the early-stop check.
-        reconfirm_margin: Relative margin in ``[0, 1)`` for unbiased
-            alternating reconfirmation of near-fastest tactics before final
-            selection. ``0`` (default) disables it. Unlike ``tie_tolerance``,
-            this never prefers earlier-enumerated tactics; it re-times up to
-            three contenders within ``reconfirm_margin`` of the initial
-            fastest in two alternating rounds to cancel thermal or clock drift.
-            Affects measurement precision only, not cache identity or tactic
-            compatibility.
+        reconfirm_margin: Relative margin in ``[0, 1)`` for alternating
+            reconfirmation of near-fastest tactics before final selection.
+            ``0`` (default) disables it. Re-times up to three contenders within
+            ``reconfirm_margin`` of the initial fastest in two alternating
+            rounds to reduce first-order linear thermal or clock drift (does
+            not remove nonlinear step shifts, pool truncation beyond three
+            contenders, or equal-time index tie-breaking). Applies no
+            enumeration-order preference itself; if ``tie_tolerance`` is also
+            set, it runs afterward on the reconfirmed pool. Affects
+            measurement only, not cache identity or tactic compatibility.
     """
 
     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
@@ -1338,11 +1340,17 @@ def autotune(
         reconfirm_margin: Relative time difference, in ``[0, 1)``, within
             which near-fastest tactics are re-timed head-to-head in two
             alternating rounds (at most three contenders alongside the initial
-            fastest) to cancel thermal or clock drift without enumeration-order
-            bias. Unlike ``tie_tolerance``, this picks the reconfirmed fastest
-            regardless of enumeration order. ``0`` disables it explicitly;
-            ``None`` inherits the enclosing context or each operation's
-            ``TuningConfig.reconfirm_margin``. Not part of the cache identity.
+            fastest) to reduce first-order linear thermal or clock drift (does
+            not eliminate nonlinear step shifts, pool truncation beyond three
+            contenders, or equal-time enumeration-index tie-breaking). Applies
+            no enumeration-order preference itself; when combined with
+            ``tie_tolerance > 0``, reconfirmation runs first and
+            ``tie_tolerance`` then settles remaining close ties within the
+            reconfirmed pool (which may prefer an earlier-enumerated tactic).
+            ``0`` disables it explicitly; ``None`` inherits the enclosing
+            context or each operation's ``TuningConfig.reconfirm_margin``.
+            Must match across distributed tuning ranks. Not part of the cache
+            identity.
         moe_search_strategy: Strategy for uncached ordinary MoE searches only.
             ``None`` inherits an enclosing context, defaulting to
             ``FLASHINFER_MOE_SEARCH_STRATEGY`` (``"factorized"`` unless set).
@@ -1543,9 +1551,7 @@ def autotune(
         tie_tolerance if tie_tolerance is not None else current_tie_tolerance
     )
     new_reconfirm_margin = (
-        reconfirm_margin
-        if reconfirm_margin is not None
-        else current_reconfirm_margin
+        reconfirm_margin if reconfirm_margin is not None else current_reconfirm_margin
     )
     pushed = (
         tuning_buckets is not None
@@ -3949,9 +3955,20 @@ class AutoTuner:
                 if _tune_process_group is None:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
+            effective_reconfirm_margin = (
+                self._override_reconfirm_margin
+                if self._override_reconfirm_margin is not None
+                else tuning_config.reconfirm_margin
+            )
+            effective_tie_tolerance = self._tie_tolerance
             _check_tuning_group_phase(
                 ("profiles", custom_op),
-                (len(profiles), self._profiling_policy(tuning_config)),
+                (
+                    len(profiles),
+                    self._profiling_policy(tuning_config),
+                    effective_reconfirm_margin,
+                    effective_tie_tolerance,
+                ),
                 plan_error,
             )
             # Record the total configs to try
@@ -4360,11 +4377,6 @@ class AutoTuner:
                                 prepared_input_batches,
                                 kwargs,
                             )
-                            effective_reconfirm_margin = (
-                                self._override_reconfirm_margin
-                                if self._override_reconfirm_margin is not None
-                                else tuning_config.reconfirm_margin
-                            )
                             reconfirmed = self._reconfirm_near_fastest(
                                 measured, retime, effective_reconfirm_margin
                             )
@@ -4375,34 +4387,22 @@ class AutoTuner:
                                     for i in pool_order
                                 ]
                                 local_winner = self._settle_near_ties(
-                                    pool_measured, retime, self._tie_tolerance
+                                    pool_measured, retime, effective_tie_tolerance
                                 )
                                 winner = pool_order[local_winner]
-                                survivors = [
-                                    i for i in pool_order if reconfirmed[i] < float("inf")
-                                ]
                                 total_finite = sum(
                                     1
                                     for i, (t, _, _) in enumerate(measured)
                                     if reconfirmed.get(i, t) < float("inf")
                                 )
-                                if len(survivors) >= 2:
-                                    selection_record = self._selection_record(
-                                        [t for t, _, _ in pool_measured],
-                                        local_winner,
-                                        candidates=total_finite,
-                                    )
-                                else:
-                                    merged_times = [
-                                        reconfirmed.get(i, t)
-                                        for i, (t, _, _) in enumerate(measured)
-                                    ]
-                                    selection_record = self._selection_record(
-                                        merged_times, winner
-                                    )
+                                selection_record = self._selection_record(
+                                    [t for t, _, _ in pool_measured],
+                                    local_winner,
+                                    candidates=total_finite,
+                                )
                             else:
                                 winner = self._settle_near_ties(
-                                    measured, retime, self._tie_tolerance
+                                    measured, retime, effective_tie_tolerance
                                 )
                                 selection_record = self._selection_record(
                                     [t for t, _, _ in measured], winner
@@ -4663,9 +4663,10 @@ class AutoTuner:
         """How the tactic at ``times[winner]`` was chosen, saved with its entry.
 
         ``runner_up_ms`` is the fastest other candidate's time and ``margin``
-        is ``runner_up_ms / time_ms - 1``. When ``reconfirm_margin`` ran and
-        at least two pool candidates survived, ``times`` holds their reconfirmed
-        means and ``candidates`` preserves the total finite candidate count.
+        is ``runner_up_ms / time_ms - 1``. When ``reconfirm_margin`` ran,
+        ``times`` holds only the reconfirmed pool means (so ``runner_up_ms``
+        and ``margin`` are ``None`` if only one pool candidate survived) and
+        ``candidates`` preserves the total finite candidate count.
         When ``tie_tolerance`` kept an earlier-enumerated tactic over a faster
         one, ``runner_up_ms`` is below ``time_ms`` and ``margin`` is negative.
         """
@@ -4689,13 +4690,15 @@ class AutoTuner:
         retime: Callable[[int, Any], float],
         margin: float,
     ) -> dict[int, float] | None:
-        """Re-time near-fastest tactics in alternating rounds without order bias.
+        """Re-time near-fastest tactics in alternating rounds.
 
         Selects the initial fastest candidate and up to
         ``_RECONFIRM_MAX_CONTENDERS`` contenders within ``margin`` of it,
         ordered by ``(time_ms, enumeration_index)``. Runs ``_RECONFIRM_ROUNDS``
-        rounds reversing the order each round (ABBA / ABCCBA / ABCDDCBA) so
-        thermal or clock drift favors no candidate. Returns a mapping from
+        rounds reversing the order each round (ABBA / ABCCBA / ABCDDCBA) to
+        reduce first-order linear thermal or clock drift; nonlinear step
+        changes, pool truncation beyond ``_RECONFIRM_MAX_CONTENDERS``, and
+        equal-time index tie-breaking still apply. Returns a mapping from
         candidate index to re-timed mean (or ``inf`` on failure), or ``None``
         when reconfirmation is skipped or every candidate in the pool failed.
         """

@@ -490,18 +490,26 @@ shape. The default, ``0``, keeps the fastest. The tolerance is not part of the
 cache identity, and ``AutoTuner.rank_tactics`` with ``k > 1`` and custom tuning
 protocols ignore it.
 
-To cancel thermal or clock drift without biasing selection toward earlier
-tactics, set ``reconfirm_margin`` (via ``autotune(True, reconfirm_margin=0.05)``
-or ``TuningConfig(reconfirm_margin=0.05)``). When at least one other tactic
+To reduce first-order linear thermal or clock drift without preferring
+earlier-enumerated tactics, set ``reconfirm_margin`` (via
+``autotune(True, reconfirm_margin=0.05)`` or
+``TuningConfig(reconfirm_margin=0.05)``). When at least one other tactic
 measures within ``reconfirm_margin`` of the initial fastest, the fastest tactic
 and up to three closest contenders are re-timed head-to-head over two
 alternating rounds (for example, ``[A, B, B, A]`` or ``[A, B, C, C, B, A]``).
-The reconfirmed means then determine the winner without enumeration-order bias
-(if ``tie_tolerance`` is also set, it runs afterward on the reconfirmed pool),
-and the selection record reflects the reconfirmed means while keeping the total
-finite candidate count. Clear winners incur zero extra measurements. The default,
-``0.0``, disables reconfirmation, and the margin is not part of the cache
-identity.
+The reconfirmed means then determine the winner from that pool. Alternating two
+rounds does not eliminate nonlinear step shifts, contenders omitted by the
+initial margin or three-contender cap, or equal-time enumeration-index
+tie-breaking. When both ``reconfirm_margin`` and ``tie_tolerance`` are set,
+reconfirmation runs first and ``tie_tolerance`` then settles remaining close
+ties within the reconfirmed pool (which may prefer an earlier-enumerated
+tactic). The selection record always uses the reconfirmed pool means
+(``runner_up_ms`` and ``margin`` are ``null`` if only one pool candidate
+survives) while keeping the total finite candidate count. Clear winners incur
+zero extra measurements. All distributed tuning ranks must use the same
+``reconfirm_margin`` and ``tie_tolerance`` (enforced by the group plan check).
+The default, ``0.0``, disables reconfirmation, and the margin is not part of
+the cache identity.
 
 The sample budget is ``AutoTuner.get().repeat``, the number of timed runs of each
 tactic (default 10; some operations set their own through

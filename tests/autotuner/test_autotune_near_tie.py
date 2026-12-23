@@ -1,6 +1,8 @@
 """Settling near-tied tactics with tie_tolerance and reconfirm_margin."""
 
 import json
+from pathlib import Path
+import sys
 
 import pytest
 import torch
@@ -9,6 +11,7 @@ from flashinfer import autotune
 from flashinfer.autotuner import AutoTuner, TuningConfig
 from flashinfer.autotuner import autotuner as autotuner_module
 
+from .distributed_utils import run_rank_workers
 from .utils import DummyRunner, reset_autotuner
 
 INPUTS = [torch.empty((16, 32), dtype=torch.float32)]
@@ -209,13 +212,16 @@ def test_reconfirm_isolates_pool_from_phase1_thermal_drift(
     }
 
 
-def test_reconfirm_single_survivor_records_merged_times(
+def test_reconfirm_single_survivor_records_pool_only_metadata(
     monkeypatch, tmp_path, same_environment
 ):
+    # Non-pool tactic 2 measured 1.12 in phase 1 (below reconfirmed survivor 1.20).
+    # Metadata must remain pool-only (runner_up_ms/margin = None) rather than
+    # synthesizing a fake negative margin against a stale phase-1 measurement.
     times = {
         0: [1.00, RuntimeError("boom")],
-        1: [1.03, 1.05],
-        2: [1.50],
+        1: [1.03, 1.20],
+        2: [1.12],
     }
     tactic, _, selection = _choose(
         monkeypatch,
@@ -225,9 +231,9 @@ def test_reconfirm_single_survivor_records_merged_times(
     )
     assert tactic == 1
     assert selection == {
-        "time_ms": 1.05,
-        "runner_up_ms": 1.5,
-        "margin": round(1.5 / 1.05 - 1.0, 6),
+        "time_ms": 1.2,
+        "runner_up_ms": None,
+        "margin": None,
         "candidates": 2,
     }
 
@@ -308,3 +314,115 @@ def test_override_stack_four_tuple_compatibility():
     finally:
         stack.pop()
     assert stack == []
+
+
+_DIST_WORKER = r"""
+import datetime, os
+import torch
+import torch.distributed as dist
+from flashinfer.autotuner import (
+    AutoTuner,
+    TunableRunner,
+    TuningConfig,
+    autotune,
+    set_autotune_process_group,
+)
+from flashinfer.autotuner.autotuner import _TuningGroupError
+
+rank = int(os.environ["RANK"])
+world = int(os.environ["WORLD_SIZE"])
+dist.init_process_group(
+    "gloo",
+    init_method="file://" + os.environ["STORE"],
+    rank=rank,
+    world_size=world,
+    timeout=datetime.timedelta(seconds=25),
+)
+torch.cuda.is_current_stream_capturing = lambda: False
+torch.cuda.empty_cache = lambda: None
+set_autotune_process_group(dist.group.WORLD)
+
+calls = []
+remaining = {}
+
+
+class Runner(TunableRunner):
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1]
+
+    def forward(self, inputs, tactic=-1, **kwargs):
+        return inputs[0]
+
+
+def fake_profile(self, runner, inputs, tactic, *args, **kwargs):
+    calls.append(tactic)
+    seq = remaining[tactic]
+    local_time = seq.pop(0) if len(seq) > 1 else seq[0]
+    t = torch.tensor([local_time], dtype=torch.float64)
+    dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    return t.item() / world
+
+
+AutoTuner._profile_single_kernel = fake_profile
+
+try:
+    inputs = [torch.empty((16, 32), dtype=torch.float32)]
+    for case in ("reconfirm_mismatch", "tie_mismatch", "reconfirm_agree"):
+        calls.clear()
+        if case == "reconfirm_agree":
+            # Skewed per-rank initial timings reduce to 0=1.00, 1=1.04;
+            # alternating ABBA reconfirmation reduces to 0=1.05, 1=0.98 -> tactic 1.
+            remaining = (
+                {0: [0.90, 1.00], 1: [1.04, 0.96]}
+                if rank == 0
+                else {0: [1.10, 1.10], 1: [1.04, 1.00]}
+            )
+            rm, tt = 0.05, 0.0
+            expect_fail = False
+        elif case == "reconfirm_mismatch":
+            remaining = {0: [1.0], 1: [1.02]}
+            rm, tt = (0.0 if rank == 0 else 0.05), 0.0
+            expect_fail = True
+        else:
+            remaining = {0: [1.0], 1: [1.02]}
+            rm, tt = 0.0, (0.0 if rank == 0 else 0.05)
+            expect_fail = True
+
+        tuner = AutoTuner(warmup=1, repeat=1)
+        AutoTuner._instance = tuner
+        runner = Runner()
+        failed = False
+        try:
+            with autotune(True, reconfirm_margin=rm, tie_tolerance=tt):
+                _, tactic = tuner.choose_one(f"dist_{case}", [runner], TuningConfig(), inputs)
+        except _TuningGroupError as exc:
+            failed = True
+            assert "mismatch" in str(exc), str(exc)
+
+        assert failed == expect_fail, (rank, case, failed)
+        if expect_fail:
+            assert not calls, (rank, case, calls)
+        else:
+            assert tactic == 1, (rank, case, tactic)
+            assert calls == [0, 1, 0, 1, 1, 0], (rank, case, calls)
+        dist.barrier()
+        print("OK", rank, case, flush=True)
+finally:
+    set_autotune_process_group(None)
+    dist.destroy_process_group()
+"""
+
+
+def test_distributed_reconfirm_and_tie_phase_agreement(tmp_path):
+    outputs, diagnostic = run_rank_workers(
+        tmp_path,
+        [[sys.executable, "-c", _DIST_WORKER]] * 2,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+        CUDA_VISIBLE_DEVICES="",
+        STORE=str(tmp_path / "rendezvous"),
+        FLASHINFER_AUTOTUNER_LOAD_FROM_FILE="0",
+    )
+    for rank, output in enumerate(outputs):
+        for case in ("reconfirm_mismatch", "tie_mismatch", "reconfirm_agree"):
+            assert f"OK {rank} {case}" in output, diagnostic
