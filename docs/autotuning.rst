@@ -505,7 +505,9 @@ reconfirmation runs first and ``tie_tolerance`` then settles remaining close
 ties within the reconfirmed pool (which may prefer an earlier-enumerated
 tactic). The selection record always uses the reconfirmed pool means
 (``runner_up_ms`` and ``margin`` are ``null`` if only one pool candidate
-survives) while keeping the total finite candidate count. Clear winners incur
+survives) while keeping the total finite candidate count. If every candidate in
+the pool fails during reconfirmation, tuning falls back to the initial sweep
+timings (so a failed candidate can still be selected). Clear winners incur
 zero extra measurements. All distributed tuning ranks must use the same
 ``reconfirm_margin`` and ``tie_tolerance`` (enforced by the group plan check).
 The default, ``0.0``, disables reconfirmation, and the margin is not part of

@@ -367,7 +367,12 @@ AutoTuner._profile_single_kernel = fake_profile
 
 try:
     inputs = [torch.empty((16, 32), dtype=torch.float32)]
-    for case in ("reconfirm_mismatch", "tie_mismatch", "reconfirm_agree"):
+    for case in (
+        "reconfirm_mismatch",
+        "tie_mismatch",
+        "reconfirm_agree",
+        "reconfirm_int_float_agree",
+    ):
         calls.clear()
         if case == "reconfirm_agree":
             # Skewed per-rank initial timings reduce to 0=1.00, 1=1.04;
@@ -378,6 +383,11 @@ try:
                 else {0: [1.10, 1.10], 1: [1.04, 1.00]}
             )
             rm, tt = 0.05, 0.0
+            expect_fail = False
+        elif case == "reconfirm_int_float_agree":
+            # int 0 on rank 0 and float 0.0 on rank 1 must agree cleanly.
+            remaining = {0: [1.0], 1: [1.02]}
+            rm, tt = (0 if rank == 0 else 0.0), (0 if rank == 1 else 0.0)
             expect_fail = False
         elif case == "reconfirm_mismatch":
             remaining = {0: [1.0], 1: [1.02]}
@@ -402,6 +412,9 @@ try:
         assert failed == expect_fail, (rank, case, failed)
         if expect_fail:
             assert not calls, (rank, case, calls)
+        elif case == "reconfirm_int_float_agree":
+            assert tactic == 0, (rank, case, tactic)
+            assert calls == [0, 1], (rank, case, calls)
         else:
             assert tactic == 1, (rank, case, tactic)
             assert calls == [0, 1, 0, 1, 1, 0], (rank, case, calls)
@@ -424,5 +437,10 @@ def test_distributed_reconfirm_and_tie_phase_agreement(tmp_path):
         FLASHINFER_AUTOTUNER_LOAD_FROM_FILE="0",
     )
     for rank, output in enumerate(outputs):
-        for case in ("reconfirm_mismatch", "tie_mismatch", "reconfirm_agree"):
+        for case in (
+            "reconfirm_mismatch",
+            "tie_mismatch",
+            "reconfirm_agree",
+            "reconfirm_int_float_agree",
+        ):
             assert f"OK {rank} {case}" in output, diagnostic

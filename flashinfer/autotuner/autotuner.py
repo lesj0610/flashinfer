@@ -4087,12 +4087,12 @@ class AutoTuner:
                 if _tune_process_group is None:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
-            effective_reconfirm_margin = (
+            effective_reconfirm_margin = float(
                 self._override_reconfirm_margin
                 if self._override_reconfirm_margin is not None
                 else tuning_config.reconfirm_margin
             )
-            effective_tie_tolerance = self._tie_tolerance
+            effective_tie_tolerance = float(self._tie_tolerance)
             # Use the existing plan reduction to avoid an extra collective
             # when any rank cannot reuse every profile from memory.
             batch_ready = _check_tuning_group_phase(
