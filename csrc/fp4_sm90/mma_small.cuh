@@ -703,20 +703,22 @@ __device__ __forceinline__ void mma4_loop(const GemmArgs& g, uint32_t smem, int 
         }
 
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-          const int k16_idx = g4 * 4 + ks;
-          uint32_t breg[kN8][2];
+        for (int kp = 0; kp < 2; ++kp) {
+          const int c16_k = g4 * 2 + kp;
+          uint32_t breg[2][kN8][2];
 #pragma unroll
-          for (int nb = 0; nb < kN8; ++nb) {
-            const int row = nb * 8 + lg;
-            const uint32_t bo =
-                b_smem + uint32_t((row * kMma4BStride + k16_idx * 16 + 2 * lq) * 2);
-            asm volatile("ld.shared.u32 %0, [%1];" : "=r"(breg[nb][0]) : "r"(bo));
-            asm volatile("ld.shared.u32 %0, [%1];" : "=r"(breg[nb][1]) : "r"(bo + 16u));
+          for (int h = 0; h < 2; ++h) {
+            const int k16_idx = g4 * 4 + kp * 2 + h;
+#pragma unroll
+            for (int nb = 0; nb < kN8; ++nb) {
+              const int row = nb * 8 + lg;
+              const uint32_t bo =
+                  b_smem + uint32_t((row * kMma4BStride + k16_idx * 16 + 2 * lq) * 2);
+              asm volatile("ld.shared.u32 %0, [%1];" : "=r"(breg[h][nb][0]) : "r"(bo));
+              asm volatile("ld.shared.u32 %0, [%1];" : "=r"(breg[h][nb][1]) : "r"(bo + 16u));
+            }
           }
 
-          const int c16_k = g4 * 2 + (ks >> 1);
-          const int half8 = (ks & 1) * 8;
 #pragma unroll
           for (int p = 0; p < kPairs; ++p) {
 #pragma unroll
@@ -725,17 +727,25 @@ __device__ __forceinline__ void mma4_loop(const GemmArgs& g, uint32_t smem, int 
               const int s1 = s0 + 8;
               const int swz0 = c16_k ^ (s0 & 7);
               // s1 = s0 + 8 implies (s1 & 7) == (s0 & 7), so swz1 == swz0.
-              const uint2 d0 = ptx::lds64(st + uint32_t(s0 * 128 + swz0 * 16 + half8));
-              const uint2 d1 = ptx::lds64(st + uint32_t(s1 * 128 + swz0 * 16 + half8));
-              const uint32_t packed = ptx::prmt(ptx::prmt(d0.x, d1.x, sel_pair),
-                                                ptx::prmt(d0.y, d1.y, sel_pair), 0x5410u);
-              const uint16_t sf2 = uint16_t(((sf_r0[p][u] >> (8 * ks)) & 0xFFu) |
-                                            (((sf_r1[p][u] >> (8 * ks)) & 0xFFu) << 8));
-              uint32_t areg[4];
-              dq_nvfp4_bytes_fold7_any(packed, sf2, areg);
+              const uint4 d0 = ptx::lds128(st + uint32_t(s0 * 128 + swz0 * 16));
+              const uint4 d1 = ptx::lds128(st + uint32_t(s1 * 128 + swz0 * 16));
 #pragma unroll
-              for (int nb = 0; nb < kN8; ++nb) {
-                mma_m16n8k16_f32_f16(acc[p][u][nb], areg, breg[nb]);
+              for (int h = 0; h < 2; ++h) {
+                const int ks = kp * 2 + h;
+                const uint32_t d0x = (h == 0) ? d0.x : d0.z;
+                const uint32_t d0y = (h == 0) ? d0.y : d0.w;
+                const uint32_t d1x = (h == 0) ? d1.x : d1.z;
+                const uint32_t d1y = (h == 0) ? d1.y : d1.w;
+                const uint32_t packed = ptx::prmt(ptx::prmt(d0x, d1x, sel_pair),
+                                                  ptx::prmt(d0y, d1y, sel_pair), 0x5410u);
+                const uint16_t sf2 = uint16_t(((sf_r0[p][u] >> (8 * ks)) & 0xFFu) |
+                                              (((sf_r1[p][u] >> (8 * ks)) & 0xFFu) << 8));
+                uint32_t areg[4];
+                dq_nvfp4_bytes_fold7_any(packed, sf2, areg);
+#pragma unroll
+                for (int nb = 0; nb < kN8; ++nb) {
+                  mma_m16n8k16_f32_f16(acc[p][u][nb], areg, breg[h][nb]);
+                }
               }
             }
           }

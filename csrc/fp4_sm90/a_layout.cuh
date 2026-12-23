@@ -245,6 +245,9 @@ FP4_SM90_HD bool a_sf_bulk_ok(const ASrc& a, AFmt f, bool gated, int cta_m) {
     return false;
   }
   if (!gated) return true;
+  if (a.pair == Pair::kUpGateHalves) {
+    return ((a.half_rows % 128) == 0) && (((cta_m / 2) % 128) == 0);
+  }
   return (a.pair == Pair::kGroupInterleave) && (a.pair_g > 0) && (a.pair_g <= 64) &&
          ((64 % a.pair_g) == 0);
 }
@@ -253,21 +256,24 @@ template <class Cfg>
 __device__ __forceinline__ void a_issue_sf_bulk(const ASrc& a, uint32_t dst_sf, int e, int m0,
                                                 int kt, uint32_t bar, bool has_hi = true) {
   const int64_t row_blk_stride = int64_t((a_sf_cols(a, Cfg::kAFmt) + 3) / 4) * 512;
-  if constexpr (Cfg::kK256) {
-    const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride + int64_t(kt * 4) * 512;
-    const uint32_t blk_bytes = has_hi ? 2048u : 1024u;
+  constexpr uint32_t kDstStep = Cfg::kK256 ? 2048u : 1024u;
+  const uint32_t blk_bytes = Cfg::kK256 ? (has_hi ? 2048u : 1024u) : 1024u;
+  const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride +
+                        int64_t(kt * (Cfg::kK256 ? 4 : 2)) * 512;
+  constexpr int kBlks = Cfg::kCtaM / 128;
 #pragma unroll
-    for (int mb = 0; mb < Cfg::kCtaM / 128; ++mb) {
-      ptx::bulk_g2s(dst_sf + uint32_t(mb * 2048), base + int64_t(m0 / 128 + mb) * row_blk_stride,
-                    blk_bytes, bar);
+  for (int mb = 0; mb < kBlks; ++mb) {
+    int row_blk = (m0 >> 7) + mb;
+    if constexpr (epi_gated(Cfg::kEpi) && kBlks >= 2) {
+      constexpr int kHalfBlks = kBlks / 2;
+      if (a.pair == Pair::kUpGateHalves) {
+        const int r_row =
+            (mb < kHalfBlks ? 0 : a.half_rows) + (m0 >> 1) + (mb % kHalfBlks) * 128;
+        row_blk = r_row >> 7;
+      }
     }
-  } else {
-    const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride + int64_t(kt * 2) * 512;
-#pragma unroll
-    for (int mb = 0; mb < Cfg::kCtaM / 128; ++mb) {
-      ptx::bulk_g2s(dst_sf + uint32_t(mb * 1024), base + int64_t(m0 / 128 + mb) * row_blk_stride,
-                    1024u, bar);
-    }
+    ptx::bulk_g2s(dst_sf + uint32_t(mb) * kDstStep, base + int64_t(row_blk) * row_blk_stride,
+                  blk_bytes, bar);
   }
 }
 

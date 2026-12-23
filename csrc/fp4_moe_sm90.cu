@@ -1107,12 +1107,12 @@ void fp4_moe_sm90_run(
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
-  // L2-resident flat FP4 dequant (<= 8 MiB flat activation buffer, CTA_M >= 256)
+  // L2-resident flat FP4 dequant (<= 2 MiB flat activation buffer, CTA_M >= 256)
   const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16 && cta_m1 >= 256) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
-      (size_t(tokens) * size_t(hidden) * 2 <= size_t(8) * 1024 * 1024);
+      (size_t(tokens) * size_t(hidden) * 2 <= size_t(2) * 1024 * 1024);
   const bool g2_fused_fin =
-      !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
+      tokens <= 4 && !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
       out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
       out.value().size(1) == hidden && (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&
       (out.value().stride(0) % 8) == 0 &&
