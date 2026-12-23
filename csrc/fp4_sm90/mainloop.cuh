@@ -607,14 +607,18 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
         uint4 ch[2][kM64][2];
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+        uint64_t b_d0 = ptx::b_desc<kN>(b_st, 0);
+        uint64_t b_d1 = ptx::b_desc<kN>(b_st, 4);
 
         static_for<0, 16>([&](auto step) {
           constexpr int s = decltype(step)::value;
-          constexpr int kh = s >> 3;
           constexpr int sl = s & 7;
           if constexpr (s == 8) {
 #pragma unroll
             for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk, 1);
+            const uint32_t b_hi = b_st + uint32_t(P::kBHalfBytes);
+            b_d0 = ptx::b_desc<kN>(b_hi, 0);
+            b_d1 = ptx::b_desc<kN>(b_hi, 4);
           }
           if constexpr ((s & 1) == 0 && s < 14) {
 #pragma unroll
@@ -629,7 +633,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
             const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
             dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], sl)), areg[s & 1][mi]);
           }
-          const uint64_t desc = ptx::b_desc<kN>(b_st + uint32_t(kh * P::kBHalfBytes), sl);
+          const uint64_t desc = (sl < 4 ? b_d0 : b_d1) + uint64_t((sl & 3) * 2);
           ptx::wgmma_fence();
           static_for<0, kM64>([&](auto mi_c) {
             constexpr int mi = decltype(mi_c)::value;
@@ -664,6 +668,8 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
         uint4 ch[2][kM64][2];
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+        const uint64_t b_d0 = ptx::b_desc<kN>(b_st, 0);
+        const uint64_t b_d1 = ptx::b_desc<kN>(b_st, 4);
 
         static_for<0, 8>([&](auto step) {
           constexpr int s = decltype(step)::value;
@@ -680,7 +686,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
             const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
             dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
           }
-          const uint64_t desc = ptx::b_desc<kN>(b_st, s);
+          const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
           ptx::wgmma_fence();
           static_for<0, kM64>([&](auto mi_c) {
             constexpr int mi = decltype(mi_c)::value;
@@ -738,6 +744,8 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
       }
+      const uint64_t b_d0 = ptx::b_desc<kN>(b_st, 0);
+      const uint64_t b_d1 = ptx::b_desc<kN>(b_st, 4);
 
       static_for<0, 8>([&](auto step) {
         constexpr int s = decltype(step)::value;
@@ -770,7 +778,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
             dq_step<kF, kF16, 0>(w8, sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
           }
         }
-        const uint64_t desc = ptx::b_desc<kN>(b_st, s);
+        const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
         ptx::wgmma_fence();
         static_for<0, kM64>([&](auto mi_c) {
           constexpr int mi = decltype(mi_c)::value;
