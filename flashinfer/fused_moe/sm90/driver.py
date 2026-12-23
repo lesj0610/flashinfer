@@ -499,6 +499,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
         a_path: int = 0,
         localized: Optional[Tuple[List[Sm90WeightView], List[int], int]] = None,
         keep_unrouted: bool = False,
+        fused_finalize: bool = False,
         w4a16: Optional[Sm90W4A16] = None,
     ):
         self.w1, self.w2, self.epi1, self.epi2 = w1, w2, epi1, epi2
@@ -511,6 +512,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
         )
         self.localized = localized
         self.keep_unrouted = keep_unrouted
+        self.fused_finalize = bool(fused_finalize)
         self.num_experts, self.num_local_experts = num_experts, num_local_experts
         self.local_expert_offset = local_expert_offset
         self.recipe, self.exact, self.x_global = recipe, exact, x_global
@@ -536,6 +538,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             do_finalize,
             a_path,
             epi2.out_dtype,
+            self.fused_finalize,
             None
             if localized is None
             else (tuple(tuple(_geometry(v)) for v in localized[0]), localized[2]),
@@ -788,6 +791,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             call_a_path,
             *self._localized_args(),
             self.keep_unrouted,
+            self.fused_finalize,
             *w4a16_args,
         )
         rows = src_permuted.view(tokens, top_k)
@@ -820,6 +824,7 @@ def sm90_fp4_moe(
     fc2_input_out: Optional[Sequence[torch.Tensor]] = None,
     gemm1_lora_delta: Optional[torch.Tensor] = None,
     keep_unrouted: bool = False,
+    fused_finalize: bool = False,
     workspace_buffer: Optional[torch.Tensor] = None,
     trtllm_workspace: Optional[torch.Tensor] = None,
     w4a16: Optional[Sm90W4A16] = None,
@@ -1025,6 +1030,7 @@ def sm90_fp4_moe(
         a_path=a_path,
         localized=localized,
         keep_unrouted=keep_unrouted,
+        fused_finalize=fused_finalize,
         w4a16=w4a16,
     )
     inputs = [x, ids, weights, x_sf, token_scale, out if do_finalize else None]
@@ -2174,5 +2180,6 @@ def cute_dsl_fp4_sm90_moe(
         recipe=recipe,
         exact=_exact(),
         token_scale=pt,
+        fused_finalize=bool(a.get("use_fused_finalize", True)),
     )
     return out

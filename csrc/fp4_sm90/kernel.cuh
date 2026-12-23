@@ -206,6 +206,12 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
   TVM_FFI_CHECK(g.sched.max_tiles >= 0, ValueError) << "SM90 FP4 GEMM: negative max_tiles";
   TVM_FFI_CHECK(g.sched.tile_expert == nullptr || g.sched.expert_offset != nullptr, ValueError)
       << "SM90 FP4 GEMM: an expert schedule needs expert_offset";
+  if (g.epi.out_tiled == 2) {
+    TVM_FFI_CHECK(epi_gemm2(Cfg::kEpi) && !Cfg::kRaw && !Cfg::kQ8 && !g.epi.out_f16 &&
+                      g.epi.fin_perm != nullptr && g.epi.fin_top_k >= 1,
+                  ValueError)
+        << "SM90 FP4 GEMM: fused BF16x8 finalize (out_tiled == 2) requires non-raw/Q8 BF16 GEMM2";
+  }
 }
 
 template <class Cfg>
@@ -239,8 +245,8 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = Cfg::kCp2 ? int64_t(num_sms) * 2 : int64_t(num_sms);
   const int grid = int(tiles < max_grid ? tiles : max_grid);
-  kernel<<<grid, Cfg::kThreads, kSmem, stream>>>(args, map0, map1);
-  err = cudaGetLastError();
+  err = ptx::launch_kernel_pdl(kernel, dim3(grid), dim3(Cfg::kThreads), kSmem, stream, true, args,
+                               map0, map1);
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: launch failed: " << cudaGetErrorString(err);
 }

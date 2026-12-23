@@ -1127,6 +1127,69 @@ struct WgmmaRS8<256> {
   }
 };
 
+// ---------------------------------------------------------------------------------------------
+// BF16x8 relaxed GPU-scope global reduction (SM90+ hardware atomic accumulate for fused finalize)
+// and SM90 Programmatic Dependent Launch (PDL) primitives.
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ void red_add_bf16x8(void* dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("red.relaxed.gpu.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};"
+               :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+#else
+  (void)dst;
+  (void)v;
+#endif
+}
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+inline bool launch_pdl_supported(int dev) {
+  thread_local int cached_dev = -1;
+  thread_local bool cached_ok = false;
+  if (dev != cached_dev) {
+    int major = 0;
+    cached_ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                 cudaSuccess) &&
+                (major >= 9);
+    cached_dev = dev;
+  }
+  return cached_ok;
+}
+
+template <class Kernel, class... Args>
+inline cudaError_t launch_kernel_pdl(Kernel k, dim3 grid, dim3 block, size_t smem,
+                                     cudaStream_t stream, bool use_pdl, Args... args) {
+  if (use_pdl) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && launch_pdl_supported(dev)) {
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = grid;
+      cfg.blockDim = block;
+      cfg.dynamicSmemBytes = smem;
+      cfg.stream = stream;
+      cfg.attrs = &attr;
+      cfg.numAttrs = 1;
+      return cudaLaunchKernelEx(&cfg, k, args...);
+    }
+  }
+  k<<<grid, block, smem, stream>>>(args...);
+  return cudaGetLastError();
+}
+
 }  // namespace ptx
 }  // namespace fp4_sm90
 }  // namespace flashinfer

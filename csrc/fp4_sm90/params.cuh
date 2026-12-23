@@ -202,17 +202,28 @@ struct EpiArgs {
   // rows of lora_ld values by token * top_k + slot (lora_row[output row]), [up; gate] lora_half
   // apart, added to the activation's inputs; null = none. act_out: the activation (before the
   // quantization) as rows of act_out_ld values by output row; null = none.
-  const void* lora;
-  const int32_t* lora_row;
-  int64_t lora_ld;
-  int64_t lora_half;
-  void* act_out;
-  int64_t act_out_ld;
+  // Overlaid with GEMM2 fused-finalize reduction fields (out_tiled == 2) so EpiArgs stays 136 B.
+  union {
+    struct {
+      const void* lora;
+      const int32_t* lora_row;
+      int64_t lora_ld;
+      int64_t lora_half;
+      void* act_out;
+      int64_t act_out_ld;
+    };
+    struct {
+      const void* fin_weights;  // [tokens, top_k] routing weights (null = 1)
+      const int32_t* fin_perm;  // [rows] expanded row -> token * top_k + slot (permuted_src)
+      int32_t fin_top_k;
+      uint8_t fin_w_dtype;  // 0 fp32, 1 bf16, 2 fp16
+    };
+  };
   uint8_t act;            // flashinfer.tllm_enums.ActivationType value
   uint8_t fq;             // Fq (same as epi_fq(Cfg::kEpi); kept for runtime checks)
   uint8_t recipe;         // kRecipe* bits (same as epi_recipe(Cfg::kEpi))
   uint8_t out_f16;        // 1: FP16 output, 0: BF16 output
-  uint8_t out_tiled;      // 1: write GEMM2 input tiles (expert order, SW128); 0: row-major
+  uint8_t out_tiled;      // 1: GEMM2 input tiles (SW128); 0: row-major; 2: fused BF16x8 reduce
   uint8_t bias_f16;       // 1: FP16 bias, 0: BF16 bias
   uint8_t bias_trtllm;    // 1: TRT-LLM's FP32 bias on the weight's rows, accumulator units
   uint8_t fq_per_expert;  // 1: fq_global is [E_local] (TRT-LLM's per-expert scalars)
@@ -369,6 +380,10 @@ struct PrepArgs {
   // 1: dequantize NVFP4 input once into flat [tokens, k] FP16/BF16 rows in x_tiles (L2-warm)
   // for GEMM1's b_gather_moe (BSrc::tiled == 3).
   uint8_t x_flat;
+  // Non-null: zero [tokens, k] BF16 output buffer (row stride zero_out_ld elements) inside
+  // prep_route_small or prep_tiles<kFp4Flat> for GEMM2 fused BF16x8 finalize reduction.
+  void* zero_out;
+  int64_t zero_out_ld;
 };
 
 // Token-wise quantization of the GEMM2 input after the GEMM1 epilogue (K3 row_quant.cuh).

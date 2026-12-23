@@ -59,6 +59,7 @@
 #include "flashinfer/exception.h"
 #include "moe_layout.h"
 #include "params.cuh"
+#include "wgmma.cuh"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/quantization.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
@@ -299,6 +300,7 @@ __global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int tot
     }
     __syncthreads();
   }
+  ptx::pdl_launch_dependents();
 }
 
 // Routing of at most kChunk entries in one CTA: what prep_count, prep_scan and prep_scatter do for
@@ -396,6 +398,24 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
     }
     __syncthreads();
   }
+  if (a.zero_out != nullptr) {
+    uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+    int const cols_v = a.k >> 3;
+    if (a.zero_out_ld == a.k) {
+      uint4* const z = static_cast<uint4*>(a.zero_out);
+      int64_t const nvec = int64_t(a.tokens) * cols_v;
+      for (int64_t i = threadIdx.x; i < nvec; i += kScanThreads) z[i] = zero;
+    } else {
+      uint16_t* const z = static_cast<uint16_t*>(a.zero_out);
+      int64_t const nvec = int64_t(a.tokens) * cols_v;
+      for (int64_t i = threadIdx.x; i < nvec; i += kScanThreads) {
+        int64_t const tok = i / cols_v;
+        int const c = int(i - tok * cols_v) << 3;
+        *reinterpret_cast<uint4*>(z + tok * a.zero_out_ld + c) = zero;
+      }
+    }
+  }
+  ptx::pdl_launch_dependents();
 }
 
 // B tile store of 16 values (chunk j along the padded K): two 16-byte rows of the SW128 layout.
@@ -563,8 +583,16 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
         uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
         dst[0] = lo;
         dst[1] = hi;
+        if (a.zero_out != nullptr) {
+          uint4* const z = reinterpret_cast<uint4*>(
+              static_cast<uint16_t*>(a.zero_out) + int64_t(tok) * a.zero_out_ld + j * 16);
+          uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+          z[0] = zero;
+          z[1] = zero;
+        }
       }
     }
+    ptx::pdl_launch_dependents();
     return;
   }
   bool const dense = a.topk_ids == nullptr;
@@ -715,6 +743,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
       if (a.per_token) __syncthreads();  // reduce_tmp and row_amax_smem serve the next row
     }
   }
+  ptx::pdl_launch_dependents();
 }
 
 inline void check_launch(char const* what) {
@@ -777,8 +806,10 @@ inline void dispatch_recipe(uint8_t recipe, F&& f) {
 
 template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 inline void launch_tiles(const PrepArgs& a, const TileParams& tp, int grid, cudaStream_t stream) {
-  prep_tiles<kMode, TIn, Cfg4o6, kExact><<<grid, kTileThreads, 0, stream>>>(a, tp);
-  check_launch("tile");
+  cudaError_t const err = ptx::launch_kernel_pdl(prep_tiles<kMode, TIn, Cfg4o6, kExact>, dim3(grid),
+                                                 dim3(kTileThreads), 0, stream, true, a, tp);
+  FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: tile launch failed: ",
+                   cudaGetErrorString(err));
 }
 
 template <class TIn>
@@ -931,8 +962,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
     if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
       set_smem(prep_route_small, route_smem + kRouteStaticSmem);
-      prep_route_small<<<1, kScanThreads, route_smem, stream>>>(a, total);
-      check_launch("route");
+      cudaError_t const err = ptx::launch_kernel_pdl(
+          prep_route_small, dim3(1), dim3(kScanThreads), route_smem, stream, true, a, total);
+      FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: route launch failed: ",
+                       cudaGetErrorString(err));
     } else {
       if (chunks > 0) {
         set_smem(prep_count, count_smem);
@@ -943,8 +976,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
       check_launch("scan");
       if (chunks > 0) {
         set_smem(prep_scatter, scatter_smem);
-        prep_scatter<<<chunks, kSortThreads, scatter_smem, stream>>>(a, total);
-        check_launch("scatter");
+        cudaError_t const err = ptx::launch_kernel_pdl(
+            prep_scatter, dim3(chunks), dim3(kSortThreads), scatter_smem, stream, true, a, total);
+        FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: scatter launch failed: ",
+                         cudaGetErrorString(err));
       }
     }
     if (cross) {

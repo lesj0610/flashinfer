@@ -666,7 +666,9 @@ void fp4_moe_sm90_run(
     Array<Tensor> loc_weights, Array<int64_t> loc_geom, Array<int64_t> loc_streams,
     int64_t loc_sm_count,
     // all-to-all: tokens without a local expert keep their out row
-    bool keep_unrouted
+    bool keep_unrouted,
+    // fuse GEMM2 BF16x8 finalize reduction directly into zeroed out
+    bool fused_finalize
 #if defined(FP4_SM90_W4A16)
     ,
     // W4A16 only: the activation constants (CPU FP32 [4], copied by value; null for GeGLU-tanh
@@ -1096,6 +1098,13 @@ void fp4_moe_sm90_run(
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
   const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  const bool g2_fused_fin =
+      !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
+      out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
+      out.value().size(1) == hidden && (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&
+      (out.value().stride(0) % 8) == 0 &&
+      ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) &&
+      (out.value().data_ptr() != x.data_ptr());
   if (g1_fp4_flat) {
     TVM_FFI_ICHECK_GE(moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)),
                       size_t(tokens) * size_t(hidden) * 2)
@@ -1103,6 +1112,19 @@ void fp4_moe_sm90_run(
   }
   prep.x_tiles = g1_fp4_gather ? nullptr : at(l.x_tiles);
   prep.x_flat = g1_fp4_flat ? 1 : 0;
+  const size_t route_smem =
+      size_t(num_local_experts) * (2 + prep_detail::kRouteWarps) * sizeof(int);
+  const bool will_route_small =
+      rows <= prep_detail::kRouteSmallMax && (n1 == n2) &&
+      num_local_experts <= prep_detail::kScanThreads && route_smem <= 96 * 1024;
+  bool zero_done_in_prep = false;
+  if (g2_fused_fin) {
+    if (g1_fp4_flat || (will_route_small && int64_t(tokens) * hidden <= 512 * 1024)) {
+      prep.zero_out = out.value().data_ptr();
+      prep.zero_out_ld = out.value().stride(0);
+      zero_done_in_prep = true;
+    }
+  }
   prep.tok_scale = nullptr;
   prep.workspace = at(l.prep);
   if (n1 != n2) {
@@ -1123,6 +1145,19 @@ void fp4_moe_sm90_run(
   }
 #endif
   launch_fp4_sm90_prep(prep, stream);
+  if (g2_fused_fin && !zero_done_in_prep) {
+    const TensorView o = out.value();
+    if (o.stride(0) == hidden) {
+      TVM_FFI_ICHECK_EQ(cudaMemsetAsync(o.data_ptr(), 0, size_t(tokens) * hidden * 2, stream),
+                        cudaSuccess)
+          << "fused finalize cudaMemsetAsync";
+    } else {
+      TVM_FFI_ICHECK_EQ(cudaMemset2DAsync(o.data_ptr(), size_t(o.stride(0)) * 2, 0,
+                                          size_t(hidden) * 2, size_t(tokens), stream),
+                        cudaSuccess)
+          << "fused finalize cudaMemset2DAsync";
+    }
+  }
 
 #if defined(FP4_SM90_W4A16)
   // W4A16: no token scales; under the fused finalize tok2 holds each GEMM2 row's routing weight
@@ -1290,21 +1325,39 @@ void fp4_moe_sm90_run(
   g2.epi.bias = ptr(bias2);
   g2.epi.bias_f16 = y.dtype() == dl_float16;
   g2.epi.bias_trtllm = bias2.has_value() && bias2.value().dtype() == dl_float32;
-  g2.epi.out = y.data_ptr();
-  g2.epi.out_ld = y.stride(0);
+  if (g2_fused_fin) {
+    const TensorView o = out.value();
+    g2.epi.out = o.data_ptr();
+    g2.epi.out_ld = o.stride(0);
+    g2.epi.out_f16 = 0;
+    g2.epi.out_tiled = 2;
+    if (topk_weights.has_value()) {
+      const TensorView w = topk_weights.value();
+      g2.epi.fin_weights = w.data_ptr();
+      g2.epi.fin_w_dtype = w.dtype() == dl_float32 ? 0 : w.dtype() == dl_bfloat16 ? 1 : 2;
+    } else {
+      g2.epi.fin_weights = nullptr;
+      g2.epi.fin_w_dtype = 0;
+    }
+    g2.epi.fin_perm = prep.permuted_src;
+    g2.epi.fin_top_k = top_k;
+  } else {
+    g2.epi.out = y.data_ptr();
+    g2.epi.out_ld = y.stride(0);
+    g2.epi.out_f16 = y.dtype() == dl_float16;
+    g2.epi.out_tiled = 0;
+  }
   g2.epi.fq_global = nullptr;
   g2.epi.act = kActIdentity;
   g2.epi.fq = static_cast<uint8_t>(Fq::kNone);
   g2.epi.recipe = 0;
-  g2.epi.out_f16 = y.dtype() == dl_float16;
-  g2.epi.out_tiled = 0;
   g2.sched = sched2;
   gemm(v2, false, mode2, cta_m2, n2, g2, "GEMM2", [&](int d, GemmArgs& g) {
     g.a = loc2[d];
     g.epi.out = static_cast<char*>(y.data_ptr()) + int64_t(d) * (hidden / 2) * 2;  // 16-bit y
   });
 
-  if (out.has_value()) {
+  if (out.has_value() && !g2_fused_fin) {
     const TensorView o = out.value();
     FinalizeArgs fin{};
     fin.y = y.data_ptr();
@@ -1512,6 +1565,19 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   prep.x_tiles = ws + l.x_tiles;
   prep.x_sa_tiles = ws + l.sa_tiles;
   launch_fp4_sm90_prep(prep, stream);
+  if (g2_fused_fin && !zero_done_in_prep) {
+    const TensorView o = out.value();
+    if (o.stride(0) == hidden) {
+      TVM_FFI_ICHECK_EQ(cudaMemsetAsync(o.data_ptr(), 0, size_t(tokens) * hidden * 2, stream),
+                        cudaSuccess)
+          << "fused finalize cudaMemsetAsync";
+    } else {
+      TVM_FFI_ICHECK_EQ(cudaMemset2DAsync(o.data_ptr(), size_t(o.stride(0)) * 2, 0,
+                                          size_t(hidden) * 2, size_t(tokens), stream),
+                        cudaSuccess)
+          << "fused finalize cudaMemset2DAsync";
+    }
+  }
 
   GemmArgs g1{};
   g1.a = a1;

@@ -54,6 +54,7 @@
 #include "a_layout.cuh"
 #include "dequant.cuh"
 #include "params.cuh"
+#include "wgmma.cuh"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/common.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
 
@@ -118,6 +119,12 @@ __device__ __forceinline__ __nv_bfloat16 from_f<__nv_bfloat16>(float v) {
 template <>
 __device__ __forceinline__ half from_f<half>(float v) {
   return __float2half_rn(v);
+}
+__device__ __forceinline__ float fin_ld_w(const void* w, uint8_t w_dtype, int flat) {
+  if (w == nullptr) return 1.f;
+  if (w_dtype == 0) return __ldg(static_cast<const float*>(w) + flat);
+  if (w_dtype == 1) return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(w) + flat));
+  return __half2float(__ldg(static_cast<const half*>(w) + flat));
 }
 __device__ __forceinline__ uint16_t bits(__nv_bfloat16 v) { return __bfloat16_as_ushort(v); }
 __device__ __forceinline__ uint16_t bits(half v) { return __half_as_ushort(v); }
@@ -698,11 +705,14 @@ struct Epilogue {
     };
 
     if constexpr (!kFqNvfp4) {
+      constexpr bool kAllowFinRed = kGemm2 && !epi::kW4a16 && std::is_same_v<T, __nv_bfloat16>;
+      bool fin_red = false;
+      if constexpr (kAllowFinRed) fin_red = (ep.out_tiled == 2);
       bool g2_done = false;
       if constexpr (kG2VecStore) {
         const int wcol0 = m0 + wg * (kCtaM / 2);
-        const bool g2_vec_ok = !ep.out_tiled && (wcol0 + kWgCols <= ncols) &&
-                               (ep.out_ld % 8 == 0) &&
+        const bool g2_vec_ok = (!ep.out_tiled || (kAllowFinRed && fin_red)) &&
+                               (wcol0 + kWgCols <= ncols) && (ep.out_ld % 8 == 0) &&
                                ((reinterpret_cast<uintptr_t>(ep.out) & 15) == 0);
         if (g2_vec_ok) {
           g2_done = true;
@@ -722,13 +732,22 @@ struct Epilogue {
                 const int r = 8 * j + tl - 8 * jj;
                 const bool pv = n0 + r < p_end;
                 const float rs = (pt && pv) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
+                float wk = 1.f;
+                if constexpr (kAllowFinRed) {
+                  if (fin_red && pv) {
+                    wk = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype, __ldg(ep.fin_perm + n0 + r));
+                  }
+                }
                 const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
 #pragma unroll
                 for (int mi = 0; mi < kM64; ++mi)
 #pragma unroll
                   for (int hh = 0; hh < 2; ++hh) {
                     const int lcol = 64 * mi + 16 * warp + lr + 8 * hh;
-                    const float y = plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh);
+                    float y = plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh);
+                    if constexpr (kAllowFinRed) {
+                      if (fin_red) y *= wk;
+                    }
                     epi::sts16(row + (((lcol >> 3) ^ (tl & 7)) << 4) + (lcol & 7) * 2,
                                epi::bits(epi::from_f<T>(scaled(y))));
                   }
@@ -741,6 +760,16 @@ struct Epilogue {
               if (n0 + r < p_end) {
                 const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
                 const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
+                if constexpr (kAllowFinRed) {
+                  if (fin_red) {
+                    const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
+                    ptx::red_add_bf16x8(
+                        static_cast<T*>(ep.out) + static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
+                            ch * 8,
+                        v);
+                    continue;
+                  }
+                }
                 *reinterpret_cast<uint4*>(static_cast<T*>(ep.out) +
                                           static_cast<int64_t>(n0 + r) * ep.out_ld + wcol0 +
                                           ch * 8) = v;

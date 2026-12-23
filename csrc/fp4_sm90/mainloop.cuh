@@ -291,6 +291,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
   const bool a_halves = cmode == ACodeLoad::kTmaHalves;
   const bool b_bulk = !kBFp4 && (g.b.tiled == 1);
   const bool b_moe_flat = !kBFp4 && !Cfg::kRaw && !Cfg::kQ8 && (g.b.tiled == 3);
+  ptx::pdl_wait();
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + 127) / 128;
   const int b_k_tiles = (g.b.k + 127) / 128;
@@ -569,6 +570,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
   }
   const uint32_t selq = sel_q(lane & 3);
   const uint32_t staging = smem + uint32_t(P::kStagingOff);
+  ptx::pdl_wait();
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + 127) / 128;
   const int total = sched_n_tiles(g.sched) * m_tiles;
@@ -1203,6 +1205,7 @@ __device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t sme
 template <class Cfg>
 __device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, const Bars& bars,
                                               int wg, int warp, int lane) {
+  ptx::pdl_wait();
   if constexpr (Cfg::kQ8) {
     consumer_loop_q8<Cfg>(g, smem, bars, wg, warp, lane);
   } else if constexpr (Cfg::kRaw) {
@@ -1210,6 +1213,7 @@ __device__ __forceinline__ void consumer_loop(const GemmArgs& g, uint32_t smem, 
   } else {
     consumer_loop_std<Cfg>(g, smem, bars, wg, warp, lane);
   }
+  ptx::pdl_launch_dependents();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1249,6 +1253,7 @@ __device__ __forceinline__ void cp2_loop(const GemmArgs& g, uint32_t smem, int t
   }
   const uint32_t selq = sel_q(lane & 3);
   const uint32_t staging = smem + uint32_t(P::kStagingOff);
+  ptx::pdl_wait();
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + 127) / 128;
   const int b_k_tiles = (g.b.k + 127) / 128;
@@ -1508,6 +1513,7 @@ __device__ __forceinline__ void cp2_loop(const GemmArgs& g, uint32_t smem, int t
     Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
     __syncthreads();
   }
+  ptx::pdl_launch_dependents();
 }
 
 }  // namespace fp4_sm90
