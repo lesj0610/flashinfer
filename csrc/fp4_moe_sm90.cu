@@ -154,12 +154,13 @@ struct VariantOf {
 };
 
 // Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
-// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}), and
-// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}) are instantiated for kN1 FP16 non-raw,
-// non-Q8, non-Mx, non-cross. {128, 24} is unused.
+// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}),
+// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}), and K=256 mma.sync (mode 2:
+// {128, 8/16}, {256, 8/16}, S=2) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross.
+// {128, 24} is unused.
 struct Shape {
   int cta_m, n;
-  uint8_t mode;  // 0 = K=128 WS, 1 = K=256 WS
+  uint8_t mode;  // 0 = K=128 WS, 1 = K=256 WS, 2 = K=256 mma.sync (S=2)
 };
 constexpr Shape kShapes[] = {
     {128, 8, 0},   {128, 16, 0},  {128, 24, 0}, {128, 32, 0},  {128, 64, 0},
@@ -167,7 +168,8 @@ constexpr Shape kShapes[] = {
     {256, 32, 0},  {256, 40, 0},  {256, 48, 0}, {256, 64, 0},  {256, 72, 0},
     {256, 80, 0},  {256, 88, 0},  {256, 96, 0}, {256, 112, 0}, {256, 128, 0},
     {512, 8, 0},   {512, 16, 0},  {512, 24, 0}, {512, 32, 0},  {128, 8, 1},
-    {128, 16, 1},  {256, 8, 1},   {256, 16, 1}, {256, 24, 1},  {256, 32, 1}};
+    {128, 16, 1},  {256, 8, 1},   {256, 16, 1}, {256, 24, 1},  {256, 32, 1},
+    {128, 8, 2},   {128, 16, 2},  {256, 8, 2},  {256, 16, 2}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -177,17 +179,29 @@ constexpr bool raw_shape(int cta_m, int n) { return n >= 16 && (cta_m / 128) * n
 // Largest stage count whose shared memory fits; 0 when fewer than two stages fit (shape dropped).
 template <int CM, int N, int V, APath AP, uint8_t Mode = 0, int S = kMaxStages>
 constexpr int max_stages() {
-  if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
-                ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
-                ((CM == 512 || Mode != 0) && (AP != APath::kN1 || !kModuleF16 || kModuleRaw ||
-                                              kModuleQ8 || VariantOf<V>::kMx || VariantOf<V>::kQ8)) ||
-                (!is_pow2(N) &&
-                 (CM < 256 || AP != APath::kN1 || kModuleRaw || kModuleQ8 || VariantOf<V>::kQ8)) ||
-                (kModuleRaw && !raw_shape(CM, N))) {
+  if constexpr (Mode == 2) {
+    if constexpr (!VariantOf<V>::kBuilt || AP != APath::kN1 || !kModuleF16 || !kModuleGated ||
+                  kModuleRaw || kModuleQ8 || VariantOf<V>::kMx || VariantOf<V>::kQ8 ||
+                  !(V == kG1TensorSwz || V == kG2Swz) ||
+                  VariantOf<V>::kA != AFmt::kNvfp4Swz128x4 ||
+                  !(CM == 128 || CM == 256) || !(N == 8 || N == 16)) {
+      return 0;
+    } else {
+      return mma4::kMma4Stages;
+    }
+  } else if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
+                       ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
+                       ((CM == 512 || Mode != 0) &&
+                        (AP != APath::kN1 || !kModuleF16 || kModuleRaw || kModuleQ8 ||
+                         VariantOf<V>::kMx || VariantOf<V>::kQ8)) ||
+                       (!is_pow2(N) && (CM < 256 || AP != APath::kN1 || kModuleRaw || kModuleQ8 ||
+                                        VariantOf<V>::kQ8)) ||
+                       (kModuleRaw && !raw_shape(CM, N))) {
     return 0;
   } else if constexpr (fp4_sm90_gemm_smem_bytes<
                            Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP,
-                               false, kModuleRaw, false, Mode == 1>>() <= size_t(kSmemLimit)) {
+                               false, kModuleRaw, false, Mode == 1, false>>() <=
+                       size_t(kSmemLimit)) {
     return S;
   } else {
     return max_stages<CM, N, V, AP, Mode, S - 1>();
@@ -214,7 +228,7 @@ int run_gemm_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStre
     if (cta_m == CM && n == N && int(M) == mode) {
       if constexpr (S >= 2) {
         launch_fp4_sm90_gemm<Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP,
-                                 false, kModuleRaw, false, M == 1>>(args, num_sms, stream);
+                                 false, kModuleRaw, false, M == 1, M == 2>>(args, num_sms, stream);
       }
       return S;
     }
