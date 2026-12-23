@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import inspect
 import logging
+import math
 import itertools
 import json
 import os
@@ -656,6 +657,14 @@ class TuningConfig:
             samples. Candidates near the leader are always fully sampled.
             ``None`` disables it.
         early_stop_samples: Samples taken before the early-stop check.
+        reconfirm_margin: Relative margin in ``[0, 1)`` for unbiased
+            alternating reconfirmation of near-fastest tactics before final
+            selection. ``0`` (default) disables it. Unlike ``tie_tolerance``,
+            this never prefers earlier-enumerated tactics; it re-times up to
+            three contenders within ``reconfirm_margin`` of the initial
+            fastest in two alternating rounds to cancel thermal or clock drift.
+            Affects measurement precision only, not cache identity or tactic
+            compatibility.
     """
 
     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
@@ -680,6 +689,7 @@ class TuningConfig:
     profile_warmup: int | None = None
     early_stop_ratio: float | None = None
     early_stop_samples: int = 3
+    reconfirm_margin: float = 0.0
 
     def __post_init__(self) -> None:
         if self.early_stop_ratio is not None:
@@ -693,6 +703,8 @@ class TuningConfig:
                 raise ValueError("early_stop_samples must be a positive integer")
         if self.profile_warmup is not None and self.profile_warmup < 0:
             raise ValueError("profile_warmup must be non-negative")
+        if not 0 <= self.reconfirm_margin < 1:
+            raise ValueError("reconfirm_margin must be at least 0 and less than 1")
 
     @property
     def uses_cold_chain(self) -> bool:
@@ -1223,6 +1235,7 @@ def autotune(
     skip_ops: str | set[str] | None = None,
     cuda_graph_profile_replays: int | None = None,
     tie_tolerance: float | None = None,
+    reconfirm_margin: float | None = None,
     *,
     moe_search_strategy: str | None = None,
 ):
@@ -1322,6 +1335,14 @@ def autotune(
             separate processes pick the same tactic more often; the kept
             tactic can measure up to ``tie_tolerance`` slower. ``None``
             inherits the enclosing context. Not part of the cache identity.
+        reconfirm_margin: Relative time difference, in ``[0, 1)``, within
+            which near-fastest tactics are re-timed head-to-head in two
+            alternating rounds (at most three contenders alongside the initial
+            fastest) to cancel thermal or clock drift without enumeration-order
+            bias. Unlike ``tie_tolerance``, this picks the reconfirmed fastest
+            regardless of enumeration order. ``0`` disables it explicitly;
+            ``None`` inherits the enclosing context or each operation's
+            ``TuningConfig.reconfirm_margin``. Not part of the cache identity.
         moe_search_strategy: Strategy for uncached ordinary MoE searches only.
             ``None`` inherits an enclosing context, defaulting to
             ``FLASHINFER_MOE_SEARCH_STRATEGY`` (``"factorized"`` unless set).
@@ -1335,6 +1356,7 @@ def autotune(
         ValueError: If ``tuning_buckets`` is provided but empty.
         ValueError: If ``cuda_graph_profile_replays`` is less than one.
         ValueError: If ``tie_tolerance`` is negative or at least one.
+        ValueError: If ``reconfirm_margin`` is negative or at least one.
         ValueError: If ``moe_search_strategy`` is not a supported strategy.
 
     .. rubric:: Edge-case behaviour
@@ -1433,6 +1455,10 @@ def autotune(
         # Re-time tactics within 0.5% of the fastest so processes agree more often
         with autotune(True, cache="my_configs.json", tie_tolerance=0.005):
             model(inputs)
+
+        # Re-time near-fastest tactics within 5% in alternating rounds without order bias
+        with autotune(True, cache="my_configs.json", reconfirm_margin=0.05):
+            model(inputs)
     """
     if moe_search_strategy not in (None, "exhaustive", "factorized"):
         raise ValueError(
@@ -1456,6 +1482,8 @@ def autotune(
         raise ValueError("cuda_graph_profile_replays must be at least one")
     if tie_tolerance is not None and not 0 <= tie_tolerance < 1:
         raise ValueError("tie_tolerance must be at least 0 and less than 1")
+    if reconfirm_margin is not None and not 0 <= reconfirm_margin < 1:
+        raise ValueError("reconfirm_margin must be at least 0 and less than 1")
 
     # Load configs from cache file on entry (if it exists).  The file's
     # entries are added to any configs loaded earlier in this process (for
@@ -1495,6 +1523,11 @@ def autotune(
     current_round_up = override_stack[-1][1] if override_stack else False
     current_profile_replays = override_stack[-1][2] if override_stack else None
     current_tie_tolerance = override_stack[-1][3] if override_stack else None
+    current_reconfirm_margin = (
+        override_stack[-1][4]
+        if override_stack and len(override_stack[-1]) > 4
+        else None
+    )
     new_buckets = (
         tuple(sorted(set(tuning_buckets)))
         if tuning_buckets is not None
@@ -1509,15 +1542,27 @@ def autotune(
     new_tie_tolerance = (
         tie_tolerance if tie_tolerance is not None else current_tie_tolerance
     )
+    new_reconfirm_margin = (
+        reconfirm_margin
+        if reconfirm_margin is not None
+        else current_reconfirm_margin
+    )
     pushed = (
         tuning_buckets is not None
         or round_up is not None
         or cuda_graph_profile_replays is not None
         or tie_tolerance is not None
+        or reconfirm_margin is not None
     )
     if pushed:
         override_stack.append(
-            (new_buckets, new_round_up, new_profile_replays, new_tie_tolerance)
+            (
+                new_buckets,
+                new_round_up,
+                new_profile_replays,
+                new_tie_tolerance,
+                new_reconfirm_margin,
+            )
         )
 
     scope_token = _tuning_scope.set(object())
@@ -2316,9 +2361,12 @@ def _bundled_configs_hold_runner_class(runner_class_name: str) -> bool:
 # override stack.  First element is the sorted tuple of tuning bucket values
 # (None means "inherit from enclosing context / use default"), second element
 # is the round_up flag that controls whether runtime shapes are rounded up to
-# the nearest bucket, the third is the optional CUDA graph replay count, and
-# the fourth the optional near-tie tolerance, which leaves TuningConfig alone.
-Override: TypeAlias = tuple[tuple[int, ...] | None, bool, int | None, float | None]
+# the nearest bucket, the third is the optional CUDA graph replay count, the
+# fourth is the optional near-tie tolerance, and the fifth is the optional
+# unbiased reconfirmation margin (both leave cache identity alone).
+Override: TypeAlias = tuple[
+    tuple[int, ...] | None, bool, int | None, float | None, float | None
+]
 
 # Per-thread stack of Override entries.  The top of the stack (index -1) is
 # the currently active override; inner autotune() contexts push, outer ones pop.
@@ -2380,6 +2428,9 @@ class AutoTuner:
     # Near-tie settling (autotune(tie_tolerance=...)); see _settle_near_ties.
     _TIE_MAX_CONTENDERS = 4
     _TIE_CONFIRM_ROUNDS = 2
+    # Unbiased alternating reconfirmation (reconfirm_margin); see _reconfirm_near_fastest.
+    _RECONFIRM_MAX_CONTENDERS = 3
+    _RECONFIRM_ROUNDS = 2
     _instance = None
     _class_lock = threading.Lock()
 
@@ -2926,7 +2977,7 @@ class AutoTuner:
         stack = self._get_override_stack()
         if not stack:
             return False
-        buckets, round_up, profile_replays, _ = stack[-1]
+        buckets, round_up, profile_replays = stack[-1][:3]
         return buckets is not None or round_up or profile_replays is not None
 
     @property
@@ -2958,6 +3009,14 @@ class AutoTuner:
         """Active ``autotune(tie_tolerance=...)``; ``0`` keeps the fastest."""
         stack = self._get_override_stack()
         return (stack[-1][3] or 0.0) if stack else 0.0
+
+    @property
+    def _override_reconfirm_margin(self) -> float | None:
+        """Active ``autotune(reconfirm_margin=...)``, or ``None`` to use ``TuningConfig``."""
+        stack = self._get_override_stack()
+        if stack and len(stack[-1]) > 4:
+            return stack[-1][4]
+        return None
 
     @classmethod
     def get(cls):
@@ -4293,18 +4352,61 @@ class AutoTuner:
 
                         if runner_id is not None:
                             # At least one valid (runner, tactic) pair is found
-                            winner = self._settle_near_ties(
-                                measured,
-                                functools.partial(
-                                    self._retime_candidate,
-                                    runners,
-                                    tensors,
-                                    tuning_config,
-                                    prepared_input_batches,
-                                    kwargs,
-                                ),
-                                self._tie_tolerance,
+                            retime = functools.partial(
+                                self._retime_candidate,
+                                runners,
+                                tensors,
+                                tuning_config,
+                                prepared_input_batches,
+                                kwargs,
                             )
+                            effective_reconfirm_margin = (
+                                self._override_reconfirm_margin
+                                if self._override_reconfirm_margin is not None
+                                else tuning_config.reconfirm_margin
+                            )
+                            reconfirmed = self._reconfirm_near_fastest(
+                                measured, retime, effective_reconfirm_margin
+                            )
+                            if reconfirmed is not None:
+                                pool_order = sorted(reconfirmed)
+                                pool_measured = [
+                                    (reconfirmed[i], measured[i][1], measured[i][2])
+                                    for i in pool_order
+                                ]
+                                local_winner = self._settle_near_ties(
+                                    pool_measured, retime, self._tie_tolerance
+                                )
+                                winner = pool_order[local_winner]
+                                survivors = [
+                                    i for i in pool_order if reconfirmed[i] < float("inf")
+                                ]
+                                total_finite = sum(
+                                    1
+                                    for i, (t, _, _) in enumerate(measured)
+                                    if reconfirmed.get(i, t) < float("inf")
+                                )
+                                if len(survivors) >= 2:
+                                    selection_record = self._selection_record(
+                                        [t for t, _, _ in pool_measured],
+                                        local_winner,
+                                        candidates=total_finite,
+                                    )
+                                else:
+                                    merged_times = [
+                                        reconfirmed.get(i, t)
+                                        for i, (t, _, _) in enumerate(measured)
+                                    ]
+                                    selection_record = self._selection_record(
+                                        merged_times, winner
+                                    )
+                            else:
+                                winner = self._settle_near_ties(
+                                    measured, retime, self._tie_tolerance
+                                )
+                                selection_record = self._selection_record(
+                                    [t for t, _, _ in measured], winner
+                                )
                             _, runner_id, tactic = measured[winner]
                             # Publish and look up coverage using the prepared runners'
                             # hashes, but the pool signatures read before enumeration.
@@ -4349,9 +4451,7 @@ class AutoTuner:
                                 p,
                                 tuning_config,
                                 tactic,
-                                self._selection_record(
-                                    [t for t, _, _ in measured], winner
-                                ),
+                                selection_record,
                                 profiling_candidates=profiling_candidates,
                             )
                             if _tune_process_group is None:
@@ -4557,11 +4657,15 @@ class AutoTuner:
             self._dirty_seq += 1
 
     @staticmethod
-    def _selection_record(times: list[float], winner: int) -> dict[str, Any]:
+    def _selection_record(
+        times: list[float], winner: int, *, candidates: int | None = None
+    ) -> dict[str, Any]:
         """How the tactic at ``times[winner]`` was chosen, saved with its entry.
 
         ``runner_up_ms`` is the fastest other candidate's time and ``margin``
-        is ``runner_up_ms / time_ms - 1``, both from the first measurement.
+        is ``runner_up_ms / time_ms - 1``. When ``reconfirm_margin`` ran and
+        at least two pool candidates survived, ``times`` holds their reconfirmed
+        means and ``candidates`` preserves the total finite candidate count.
         When ``tie_tolerance`` kept an earlier-enumerated tactic over a faster
         one, ``runner_up_ms`` is below ``time_ms`` and ``margin`` is negative.
         """
@@ -4576,8 +4680,56 @@ class AutoTuner:
                 if runner_up_ms is not None and time_ms > 0
                 else None
             ),
-            "candidates": len(others) + 1,
+            "candidates": len(others) + 1 if candidates is None else candidates,
         }
+
+    def _reconfirm_near_fastest(
+        self,
+        measured: list[tuple[float, int, Any]],
+        retime: Callable[[int, Any], float],
+        margin: float,
+    ) -> dict[int, float] | None:
+        """Re-time near-fastest tactics in alternating rounds without order bias.
+
+        Selects the initial fastest candidate and up to
+        ``_RECONFIRM_MAX_CONTENDERS`` contenders within ``margin`` of it,
+        ordered by ``(time_ms, enumeration_index)``. Runs ``_RECONFIRM_ROUNDS``
+        rounds reversing the order each round (ABBA / ABCCBA / ABCDDCBA) so
+        thermal or clock drift favors no candidate. Returns a mapping from
+        candidate index to re-timed mean (or ``inf`` on failure), or ``None``
+        when reconfirmation is skipped or every candidate in the pool failed.
+        """
+        if margin <= 0.0:
+            return None
+        inf = float("inf")
+        finite = [i for i, (t, _, _) in enumerate(measured) if t < inf]
+        if len(finite) < 2:
+            return None
+        fastest = min(finite, key=lambda i: measured[i][0])
+        fastest_time = measured[fastest][0]
+        limit = fastest_time * (1.0 + margin)
+        if fastest_time < 0 or not math.isfinite(limit):
+            return None
+        contenders = sorted(
+            (i for i in finite if i != fastest and measured[i][0] <= limit),
+            key=lambda i: (measured[i][0], i),
+        )[: self._RECONFIRM_MAX_CONTENDERS]
+        if not contenders:
+            return None
+        pool = [fastest, *contenders]
+        samples: dict[int, list[float]] = {i: [] for i in pool}
+        for round_idx in range(self._RECONFIRM_ROUNDS):
+            order = pool if round_idx % 2 == 0 else pool[::-1]
+            for idx in order:
+                _, runner_id, tactic = measured[idx]
+                samples[idx].append(retime(runner_id, tactic))
+        pool_times = {
+            idx: (statistics.fmean(vals) if max(vals) < inf else inf)
+            for idx, vals in samples.items()
+        }
+        if all(t == inf for t in pool_times.values()):
+            return None
+        return pool_times
 
     def _settle_near_ties(
         self,

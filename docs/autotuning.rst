@@ -490,6 +490,19 @@ shape. The default, ``0``, keeps the fastest. The tolerance is not part of the
 cache identity, and ``AutoTuner.rank_tactics`` with ``k > 1`` and custom tuning
 protocols ignore it.
 
+To cancel thermal or clock drift without biasing selection toward earlier
+tactics, set ``reconfirm_margin`` (via ``autotune(True, reconfirm_margin=0.05)``
+or ``TuningConfig(reconfirm_margin=0.05)``). When at least one other tactic
+measures within ``reconfirm_margin`` of the initial fastest, the fastest tactic
+and up to three closest contenders are re-timed head-to-head over two
+alternating rounds (for example, ``[A, B, B, A]`` or ``[A, B, C, C, B, A]``).
+The reconfirmed means then determine the winner without enumeration-order bias
+(if ``tie_tolerance`` is also set, it runs afterward on the reconfirmed pool),
+and the selection record reflects the reconfirmed means while keeping the total
+finite candidate count. Clear winners incur zero extra measurements. The default,
+``0.0``, disables reconfirmation, and the margin is not part of the cache
+identity.
+
 The sample budget is ``AutoTuner.get().repeat``, the number of timed runs of each
 tactic (default 10; some operations set their own through
 ``TuningConfig.profiling_repeat``). A larger budget makes each measurement less
