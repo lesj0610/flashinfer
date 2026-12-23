@@ -154,13 +154,12 @@ struct VariantOf {
 };
 
 // Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
-// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}),
-// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}), and 2-CTA/SM cp.async (mode 2:
-// {128, 8/16}, {256, 8/16}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross.
-// {128, 24} is unused.
+// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}), and
+// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}) are instantiated for kN1 FP16 non-raw,
+// non-Q8, non-Mx, non-cross. {128, 24} is unused.
 struct Shape {
   int cta_m, n;
-  uint8_t mode;  // 0 = K=128 WS, 1 = K=256 WS, 2 = K=128 2-CTA/SM cp.async
+  uint8_t mode;  // 0 = K=128 WS, 1 = K=256 WS
 };
 constexpr Shape kShapes[] = {
     {128, 8, 0},   {128, 16, 0},  {128, 24, 0}, {128, 32, 0},  {128, 64, 0},
@@ -168,18 +167,17 @@ constexpr Shape kShapes[] = {
     {256, 32, 0},  {256, 40, 0},  {256, 48, 0}, {256, 64, 0},  {256, 72, 0},
     {256, 80, 0},  {256, 88, 0},  {256, 96, 0}, {256, 112, 0}, {256, 128, 0},
     {512, 8, 0},   {512, 16, 0},  {512, 24, 0}, {512, 32, 0},  {128, 8, 1},
-    {128, 16, 1},  {256, 8, 1},   {256, 16, 1}, {256, 24, 1},  {256, 32, 1},
-    {128, 8, 2},   {128, 16, 2},  {256, 8, 2},  {256, 16, 2}};
+    {128, 16, 1},  {256, 8, 1},   {256, 16, 1}, {256, 24, 1},  {256, 32, 1}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
 // The raw path's shapes: n >= 16 and at most 64 accumulators per consumer thread (Cfg::kRaw).
 constexpr bool raw_shape(int cta_m, int n) { return n >= 16 && (cta_m / 128) * n / 2 <= 64; }
 
-// Largest stage count whose shared memory fits; 0 when fewer than min stages fit (shape dropped).
+// Largest stage count whose shared memory fits; 0 when fewer than two stages fit (shape dropped).
 template <int CM, int N, int V, APath AP, uint8_t Mode = 0, int S = kMaxStages>
 constexpr int max_stages() {
-  if constexpr (S < (Mode == 2 ? 4 : 2) || !VariantOf<V>::kBuilt ||
+  if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
                 ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
                 ((CM == 512 || Mode != 0) && (AP != APath::kN1 || !kModuleF16 || kModuleRaw ||
                                               kModuleQ8 || VariantOf<V>::kMx || VariantOf<V>::kQ8)) ||
@@ -189,8 +187,7 @@ constexpr int max_stages() {
     return 0;
   } else if constexpr (fp4_sm90_gemm_smem_bytes<
                            Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP,
-                               false, kModuleRaw, false, Mode == 1, Mode == 2>>() <=
-                       size_t(Mode == 2 ? kSmemLimitCp2 : kSmemLimit)) {
+                               false, kModuleRaw, false, Mode == 1>>() <= size_t(kSmemLimit)) {
     return S;
   } else {
     return max_stages<CM, N, V, AP, Mode, S - 1>();
@@ -217,7 +214,7 @@ int run_gemm_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStre
     if (cta_m == CM && n == N && int(M) == mode) {
       if constexpr (S >= 2) {
         launch_fp4_sm90_gemm<Cfg<CM, N, S, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP,
-                                 false, kModuleRaw, false, M == 1, M == 2>>(args, num_sms, stream);
+                                 false, kModuleRaw, false, M == 1>>(args, num_sms, stream);
       }
       return S;
     }
@@ -1096,8 +1093,10 @@ void fp4_moe_sm90_run(
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
-  const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16) && kModuleF16 &&
-      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  // L2-resident flat FP4 dequant (<= 8 MiB flat activation buffer, CTA_M >= 256)
+  const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16 && cta_m1 >= 256) && kModuleF16 &&
+      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
+      (size_t(tokens) * size_t(hidden) * 2 <= size_t(8) * 1024 * 1024);
   const bool g2_fused_fin =
       !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
       out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
@@ -1119,7 +1118,7 @@ void fp4_moe_sm90_run(
       num_local_experts <= prep_detail::kScanThreads && route_smem <= 96 * 1024;
   bool zero_done_in_prep = false;
   if (g2_fused_fin) {
-    if (g1_fp4_flat || (will_route_small && int64_t(tokens) * hidden <= 512 * 1024)) {
+    if (g1_fp4_flat || (will_route_small && int64_t(tokens) * hidden <= 128 * 1024)) {
       prep.zero_out = out.value().data_ptr();
       prep.zero_out_ld = out.value().stride(0);
       zero_done_in_prep = true;

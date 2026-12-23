@@ -398,7 +398,7 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
     }
     __syncthreads();
   }
-  if (a.zero_out != nullptr) {
+  if (a.zero_out != nullptr && a.x_flat == 0) {
     uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
     int const cols_v = a.k >> 3;
     if (a.zero_out_ld == a.k) {

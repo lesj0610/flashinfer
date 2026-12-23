@@ -754,22 +754,51 @@ struct Epilogue {
               }
             }
             epi::wg_bar(1 + wg);
+            if constexpr (kAllowFinRed) {
+              if (fin_red) {
+                if constexpr (128 % kChunks == 0) {
+                  constexpr int kRowsPerPass = 128 / kChunks;
+                  const int tl0 = tid / kChunks;
+                  const int ch = tid % kChunks;
+#pragma unroll 1
+                  for (int tl = tl0; tl < kG2Nc; tl += kRowsPerPass) {
+                    const int r = jb * kG2Nc + tl;
+                    if (n0 + r < p_end) {
+                      const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
+                      const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+                      const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
+                      ptx::red_add_bf16x8(
+                          static_cast<T*>(ep.out) + static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
+                              ch * 8,
+                          v);
+                    }
+                  }
+                } else {
+#pragma unroll 1
+                  for (int it = tid; it < kG2Nc * kChunks; it += 128) {
+                    const int tl = it / kChunks, ch = it % kChunks;
+                    const int r = jb * kG2Nc + tl;
+                    if (n0 + r < p_end) {
+                      const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+                      const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
+                      const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
+                      ptx::red_add_bf16x8(
+                          static_cast<T*>(ep.out) + static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
+                              ch * 8,
+                          v);
+                    }
+                  }
+                }
+                continue;
+              }
+            }
+#pragma unroll 1
             for (int it = tid; it < kG2Nc * kChunks; it += 128) {
               const int tl = it / kChunks, ch = it % kChunks;
               const int r = jb * kG2Nc + tl;
               if (n0 + r < p_end) {
                 const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
                 const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
-                if constexpr (kAllowFinRed) {
-                  if (fin_red) {
-                    const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
-                    ptx::red_add_bf16x8(
-                        static_cast<T*>(ep.out) + static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
-                            ch * 8,
-                        v);
-                    continue;
-                  }
-                }
                 *reinterpret_cast<uint4*>(static_cast<T*>(ep.out) +
                                           static_cast<int64_t>(n0 + r) * ep.out_ld + wcol0 +
                                           ch * 8) = v;
