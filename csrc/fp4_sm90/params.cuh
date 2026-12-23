@@ -29,8 +29,6 @@ namespace fp4_sm90 {
 
 // SM90 opt-in dynamic shared memory per block: the configuration limit of every kernel here.
 constexpr int kSmemLimit = 232448;
-// Per-CTA shared memory cap for 2-CTA/SM non-WS kernels (2 * 112 KB = 224 KB <= 227 KB).
-constexpr int kSmemLimitCta2 = 112 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Weight (A) byte layouts. Per expert e, row r (physical), FP4 element k:
@@ -435,7 +433,7 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 // e4m3 wgmma m64nNk32 on codes embedded as they are (E2M1 * 2^-6, MXFP8 activation bytes
 // unchanged), every k32 step an independent partial P, acc += P * 2^(e_w + e_a + c - 254).
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
-          bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false, bool CTA2_ = false>
+          bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false>
 struct Cfg {
   static constexpr int kCtaM = CTA_M_;
   static constexpr int kN = N_;
@@ -447,13 +445,11 @@ struct Cfg {
   static constexpr bool kCrossN = CROSS_N_;
   static constexpr bool kRaw = RAW_;
   static constexpr bool kWide = WIDE_;
-  static constexpr bool kCta2 = CTA2_;
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
   static constexpr int kTileK = 128;  // 8 x k16 per stage
   static constexpr int kConsumerWarpGroups = 2;
-  static constexpr int kThreads = kCta2 ? 256 : 128 * (1 + kConsumerWarpGroups);  // 256 or 384
-  static constexpr int kMinBlocks = kCta2 ? 2 : 1;
+  static constexpr int kThreads = 128 * (1 + kConsumerWarpGroups);  // 384
   static constexpr int kM64PerWarpGroup = kCtaM / 128;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
@@ -469,9 +465,6 @@ struct Cfg {
   static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
   static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0,
                 "N must be a multiple of 8 in [8, 256]");
-  static_assert(!kCta2 || (kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
-                           (kCtaM == 128 || kCtaM == 256) && kN <= 16),
-                "kCta2 is kN1 FP16 small-N (CTA_M in {128, 256}, N <= 16)");
   static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,
                 "kRaw, kQ8 and kCrossN require power-of-two N");
   static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
@@ -480,14 +473,13 @@ struct Cfg {
                 "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
                 "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
                 "again)");
-  static_assert(kCta2 || (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
-                          kConsumerRegs >= 168),
+  static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 && kConsumerRegs >= 168,
                 "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
 
 template <class C>
 using WideCfg = Cfg<C::kCtaM, C::kN, C::kStages, C::kAFmt, C::kF16, C::kEpi, C::kAPath, C::kCrossN,
-                    C::kRaw, true, C::kCta2>;
+                    C::kRaw, true>;
 
 }  // namespace fp4_sm90
 }  // namespace flashinfer
