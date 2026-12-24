@@ -55,6 +55,10 @@ constexpr bool kFp4Gather =
     !Cfg::kRaw && !Cfg::kQ8 && Cfg::kF16 && !epi_gemm2(Cfg::kEpi) && Cfg::kAPath == APath::kN1;
 
 template <class Cfg>
+constexpr bool kFp4CompB =
+    !Cfg::kRaw && !Cfg::kQ8 && Cfg::kF16 && epi_gemm2(Cfg::kEpi) && Cfg::kAPath == APath::kN1;
+
+template <class Cfg>
 struct SmemPlan {
   static constexpr bool kN2 = Cfg::kAPath == APath::kN2;
   static constexpr int kBOff = ASmem<Cfg>::kBytes;
@@ -109,8 +113,10 @@ struct EpiCfg : C {
     }
     return 8;
   }
-  static constexpr int kStagingN = pick_staging_n();
-  static constexpr int kG2StagingN = pick_g2_staging_n();
+  static constexpr int kStagingN =
+      C::kWgmma2 ? (C::kN < 16 ? C::kN : 16) : pick_staging_n();
+  static constexpr int kG2StagingN =
+      C::kWgmma2 ? ((C::kN % 16 == 0) ? 16 : 8) : pick_g2_staging_n();
 };
 
 // Epilogue staging bytes, or -1 when the epilogue has no staging chunk at this stage count (the
@@ -261,6 +267,53 @@ __device__ __forceinline__ void b_gather_fp4(const BSrc& b, uint32_t dst, int to
   }
 }
 
+// Compressed NVFP4 GEMM2 B-tile loader (BSrc::tiled == 4): reads contiguous 64 B code blocks +
+// 8 B E4M3 scales per (tile, kt, r) and stores fold7-dequantized FP16 values into B SMEM (SW128).
+template <class Cfg>
+__device__ __forceinline__ void b_load_fp4_tiles(const BSrc& b, uint32_t dst, int tile,
+                                                 int b_k_tiles, int kt, int tid) {
+  constexpr int kN = Cfg::kN;
+  constexpr int kRowIters = (kN + 15) / 16;
+  const int j = tid & 7, rb = tid >> 3;
+  const bool k_ok = kt < b_k_tiles;
+  const bool flip = (j & 4) != 0;
+  const uint32_t base_off =
+      uint32_t((j >> 2) * kN * 128 + rb * 128 + ((((j & 3) * 2) ^ (rb & 7)) << 4));
+  const int64_t tkt = int64_t(tile) * b_k_tiles + kt;
+  const uint8_t* const cb_base = static_cast<const uint8_t*>(b.x) + tkt * kN * 64 + j * 8;
+  const uint8_t* const sf_base = b.sa + tkt * kN * 8 + j;
+#pragma unroll 1
+  for (int i = 0; i < kRowIters; ++i) {
+    const int r = rb + 16 * i;
+    if (r < kN) {
+      uint64_t codes = 0;
+      uint32_t s = 0;
+      if (k_ok) {
+        codes = __ldg(reinterpret_cast<const uint64_t*>(cb_base + int64_t(r) * 64));
+        const uint8_t sfb = __ldg(sf_base + int64_t(r) * 8);
+        s = dq::mul_f16x2(dq::cvt_e4m3x2_f16x2(uint32_t(sfb) | (uint32_t(sfb) << 8)),
+                          dq::kF16x2_2p7);
+      }
+      const uint32_t addr_lo = dst + base_off + uint32_t(i * 2048);
+      const uint32_t a_first = flip ? (addr_lo ^ 16u) : addr_lo;
+      const uint32_t a_second = flip ? addr_lo : (addr_lo ^ 16u);
+      uint4 v;
+      if (k_ok) {
+        dequant8_f16_bytes_fold7(flip ? uint32_t(codes >> 32) : uint32_t(codes), s, v);
+      } else {
+        v = {0u, 0u, 0u, 0u};
+      }
+      ptx::sts128(a_first, v);
+      if (k_ok) {
+        dequant8_f16_bytes_fold7(flip ? uint32_t(codes) : uint32_t(codes >> 32), s, v);
+      } else {
+        v = {0u, 0u, 0u, 0u};
+      }
+      ptx::sts128(a_second, v);
+    }
+  }
+}
+
 // (n2) re-staging of iteration j's stage.
 template <class Cfg>
 __device__ __forceinline__ void producer_restage(const GemmArgs& g, uint32_t smem, const Bars& bars,
@@ -309,7 +362,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
       ASfRows<Cfg> sf_rows{};
       if constexpr (!kSfBulk) sf_rows = a_sf_rows<Cfg, kWide>(g.a, smode, ti.m0, tid);
       int tok0 = -1, tok1 = -1;
-      if constexpr (kBFp4) {
+      if constexpr (kBFp4 && !epi_gemm2(Cfg::kEpi)) {
         const int j = tid & 7, rb = tid >> 3;
         const int r0 = rb + 16 * j;
         if (r0 < ti.n_valid) tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
@@ -369,10 +422,18 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
         }
         if constexpr (kBFp4) {
           ptx::cp_async_arrive_noinc(full);
-          b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), tok0, tok1, kt, tid);
-          if (has_hi) {
-            b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), tok0, tok1, kt + 1,
-                              tid);
+          if constexpr (epi_gemm2(Cfg::kEpi)) {
+            b_load_fp4_tiles<Cfg>(g.b, st + uint32_t(P::kBOff), ti.t, b_k_tiles, kt, tid);
+            if (has_hi) {
+              b_load_fp4_tiles<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), ti.t, b_k_tiles,
+                                    kt + 1, tid);
+            }
+          } else {
+            b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), tok0, tok1, kt, tid);
+            if (has_hi) {
+              b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), tok0, tok1, kt + 1,
+                                tid);
+            }
           }
           ptx::fence_proxy_async_smem();
           ptx::mbar_arrive(full);
@@ -414,7 +475,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
     ASfRows<Cfg> sf_rows{};
     if constexpr (!kSfBulk) sf_rows = a_sf_rows<Cfg, kWide>(g.a, smode, ti.m0, tid);
     int tok0 = -1, tok1 = -1;
-    if constexpr (kBFp4) {
+    if constexpr (kBFp4 && !epi_gemm2(Cfg::kEpi)) {
       const int j = tid & 7, rb = tid >> 3;
       const int r0 = rb + 16 * j;
       if (r0 < ti.n_valid) tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
@@ -473,7 +534,11 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
       }
       if constexpr (kBFp4) {
         ptx::cp_async_arrive_noinc(full);
-        b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), tok0, tok1, kt, tid);
+        if constexpr (epi_gemm2(Cfg::kEpi)) {
+          b_load_fp4_tiles<Cfg>(g.b, st + uint32_t(P::kBOff), ti.t, b_k_tiles, kt, tid);
+        } else {
+          b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), tok0, tok1, kt, tid);
+        }
         ptx::fence_proxy_async_smem();
         ptx::mbar_arrive(full);
       } else {
@@ -517,6 +582,22 @@ __device__ __forceinline__ void producer_loop(const GemmArgs& g, const CUtensorM
   const bool sf_bulk = kCanSfBulk && a_is_tma && a_sf_bulk_ok(g.a, Cfg::kAFmt, kGated, Cfg::kCtaM);
   if constexpr (kFp4Gather<Cfg>) {
     if (g.b.tiled == 2) {
+      if (a_is_tma) {
+        if constexpr (kCanSfBulk) {
+          if (sf_bulk) {
+            producer_loop_mode<Cfg, true, true, true>(g, map0, map1, smem, bars, tid);
+            return;
+          }
+        }
+        producer_loop_mode<Cfg, true, true, false>(g, map0, map1, smem, bars, tid);
+      } else {
+        producer_loop_mode<Cfg, false, true, false>(g, map0, map1, smem, bars, tid);
+      }
+      return;
+    }
+  }
+  if constexpr (kFp4CompB<Cfg>) {
+    if (g.b.tiled == 4) {
       if (a_is_tma) {
         if constexpr (kCanSfBulk) {
           if (sf_bulk) {

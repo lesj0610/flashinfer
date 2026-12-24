@@ -31,9 +31,9 @@
 
 #include "fp4_sm90/a_layout.cuh"
 #include "fp4_sm90/mainloop.cuh"
-#include "fp4_sm90/mma_small.cuh"
 #include "fp4_sm90/params.cuh"
 #include "fp4_sm90/wgmma.cuh"
+#include "fp4_sm90/wgmma_2cta.cuh"
 #include "tvm_ffi_utils.h"
 
 namespace flashinfer {
@@ -41,8 +41,8 @@ namespace fp4_sm90 {
 
 template <class Cfg>
 constexpr size_t fp4_sm90_gemm_smem_bytes() {
-  if constexpr (Cfg::kMma4) {
-    return mma4::mma4_smem_bytes<Cfg>();
+  if constexpr (Cfg::kWgmma2) {
+    return wgmma2::wgmma2_smem_bytes<Cfg>();
   } else {
     using P = SmemPlan<Cfg>;
     constexpr int kStaging = epi_staging_bytes<Cfg>();
@@ -59,26 +59,27 @@ template <class Cfg>
 __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
     fp4_sm90_gemm(const __grid_constant__ GemmArgs args, const __grid_constant__ CUtensorMap map0,
                   const __grid_constant__ CUtensorMap map1) {
-  static_assert(Cfg::kThreads == (Cfg::kMma4 ? 128 : 384),
-                "4-warp mma.sync (kMma4) or one producer and two consumer warp groups");
+  static_assert(Cfg::kThreads == (Cfg::kWgmma2 ? 256 : 384),
+                "2-CTA/SM non-WS wgmma (kWgmma2) or one producer and two consumer warp groups");
   static_assert(fp4_sm90_gemm_smem_bytes<Cfg>() <=
-                    size_t(Cfg::kMma4 ? mma4::kSmemLimitMma4 : kSmemLimit),
+                    size_t(Cfg::kWgmma2 ? wgmma2::kSmemLimitWgmma2 : size_t(kSmemLimit)),
                 "shared memory");
   extern __shared__ __align__(1024) uint8_t fp4_sm90_smem[];
-  const uint32_t smem = Cfg::kMma4 ? ptx::smem_u32(fp4_sm90_smem)
-                                   : ((ptx::smem_u32(fp4_sm90_smem) + 1023u) & ~1023u);
+  const uint32_t smem = (ptx::smem_u32(fp4_sm90_smem) + 1023u) & ~1023u;
   const int tid = threadIdx.x;
-  if constexpr (Cfg::kMma4) {
-    mma4::mma4_loop<Cfg>(args, smem, tid);
+  if constexpr (Cfg::kWgmma2) {
+    wgmma2::wgmma2_loop<Cfg>(args, smem, tid);
   } else {
     using P = SmemPlan<Cfg>;
     constexpr int kStaging = epi_staging_bytes<Cfg>();
     const uint32_t bar0 = smem + uint32_t(P::kStagingOff + kStaging);
     const Bars bars{bar0, bar0 + 8u * Cfg::kStages, bar0 + 16u * Cfg::kStages};
     if (tid == 0) {
-      // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4 gather stores).
-      const bool need_sts_arrive =
-          (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || (kFp4Gather<Cfg> && args.b.tiled == 2);
+      // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4
+      // gather / compressed NVFP4 B stores).
+      const bool need_sts_arrive = (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
+                                   (kFp4Gather<Cfg> && args.b.tiled == 2) ||
+                                   (kFp4CompB<Cfg> && args.b.tiled == 4);
       const uint32_t full_count = 129u + (need_sts_arrive ? 128u : 0u);
 #pragma unroll 1
       for (int s = 0; s < Cfg::kStages; ++s) {
@@ -153,9 +154,17 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
                   ValueError)
         << "SM90 FP4 GEMM: weight scales must be 4-byte aligned";
   }
-  TVM_FFI_CHECK(b.x != nullptr && (reinterpret_cast<uintptr_t>(b.x) & (b.tiled == 2 ? 7 : 15)) == 0,
-                ValueError)
-      << "SM90 FP4 GEMM: activations must be aligned (8B for tiled == 2, 16B otherwise)";
+  if constexpr (Cfg::kWgmma2) {
+    TVM_FFI_CHECK(a.k_phys % 32 == 0 && (reinterpret_cast<uintptr_t>(a.codes) & 15) == 0 &&
+                      a.codes_expert_stride % 16 == 0 && a_sf_load(a, kF) == ASfLoad::kCp4,
+                  ValueError)
+        << "SM90 FP4 GEMM (wgmma2): weight codes must be 16B aligned with k_phys % 32 == 0 and "
+           "cp4-aligned scales";
+  }
+  TVM_FFI_CHECK(
+      b.x != nullptr && (reinterpret_cast<uintptr_t>(b.x) & ((b.tiled == 2 || b.tiled == 4) ? 7 : 15)) == 0,
+      ValueError)
+      << "SM90 FP4 GEMM: activations must be aligned (8B for tiled == 2/4, 16B otherwise)";
   TVM_FFI_CHECK(b.k == a.k, ValueError)
       << "SM90 FP4 GEMM: activation K " << b.k << " != weight K " << a.k;
   if (b.tiled == 0) {
@@ -174,12 +183,17 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
     TVM_FFI_CHECK(g.sched.expert_offset != nullptr, ValueError)
         << "SM90 FP4 GEMM: on-the-fly NVFP4 gather requires an expert schedule";
   } else if (b.tiled == 3) {
-    TVM_FFI_CHECK(!Cfg::kRaw && !Cfg::kQ8, ValueError)
-        << "SM90 FP4 GEMM: flat MoE gather (tiled == 3) is not supported for raw/Q8";
+    TVM_FFI_CHECK(!Cfg::kRaw && !Cfg::kQ8 && !Cfg::kWgmma2, ValueError)
+        << "SM90 FP4 GEMM: flat MoE gather (tiled == 3) is not supported for raw/Q8/wgmma2";
     TVM_FFI_CHECK(b.permuted_src != nullptr && b.top_k >= 1 && b.x_ld >= b.k && b.x_ld % 8 == 0 &&
                       g.sched.expert_offset != nullptr,
                   ValueError)
         << "SM90 FP4 GEMM: invalid flat MoE gather (tiled == 3) arguments";
+  } else if (b.tiled == 4) {
+    TVM_FFI_CHECK(kFp4CompB<Cfg>, ValueError)
+        << "SM90 FP4 GEMM: compressed NVFP4 B tiles (tiled == 4) require kN1 FP16 non-raw non-Q8 GEMM2";
+    TVM_FFI_CHECK(b.sa != nullptr && b.k % 16 == 0, ValueError)
+        << "SM90 FP4 GEMM: invalid compressed NVFP4 B-tile arguments";
   }
   if constexpr (Cfg::kRaw) {
     TVM_FFI_CHECK(b.tiled == 1 && b.sa != nullptr && (reinterpret_cast<uintptr_t>(b.sa) & 15) == 0,
@@ -223,10 +237,10 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
 template <class Cfg>
 void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream) {
   constexpr size_t kSmem = fp4_sm90_gemm_smem_bytes<Cfg>();
-  constexpr size_t kLim = Cfg::kMma4 ? size_t(mma4::kSmemLimitMma4) : size_t(kSmemLimit);
+  constexpr size_t kLim = Cfg::kWgmma2 ? wgmma2::kSmemLimitWgmma2 : size_t(kSmemLimit);
   static_assert(kSmem <= kLim, "configuration exceeds the shared memory limit");
   check_fp4_sm90_gemm_args<Cfg>(args);
-  if constexpr (!Cfg::kWide && !Cfg::kMma4) {
+  if constexpr (!Cfg::kWide) {
     // After the argument checks: the scale row terms are only derived from a validated geometry.
     if (a_sf_wide(args.a, Cfg::kAFmt)) {
       launch_fp4_sm90_gemm<WideCfg<Cfg>>(args, num_sms, stream);
@@ -238,7 +252,7 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   if (tiles == 0) return;
   TVM_FFI_CHECK(num_sms > 0, ValueError) << "SM90 FP4 GEMM: num_sms must be positive";
   CUtensorMap map0, map1;
-  if constexpr (!Cfg::kMma4) {
+  if constexpr (!Cfg::kWgmma2) {
     make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kK256);
   } else {
     std::memset(&map0, 0, sizeof(map0));
@@ -249,7 +263,7 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
-  const int64_t max_grid = Cfg::kMma4 ? int64_t(num_sms) * Cfg::kMinBlocks : int64_t(num_sms);
+  const int64_t max_grid = Cfg::kWgmma2 ? int64_t(num_sms) * Cfg::kMinBlocks : int64_t(num_sms);
   const int grid = int(tiles < max_grid ? tiles : max_grid);
   err = ptx::launch_kernel_pdl(kernel, dim3(grid), dim3(Cfg::kThreads), kSmem, stream, true, args,
                                map0, map1);

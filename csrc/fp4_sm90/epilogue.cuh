@@ -403,6 +403,15 @@ __device__ __forceinline__ tk::PackedVec<T, 16> packed16(uint4 a, uint4 b) {
   return v;
 }
 
+// Quantize-only NVFP4 block (no immediate dequantization to FP16/BF16): used when GEMM1 writes
+// compressed NVFP4 intermediate B tiles (out_tiled == 3) consumed directly by GEMM2 (b.tiled == 4).
+template <uint8_t R, bool EXACT, class TI>
+__device__ __forceinline__ uint64_t nvfp4_quant_only(tk::PackedVec<TI, 16>& v, float enc,
+                                                     float row_amax, uint8_t& sf) {
+  sf = 0;
+  return tk::cvt_warp_fp16_to_fp4<TI, 16, 16, false, EXACT, RecipeCfg<R>>(v, enc, &sf, row_amax);
+}
+
 // One 16-value NVFP4 block in one thread (cvt_warp_fp16_to_fp4 with 16 values a thread: no
 // shuffles, and below SM100 bit-identical to the 8-value lane pairs). enc: encode scale;
 // row_amax: the row's maximum |x| (per token) or 0. Writes code x SF as TO to o and the SF to sf.
@@ -574,8 +583,11 @@ struct Epilogue {
     const int k_tiles = (static_cast<int>(ep.out_ld) + 127) / 128;  // out_tiled
     const int kp = (ncols + 127) / 128 * 128;
     const float alpha = ep.alpha != nullptr ? ep.alpha[expert] : 1.f;
-    // b_gather_fp4 (tiled == 2) emits fold7 B values (scaled by 2^-7), so fold 2^7 into acc_scale.
-    const float acc_scale = (!kGemm2 && args.b.tiled == 2) ? (kAccScale * 128.f) : kAccScale;
+    // b_gather_fp4 (tiled == 2) and b_load_fp4_tiles (tiled == 4) emit fold7 B values (scaled by
+    // 2^-7), so fold 2^7 into acc_scale.
+    const float acc_scale =
+        ((!kGemm2 && args.b.tiled == 2) || (kGemm2 && args.b.tiled == 4)) ? (kAccScale * 128.f)
+                                                                          : kAccScale;
     const float a = alpha * acc_scale;
     const bool pt = ep.tok_scale != nullptr;
     const int act = ep.act;
@@ -951,6 +963,30 @@ struct Epilogue {
           const int tl = it / kBlocks, blk = it % kBlocks;
           const int r = ch * kNc + tl, c0 = wcol0 + 16 * blk;
           const bool ok = n0 + r < p_end && c0 < ncols;
+          if constexpr (!Cfg::kCrossN) {
+            if (ep.out_tiled == 3) {
+              if (c0 < kp) {
+                uint64_t c = 0ULL;
+                uint8_t sf = 0;
+                if (ok) {
+                  const uint32_t row = st + tl * (kUnits * 16);
+                  const int x = tl % kUnits;
+                  const uint4 t[2] = {epi::lds128(row + (((2 * blk) ^ x) << 4)),
+                                      epi::lds128(row + (((2 * blk + 1) ^ x) << 4))};
+                  if (act_out != nullptr) store16(act_out, ep.act_out_ld, c0, r, t);
+                  auto v = epi::packed16<T>(t[0], t[1]);
+                  c = epi::nvfp4_quant_only<kRecipe, epi::kExact, T>(v, fq_global, 0.f, sf);
+                }
+                uint8_t* const sf_base =
+                    reinterpret_cast<uint8_t*>(outb) +
+                    b_fp4_codes_bytes(args.sched.max_tiles, k_tiles, kN);
+                *reinterpret_cast<uint64_t*>(
+                    outb + b_fp4_code_byte(tile, k_tiles, c0 >> 7, kN, r, (c0 >> 4) & 7)) = c;
+                sf_base[b_fp4_sf_byte(tile, k_tiles, c0 >> 7, kN, r, (c0 >> 4) & 7)] = sf;
+              }
+              continue;
+            }
+          }
           uint4 o[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
           if (ok) {
             const uint32_t row = st + tl * (kUnits * 16);
@@ -986,6 +1022,23 @@ struct Epilogue {
                                                 hf & 1, 1 << cx_shift, 0, 0) +
                                     int64_t(off & ((1 << cx_shift) - 1)) * 128 + (i % 8) * 16) =
               make_uint4(0, 0, 0, 0);
+        }
+      }
+    } else if (ep.out_tiled == 3) {
+      const int cover_end = kGated ? (m0 + kTileM) >> 1 : m0 + kTileM;
+      if (m0 + kTileM >= rows && cover_end < kp) {
+        const int t_epi = wg * 128 + warp * 32 + lane;
+        uint8_t* const sf_base =
+            reinterpret_cast<uint8_t*>(outb) +
+            b_fp4_codes_bytes(args.sched.max_tiles, k_tiles, kN);
+        const int c_blk0 = cover_end >> 4;
+        const int c_blks = (kp >> 4) - c_blk0;
+        for (int i = t_epi; i < kN * c_blks; i += kEpiThreads) {
+          const int r = i / c_blks;
+          const int cb = c_blk0 + (i % c_blks);
+          *reinterpret_cast<uint64_t*>(
+              outb + b_fp4_code_byte(tile, k_tiles, cb >> 3, kN, r, cb & 7)) = 0ULL;
+          sf_base[b_fp4_sf_byte(tile, k_tiles, cb >> 3, kN, r, cb & 7)] = 0u;
         }
       }
     } else if (ep.out_tiled) {

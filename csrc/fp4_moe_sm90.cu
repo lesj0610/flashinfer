@@ -155,12 +155,12 @@ struct VariantOf {
 
 // Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
 // Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}),
-// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}), and K=256 mma.sync (mode 2:
-// {128, 8/16}, {256, 8/16}, S=2) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross.
-// {128, 24} is unused.
+// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}), and non-WS 2-CTA/SM wgmma (mode 2:
+// {256, 8/16/24/48/72/80}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx,
+// non-cross. {128, 24} is unused.
 struct Shape {
   int cta_m, n;
-  uint8_t mode;  // 0 = K=128 WS, 1 = K=256 WS, 2 = K=256 mma.sync (S=2)
+  uint8_t mode;  // 0 = K=128 WS, 1 = K=256 WS, 2 = 2-CTA/SM non-WS wgmma (K=128/64)
 };
 constexpr Shape kShapes[] = {
     {128, 8, 0},   {128, 16, 0},  {128, 24, 0}, {128, 32, 0},  {128, 64, 0},
@@ -169,7 +169,8 @@ constexpr Shape kShapes[] = {
     {256, 80, 0},  {256, 88, 0},  {256, 96, 0}, {256, 112, 0}, {256, 128, 0},
     {512, 8, 0},   {512, 16, 0},  {512, 24, 0}, {512, 32, 0},  {128, 8, 1},
     {128, 16, 1},  {256, 8, 1},   {256, 16, 1}, {256, 24, 1},  {256, 32, 1},
-    {128, 8, 2},   {128, 16, 2},  {256, 8, 2},  {256, 16, 2}};
+    {256, 8, 2},   {256, 16, 2},  {256, 24, 2}, {256, 48, 2},
+    {256, 72, 2},  {256, 80, 2}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -183,11 +184,10 @@ constexpr int max_stages() {
     if constexpr (!VariantOf<V>::kBuilt || AP != APath::kN1 || !kModuleF16 || !kModuleGated ||
                   kModuleRaw || kModuleQ8 || VariantOf<V>::kMx || VariantOf<V>::kQ8 ||
                   !(V == kG1TensorSwz || V == kG2Swz) ||
-                  VariantOf<V>::kA != AFmt::kNvfp4Swz128x4 ||
-                  !(CM == 128 || CM == 256) || !(N == 8 || N == 16)) {
+                  VariantOf<V>::kA != AFmt::kNvfp4Swz128x4) {
       return 0;
     } else {
-      return mma4::kMma4Stages;
+      return wgmma2::wgmma2_stages<CM, N>();
     }
   } else if constexpr (S < 2 || !VariantOf<V>::kBuilt ||
                        ((VariantOf<V>::kMx || VariantOf<V>::kQ8) && AP != APath::kN1) ||
@@ -1105,11 +1105,14 @@ void fp4_moe_sm90_run(
   prep.num_tiles = reinterpret_cast<int32_t*>(at(l.num_tiles));
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
-  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
-      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  // On-the-fly NVFP4 gather (b.tiled == 2) removes prep_tiles completely: enabled for all
+  // non-WS 2-CTA/SM wgmma shapes (mode1 == 2) and WS kN <= 128.
+  const bool g1_fp4_gather =
+      (ap == APath::kN1 && (mode1 == 2 || n1 <= 128)) && kModuleF16 && !kModuleRaw && !kModuleQ8 &&
+      !quantize && fp4_x;
   // L2-resident flat FP4 dequant (<= 2 MiB flat activation buffer, CTA_M >= 256)
-  const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16 && cta_m1 >= 256) && kModuleF16 &&
-      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
+  const bool g1_fp4_flat = !g1_fp4_gather && (ap == APath::kN1 && n1 > 16 && cta_m1 >= 256) &&
+      kModuleF16 && !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
       (size_t(tokens) * size_t(hidden) * 2 <= size_t(2) * 1024 * 1024);
   const bool g2_fused_fin =
       tokens <= 4 && !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
@@ -1277,10 +1280,25 @@ void fp4_moe_sm90_run(
   for (int i = 0; i < 4; ++i) g1.epi.w4a16_c[i] = w4a16_c[i];
   g1.epi.w4a16_flags = w4a16_f;
 #endif
+  // Compressed NVFP4 intermediate buffer (G1 out_tiled == 3 -> G2 b.tiled == 4): avoids
+  // round-trip dequantization/requantization between G1 and G2 (3.55x smaller traffic, L2 warm).
+  const bool g1_g2_fp4_act = !per_token && !cross && !localized && !lora.has_value() &&
+                             !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && kModuleF16 &&
+                             (ap == APath::kN1);
+  const int act_k_tiles = (inter + 127) / 128;
+  const size_t act_codes_bytes =
+      g1_g2_fp4_act ? b_fp4_codes_bytes(sched2.max_tiles, act_k_tiles, static_cast<int>(n2)) : 0u;
+  if (g1_g2_fp4_act) {
+    const size_t need =
+        act_codes_bytes + size_t(sched2.max_tiles) * size_t(act_k_tiles) * size_t(n2) * 8u;
+    TVM_FFI_ICHECK_LE(need,
+                      moe_layout::b_tiles_bytes(sched2.max_tiles, inter, static_cast<int>(n2)))
+        << "act workspace too small for compressed NVFP4 intermediate tiles";
+  }
   g1.epi.fq = static_cast<uint8_t>(per_token ? Fq::kNone : Fq::kNvfp4);
   g1.epi.recipe = per_token ? 0 : kModuleRecipe;
   g1.epi.out_f16 = per_token ? 0 : kModuleF16;
-  g1.epi.out_tiled = per_token ? 0 : 1;
+  g1.epi.out_tiled = per_token ? 0 : (g1_g2_fp4_act ? 3 : 1);
   g1.sched = sched;
   if (cross) {
     g1.cross.expert_tile_base2 = prep.expert_tile_base2;
@@ -1329,10 +1347,11 @@ void fp4_moe_sm90_run(
   GemmArgs g2{};
   g2.a = a2;
   g2.b.x = per_token ? at(l.x2_tiles) : at(l.act);
+  g2.b.sa = g1_g2_fp4_act ? (at(l.act) + act_codes_bytes) : nullptr;
   g2.b.tokens = rows;
   g2.b.k = inter;
   g2.b.x_ld = 0;
-  g2.b.tiled = 1;
+  g2.b.tiled = g1_g2_fp4_act ? 4 : 1;
   g2.epi.alpha = static_cast<const float*>(ptr(alpha2));
   g2.epi.tok_scale = tok2;
   g2.epi.bias = ptr(bias2);
