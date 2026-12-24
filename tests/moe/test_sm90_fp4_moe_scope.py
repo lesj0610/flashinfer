@@ -889,6 +889,29 @@ class TestSm90CuteDslFlatDispatch:
         wrapper = SimpleNamespace(device="cuda", quant_mode="w4a16")
         assert CuteDslMoEWrapper.get_valid_tactics(wrapper) == list(SM90_FP4_TACTICS)
 
+    @pytest.mark.parametrize(
+        "tactic, valid",
+        [
+            ((256, 24, 7), True),
+            ((256, 24, 5), False),  # tuned before the stage table changed
+            ([256, 24, 7], True),  # a JSON cache returns lists
+            ([256, 24, 5], False),
+            (-1, True),
+            # an explicit pair is not a cache entry
+            (((256, 8, 4), (256, 16, 0)), True),
+            ([256, "x", 7], False),  # malformed entry
+        ],
+    )
+    def test_cached_tactic_revalidation(self, tactic, valid):
+        """A cache entry outside the built shapes is a miss, not an execute-time error.
+
+        JSON cache files give lists, the in-memory cache tuples; both must validate alike.
+        """
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace(_module_tactics=lambda: ((256, 24, 7), (128, 8, 10)))
+        assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], tactic) is valid
+
     def test_native_swap_ab(self, monkeypatch):
         from flashinfer.fused_moe import prepare
 

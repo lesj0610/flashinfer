@@ -570,18 +570,35 @@ class Sm90Fp4MoeRunner(TunableRunner):
             self.localized is not None,
         )
 
+    def _module_tactics(self) -> Tuple[SM90_TACTIC, ...]:
+        return _module_tactics(
+            *self.module_key,
+            self.per_token,
+            self.w1.a_fmt,
+            self.w2.a_fmt,
+            self.a_path,
+        )
+
     def get_valid_tactics(
         self, inputs, profile: OptimizationProfile
     ) -> List[SM90_TACTIC]:
-        return list(
-            _module_tactics(
-                *self.module_key,
-                self.per_token,
-                self.w1.a_fmt,
-                self.w2.a_fmt,
-                self.a_path,
-            )
-        )
+        return list(self._module_tactics())
+
+    def validate_tactic(self, inputs, tactic) -> bool:
+        """Whether a cached ``(cta_m, n, stages)`` is still one of the module's built shapes.
+
+        The autotuner treats a cache entry that fails this as a (logged) miss: tuning mode retunes
+        it, serving falls back to another cache hit or the default tactic. Without the check an
+        entry tuned before the stage table changed reaches ``check_tactic`` at execute and raises
+        ``is not a built shape``. Other tactic forms are the caller's, not the cache's.
+        """
+        if not isinstance(tactic, (tuple, list)) or len(tactic) != 3:
+            return True
+        try:
+            shape = tuple(operator.index(v) for v in tactic)
+        except TypeError:  # a malformed cache entry is a miss as well
+            return False
+        return shape in self._module_tactics()
 
     def gemm_tactics(
         self, profile_ids: Sequence[int], tokens: int, top_k: int

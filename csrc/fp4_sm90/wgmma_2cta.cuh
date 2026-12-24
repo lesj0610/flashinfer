@@ -18,7 +18,8 @@
 //
 // Targets H100 SM90 memory-bound / medium-N MoE regimes (M=16..1024) where 384-thread
 // warp-specialized CTAs are stuck at 1 CTA/SM and leave producer threads idle on G2.
-// With <= 128 registers/thread and <= 116,224 B dynamic SMEM/CTA, 2 CTAs reside per SM (264 CTAs).
+// With <= 128 registers/thread and <= 115,712 B dynamic SMEM/CTA, two CTAs fit per SM by those two
+// resources (264 CTAs on 132 SMs); the achieved residency is not measured.
 //
 // All 256 threads cooperate on:
 //   - A codes (cp.async.cg.16, bank-conflict-free swizzle for K=64 and K=128)
@@ -337,8 +338,12 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
   constexpr int kBBlocks = kTileK / 16;
   constexpr int kBRowStride = 256 / kBBlocks;
   constexpr int kBRowIters = (kN + kBRowStride - 1) / kBRowStride;
-  // Recompute A row indices per stage on high-accumulator shapes (256x48/72/80) to stay <= 128 regs
-  // with zero spills without serializing wgmma_wait<0>().
+  // Recompute A row indices per stage on high-accumulator shapes (256x48/72/80) to stay <= 128 regs.
+  // In the sm_90a module inspected (24 instantiations) ptxas still places STL/LDL (stack <= 16 B,
+  // up to 21 of them) in four (256x72 S5, 256x80 S4); in the SASS they all sit outside the
+  // innermost K-tile loop (tile prologue/epilogue). None of the W2 instantiations reports a
+  // serialized wgmma or an injected warpgroup wait (C7513/C7517/C7518). Another recipe or
+  // activation changes the G1 epilogue code, so re-check after changing either.
   constexpr bool kRecompA = (kAcc >= 48);
   using Mma = ptx::WgmmaRS<kN, true>;
 
@@ -441,7 +446,7 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
       // Unified ping-pong j -> mi -> s schedule:
       //   - loads each (j, mi) 16B A-code chunk exactly once (no duplicate LDS.128)
       //   - uses only 8 live A-register slots (areg[2][4]) across all shapes
-      //   - overlaps every wgmma with wgmma_wait<1>() (no per-step wait<0>() stall)
+      //   - keeps at most two wgmma groups in flight (wgmma_wait<1>() after every commit)
       uint32_t sf[kM64][kTileK == 64 ? 2 : 4];
 #pragma unroll
       for (int mi = 0; mi < kM64; ++mi) w2_load_sf<Cfg>(st, fr[mi], sf[mi]);

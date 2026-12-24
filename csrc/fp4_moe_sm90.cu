@@ -1070,10 +1070,16 @@ void fp4_moe_sm90_run(
   // GEMM1 of a per-tensor call writes GEMM2's B tiles: of n2 rows, by its cross-n kernel if n1 !=
   // n2 (per token, row_quant writes them and GEMM1's rows do not depend on n).
   const bool cross = n1 != n2 && !per_token;
-  // Preserve compatibility with previously accepted power-of-two cross-n pairs (e.g. (256,8,4)
-  // paired with (256,16,0)) by normalizing the effective GEMM1 mode to the WS kCrossN kernel.
+  // Cross-n GEMM1 always runs the WS kCrossN instance; its stage count never selected a kernel
+  // there. Keep accepting power-of-two pairs whose GEMM1 tactic names another mode (e.g.
+  // (256,8,4) paired with (256,16,0)) and run them as mode 0. A non-power-of-two n1 or
+  // CTA_M == 512 has no such instance: its mode is left as is, so modes 1 and 2 fail the check
+  // below and mode 0 fails at launch with "has no kernel". kCrossN writes GEMM2's tiles as
+  // n2 = 1 << shift rows, so a non-power-of-two n2 cannot be expressed and is rejected here.
   if (cross && is_pow2(static_cast<int>(n1)) && cta_m1 != 512) mode1 = 0;
   TVM_FFI_ICHECK(!cross || mode1 == 0) << "cross-n GEMM1 requires mode 0 tactic";
+  TVM_FFI_ICHECK(!cross || is_pow2(static_cast<int>(n2)))
+      << "cross-n GEMM1 requires a power-of-two n2, got " << n2;
   // An empty batch has nothing to launch (and the null data pointer of an empty topk_ids would
   // read as prep's dense case).
   if (tokens == 0) return;
