@@ -1070,6 +1070,9 @@ void fp4_moe_sm90_run(
   // GEMM1 of a per-tensor call writes GEMM2's B tiles: of n2 rows, by its cross-n kernel if n1 !=
   // n2 (per token, row_quant writes them and GEMM1's rows do not depend on n).
   const bool cross = n1 != n2 && !per_token;
+  // Preserve compatibility with previously accepted power-of-two cross-n pairs (e.g. (256,8,4)
+  // paired with (256,16,0)) by normalizing the effective GEMM1 mode to the WS kCrossN kernel.
+  if (cross && is_pow2(static_cast<int>(n1)) && cta_m1 != 512) mode1 = 0;
   TVM_FFI_ICHECK(!cross || mode1 == 0) << "cross-n GEMM1 requires mode 0 tactic";
   // An empty batch has nothing to launch (and the null data pointer of an empty topk_ids would
   // read as prep's dense case).
