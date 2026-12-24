@@ -585,8 +585,13 @@ FP4_SM90_HD uint32_t a_chunk_offset(const AFragRows& f, int r, int j) {
   return r == 0 ? f.c0 + ((f.x0 ^ uint32_t(j)) << 4) : f.c1 + ((f.x1 ^ uint32_t(j)) << 4);
 }
 
-__device__ __forceinline__ void a_load_chunk(uint32_t st, const AFragRows& f, int j, uint4& c0,
+// kRecompute rebuilds the chunk addresses at every load instead of letting the compiler hold all of
+// them in registers across the K loop (the 2-CTA/SM consumer has no room for that).
+template <bool kRecompute = false>
+__device__ __forceinline__ void a_load_chunk(uint32_t st, const AFragRows& rows, int j, uint4& c0,
                                              uint4& c1) {
+  AFragRows f = rows;
+  if constexpr (kRecompute) asm volatile("" : "+r"(f.c0), "+r"(f.c1));
   c0 = ptx::lds128(st + a_chunk_offset(f, 0, j));
   c1 = ptx::lds128(st + a_chunk_offset(f, 1, j));
 }
