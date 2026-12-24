@@ -443,8 +443,8 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
       } else {
         ptx::cp_async_wait_group<0>();
       }
-      __syncthreads();
       ptx::fence_proxy_async_smem();
+      __syncthreads();
 
       if (kt + (kS - 1) < k_tiles) {
         const int nxt = kt + (kS - 1);
