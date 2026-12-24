@@ -236,10 +236,37 @@ int run_gemm_shape(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStre
   }
 }
 
+template <int V, APath AP, int I = 0>
+constexpr void fill_stages_ce(int (&out)[kNumShapes]) {
+  if constexpr (I < kNumShapes) {
+    out[I] = max_stages<kShapes[I].cta_m, kShapes[I].n, V, AP, kShapes[I].mode>();
+    fill_stages_ce<V, AP, I + 1>(out);
+  }
+}
+
+template <int V, APath AP>
+constexpr bool unique_mode_stages() {
+  int st[kNumShapes]{};
+  fill_stages_ce<V, AP>(st);
+  for (int i = 0; i < kNumShapes; ++i) {
+    if (st[i] < 2) continue;
+    for (int j = i + 1; j < kNumShapes; ++j) {
+      if (st[j] < 2) continue;
+      if (kShapes[i].cta_m == kShapes[j].cta_m && kShapes[i].n == kShapes[j].n &&
+          st[i] == st[j]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Launches the (cta_m, n, mode) kernel of a variant; returns its stage count (0: not instantiated).
 template <int V, APath AP>
 int run_gemm(const GemmArgs& args, int cta_m, int n, int num_sms, cudaStream_t stream,
              int mode = 0) {
+  static_assert(unique_mode_stages<V, AP>(),
+                "duplicate (cta_m, n) tactics must have distinct stage counts");
   return run_gemm_shape<V, AP>(args, cta_m, n, num_sms, stream, mode);
 }
 
@@ -347,6 +374,7 @@ int dispatch_gemm(int variant, APath ap, bool cross, const GemmArgs& args, int c
 #define FP4_MOE_SM90_CASE(V)                                                                    \
   case V:                                                                                       \
     if (cross) {                                                                                \
+      if (mode != 0) return 0;                                                                  \
       return ap == APath::kN1 ? run_gemm_cross<V, APath::kN1>(args, cta_m, n, num_sms, stream)  \
                               : run_gemm_cross<V, APath::kN2>(args, cta_m, n, num_sms, stream); \
     }                                                                                           \
@@ -1042,6 +1070,7 @@ void fp4_moe_sm90_run(
   // GEMM1 of a per-tensor call writes GEMM2's B tiles: of n2 rows, by its cross-n kernel if n1 !=
   // n2 (per token, row_quant writes them and GEMM1's rows do not depend on n).
   const bool cross = n1 != n2 && !per_token;
+  TVM_FFI_ICHECK(!cross || mode1 == 0) << "cross-n GEMM1 requires mode 0 tactic";
   // An empty batch has nothing to launch (and the null data pointer of an empty topk_ids would
   // read as prep's dense case).
   if (tokens == 0) return;

@@ -489,8 +489,7 @@ struct Cfg {
   static constexpr bool kWgmma2 = WGMMA2_;
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
-  static constexpr int kTileK =
-      kWgmma2 ? ((kCtaM == 512 || kN >= 24) ? 64 : 128) : (kK256 ? 256 : 128);
+  static constexpr int kTileK = kWgmma2 ? (kN >= 24 ? 64 : 128) : (kK256 ? 256 : 128);
   static constexpr int kConsumerWarpGroups = 2;
   static constexpr int kThreads = kWgmma2 ? 256 : 128 * (1 + kConsumerWarpGroups);  // 256 or 384
   static constexpr int kMinBlocks = kWgmma2 ? 2 : 1;

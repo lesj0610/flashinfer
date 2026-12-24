@@ -44,17 +44,18 @@ namespace flashinfer {
 namespace fp4_sm90 {
 namespace wgmma2 {
 
-constexpr size_t kSmemLimitWgmma2 = size_t(kSmemLimit) / 2u;  // 116,224 B per CTA -> 2 CTA/SM
+constexpr size_t kSmemLimitWgmma2 =
+    (size_t(kSmemLimit) + 1024u) / 2u - 1024u;  // 115,712 B/CTA -> 2 * (115,712 + 1,024) = 233,472 B
 
-// Stage count chosen per (CTA_M, N) to fit <= 116,224 B and stay distinct from WS modes 0/1.
+// Stage count chosen per (CTA_M, N) to fit <= 115,712 B and stay distinct from WS modes 0/1.
 template <int CTA_M, int N>
 constexpr int wgmma2_stages() {
   if constexpr (CTA_M == 256 && N == 8) return 4;   // K=128, 82,944 B (mode0=11, mode1=5)
   if constexpr (CTA_M == 256 && N == 16) return 4;  // K=128, 91,136 B (mode0=10, mode1=5)
-  if constexpr (CTA_M == 256 && N == 24) return 5;  // K=64,  62,464 B (mode0=9,  mode1=4)
-  if constexpr (CTA_M == 256 && N == 48) return 4;  // K=64,  62,464 B (mode0=7)
-  if constexpr (CTA_M == 256 && N == 72) return 4;  // K=64,  74,752 B (mode0=6)
-  if constexpr (CTA_M == 256 && N == 80) return 4;  // K=64,  82,944 B (mode0=5)
+  if constexpr (CTA_M == 256 && N == 24) return 7;  // K=64,  87,040 B (mode0=9,  mode1=4)
+  if constexpr (CTA_M == 256 && N == 48) return 6;  // K=64,  93,184 B (mode0=7)
+  if constexpr (CTA_M == 256 && N == 72) return 5;  // K=64,  93,184 B (mode0=6)
+  if constexpr (CTA_M == 256 && N == 80) return 4;  // K=64,  78,848 B (mode0=5)
   return 0;
 }
 
@@ -125,7 +126,8 @@ __device__ __forceinline__ W2AFrag w2_frag_init(Pair pair, int pair_g, int blk, 
 }
 
 template <class Cfg>
-__device__ __forceinline__ void w2_load_sf(uint32_t st, const W2AFrag& f, uint32_t (&sf)[4]) {
+__device__ __forceinline__ void w2_load_sf(uint32_t st, const W2AFrag& f,
+                                           uint32_t (&sf)[Cfg::kTileK == 64 ? 2 : 4]) {
   const uint32_t sf0 = f.sf01 & 0xFFFFu;
   const uint32_t sf1 = f.sf01 >> 16;
   if constexpr (Cfg::kTileK == 64) {
@@ -143,14 +145,6 @@ __device__ __forceinline__ void w2_load_sf(uint32_t st, const W2AFrag& f, uint32
   }
 }
 
-// Single-step scale pair load for kTileK == 64 (used by kSingleMi to avoid holding sf[4][4] live).
-template <class Cfg>
-__device__ __forceinline__ uint16_t w2_load_sf_step(uint32_t st, const W2AFrag& f, int s) {
-  const uint32_t sf0 = (f.sf01 & 0xFFFFu) + uint32_t(s);
-  const uint32_t sf1 = (f.sf01 >> 16) + uint32_t(s);
-  return uint16_t(ptx::lds_u8(st + sf0) | (ptx::lds_u8(st + sf1) << 8));
-}
-
 __device__ __forceinline__ void w2_load_chunk(uint32_t st, const W2AFrag& f, int j, uint4& c0,
                                               uint4& c1) {
   const uint32_t lo = f.c01 & 0xFFFFu;
@@ -162,7 +156,7 @@ __device__ __forceinline__ void w2_load_chunk(uint32_t st, const W2AFrag& f, int
 template <class Cfg, bool kRecompA>
 __device__ __forceinline__ void w2_issue_stage(
     const GemmArgs& g, uint32_t st, int e, int m0, int tile_t, int kt, int b_k_tiles128, int tid,
-    const uint8_t* a_codes_e, const uint8_t* a_sf_e, int64_t code_rb,
+    const uint8_t* a_codes_e, const uint8_t* a_sf_e, int code_rb,
     const int (&a_p)[(Cfg::kCtaM * (Cfg::kTileK / 32)) / 256],
     const uint32_t (&sf_row)[(Cfg::kCtaM * (Cfg::kTileK / 64) + 255) / 256],
     const int (&b_tok)[(Cfg::kN + (256 / (Cfg::kTileK / 16)) - 1) / (256 / (Cfg::kTileK / 16))]) {
@@ -343,19 +337,12 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
   constexpr int kBBlocks = kTileK / 16;
   constexpr int kBRowStride = 256 / kBBlocks;
   constexpr int kBRowIters = (kN + kBRowStride - 1) / kBRowStride;
-  // Register-tier selection (verified on sm_90a for <= 128 regs, 0 spills, 2 CTA/SM):
-  //   kSingleMi   : 512x24         -> per-mi sf + c0,c1 + areg[4] + wait<0> + recompute A rows
-  //   kSingleAReg : 256x72, 256x80 -> single-buffered areg + per-mi chunk + wait<0>
-  //   kStreamChunk: 256x8, 256x48  -> double-buffered areg + per-mi chunk + wait<1>
-  //   kSingleCh   : 256x16         -> double-buffered areg + single-buffered ch + wait<1>
-  //   otherwise   : 256x24         -> double-buffered areg + double-buffered ch + wait<1>
-  constexpr bool kSingleMi = (kM64 >= 4);
-  constexpr bool kSingleAReg = !kSingleMi && (kAcc >= 72);
-  constexpr bool kStreamChunk = !kSingleMi && !kSingleAReg && (kN == 8 || kAcc == 48);
-  constexpr bool kSingleCh = !kSingleMi && !kSingleAReg && !kStreamChunk && (kTileK == 128);
-  constexpr bool kRecompA = (kSingleMi || kAcc >= 80 || (Cfg::kCtaM == 256 && kN == 48));
+  // Recompute A row indices per stage on high-accumulator shapes (256x48/72/80) to stay <= 128 regs
+  // with zero spills without serializing wgmma_wait<0>().
+  constexpr bool kRecompA = (kAcc >= 48);
   using Mma = ptx::WgmmaRS<kN, true>;
 
+  static_assert(kM64 == 2, "wgmma2 targets CTA_M == 256");
   static_assert(kS >= 3, "wgmma2 requires at least 3 stages");
   static_assert(sf_kind(kF) == SfKind::kE4M3, "wgmma2 supports NVFP4 (E4M3 scales)");
 
@@ -365,17 +352,11 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
   const int lane = tid & 31;
   const uint32_t selq = sel_q(lane & 3);
 
-  W2AFrag fr[kM64];
-#pragma unroll
-  for (int mi = 0; mi < kM64; ++mi) {
-    fr[mi] = w2_frag_init<Cfg>(g.a.pair, g.a.pair_g, wg * kM64 + mi, warp, lane);
-  }
-
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + kTileK - 1) / kTileK;
   const int b_k_tiles128 = (g.b.k + 127) / 128;
   const int total = sched_n_tiles(g.sched) * m_tiles;
-  const int64_t code_rb = g.a.k_phys >> 1;
+  const int code_rb = g.a.k_phys >> 1;
 
   const int r_base = tid / kChunksPerRow;
   const int r_step = 256 / kChunksPerRow;
@@ -424,7 +405,7 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
     const int n_pre = (kS - 1) < k_tiles ? (kS - 1) : k_tiles;
 #pragma unroll 1
     for (int kt = 0; kt < n_pre; ++kt) {
-      const uint32_t st = smem + uint32_t((kt % kS) * P::kStageBytes);
+      const uint32_t st = smem + uint32_t(kt * P::kStageBytes);
       w2_issue_stage<Cfg, kRecompA>(g, st, ti.e, ti.m0, ti.t, kt, b_k_tiles128, tid, a_codes_e,
                                     a_sf_e, code_rb, a_p, sf_row, b_tok);
     }
@@ -434,11 +415,18 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
     for (int i = 0; i < kAcc; ++i) acc[i] = 0.f;
     ptx::fence_operands(acc);
 
+    W2AFrag fr[kM64];
+#pragma unroll
+    for (int mi = 0; mi < kM64; ++mi) {
+      fr[mi] = w2_frag_init<Cfg>(g.a.pair, g.a.pair_g, wg * kM64 + mi, warp, lane);
+    }
+
+    int cur_s = 0;
 #pragma unroll 1
     for (int kt = 0; kt < k_tiles; ++kt) {
-      const int cur = kt % kS;
-      const uint32_t st = smem + uint32_t(cur * P::kStageBytes);
-      if (kt + (kS - 1) < k_tiles) {
+      const uint32_t st = smem + uint32_t(cur_s * P::kStageBytes);
+      const bool has_nxt = (kt + (kS - 1) < k_tiles);
+      if (has_nxt) {
         ptx::cp_async_wait_group<kS - 2>();
       } else {
         ptx::cp_async_wait_group<0>();
@@ -446,145 +434,53 @@ __device__ __forceinline__ void wgmma2_loop(const GemmArgs& g, uint32_t smem, in
       ptx::fence_proxy_async_smem();
       __syncthreads();
 
-      if (kt + (kS - 1) < k_tiles) {
-        const int nxt = kt + (kS - 1);
-        const uint32_t nxt_st = smem + uint32_t((nxt % kS) * P::kStageBytes);
-        w2_issue_stage<Cfg, kRecompA>(g, nxt_st, ti.e, ti.m0, ti.t, nxt, b_k_tiles128, tid,
-                                      a_codes_e, a_sf_e, code_rb, a_p, sf_row, b_tok);
-      }
-
       const uint32_t b_st = st + uint32_t(P::kBOff);
       const uint64_t b_d0 = ptx::b_desc<kN>(b_st, 0);
       const uint64_t b_d1 = (kTileK == 128) ? ptx::b_desc<kN>(b_st, 4) : b_d0;
 
-      if constexpr (kSingleMi) {
+      // Unified ping-pong j -> mi -> s schedule:
+      //   - loads each (j, mi) 16B A-code chunk exactly once (no duplicate LDS.128)
+      //   - uses only 8 live A-register slots (areg[2][4]) across all shapes
+      //   - overlaps every wgmma with wgmma_wait<1>() (no per-step wait<0>() stall)
+      uint32_t sf[kM64][kTileK == 64 ? 2 : 4];
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) w2_load_sf<Cfg>(st, fr[mi], sf[mi]);
+      uint32_t areg[2][4];
+      static_for<0, kSteps / 2>([&](auto j_c) {
+        constexpr int j = decltype(j_c)::value;
+        const uint64_t desc0 = (j < 2 ? b_d0 : b_d1) + uint64_t((j & 1) * 4);
+        const uint64_t desc1 = desc0 + 2ull;
         static_for<0, kM64>([&](auto mi_c) {
           constexpr int mi = decltype(mi_c)::value;
-          uint32_t a_mi[4];
-          static_for<0, kSteps>([&](auto step) {
-            constexpr int s = decltype(step)::value;
-            const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
-            uint4 c0, c1;
-            w2_load_chunk(st, fr[mi], s >> 1, c0, c1);
-            const uint32_t p = p_from_rows(c0, c1, (s & 1) * 2, selq);
-            const uint16_t sfp = w2_load_sf_step<Cfg>(st, fr[mi], s);
-            dq_nvfp4_bytes<0>(p, sfp, a_mi);
-            ptx::wgmma_fence();
-            Mma::template run<mi * (kN / 2)>(acc, a_mi, desc);
-            ptx::wgmma_commit();
-            ptx::wgmma_wait<0>();
-          });
-        });
-      } else if constexpr (kSingleAReg) {
-        uint32_t sf[kM64][4];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) w2_load_sf<Cfg>(st, fr[mi], sf[mi]);
-        uint32_t areg[kM64][4];
-        static_for<0, kSteps>([&](auto step) {
-          constexpr int s = decltype(step)::value;
-          const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            uint4 c0, c1;
-            w2_load_chunk(st, fr[mi], s >> 1, c0, c1);
-            const uint32_t p = p_from_rows(c0, c1, (s & 1) * 2, selq);
-            dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[mi]);
-          }
+          uint4 c0, c1;
+          w2_load_chunk(st, fr[mi], j, c0, c1);
+          const uint32_t p0 = p_from_rows(c0, c1, 0, selq);
+          dq_nvfp4_bytes<0>(p0, uint16_t(sf[mi][j] & 0xFFFFu), areg[0]);
           ptx::wgmma_fence();
-          static_for<0, kM64>([&](auto mi_c) {
-            constexpr int mi = decltype(mi_c)::value;
-            Mma::template run<mi * (kN / 2)>(acc, areg[mi], desc);
-          });
+          Mma::template run<mi * (kN / 2)>(acc, areg[0], desc0);
           ptx::wgmma_commit();
-          ptx::wgmma_wait<0>();
-        });
-      } else if constexpr (kStreamChunk) {
-        uint32_t sf[kM64][4];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) w2_load_sf<Cfg>(st, fr[mi], sf[mi]);
-        uint32_t areg[2][kM64][4];
-        static_for<0, kSteps>([&](auto step) {
-          constexpr int s = decltype(step)::value;
-          const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            uint4 c0, c1;
-            w2_load_chunk(st, fr[mi], s >> 1, c0, c1);
-            const uint32_t p = p_from_rows(c0, c1, (s & 1) * 2, selq);
-            dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
-          }
+          ptx::wgmma_wait<1>();
+
+          const uint32_t p1 = p_from_rows(c0, c1, 2, selq);
+          dq_nvfp4_bytes<0>(p1, uint16_t(sf[mi][j] >> 16), areg[1]);
           ptx::wgmma_fence();
-          static_for<0, kM64>([&](auto mi_c) {
-            constexpr int mi = decltype(mi_c)::value;
-            Mma::template run<mi * (kN / 2)>(acc, areg[s & 1][mi], desc);
-          });
+          Mma::template run<mi * (kN / 2)>(acc, areg[1], desc1);
           ptx::wgmma_commit();
           ptx::wgmma_wait<1>();
         });
-        ptx::wgmma_wait<0>();
-      } else if constexpr (kSingleCh) {
-        uint32_t sf[kM64][4];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) w2_load_sf<Cfg>(st, fr[mi], sf[mi]);
-        uint32_t areg[2][kM64][4];
-        uint4 ch[kM64][2];
-        static_for<0, kSteps>([&](auto step) {
-          constexpr int s = decltype(step)::value;
-          if constexpr ((s & 1) == 0) {
-#pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              w2_load_chunk(st, fr[mi], s >> 1, ch[mi][0], ch[mi][1]);
-            }
-          }
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            const uint32_t p = p_from_rows(ch[mi][0], ch[mi][1], (s & 1) * 2, selq);
-            dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
-          }
-          const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
-          ptx::wgmma_fence();
-          static_for<0, kM64>([&](auto mi_c) {
-            constexpr int mi = decltype(mi_c)::value;
-            Mma::template run<mi * (kN / 2)>(acc, areg[s & 1][mi], desc);
-          });
-          ptx::wgmma_commit();
-          ptx::wgmma_wait<1>();
-        });
-        ptx::wgmma_wait<0>();
-      } else {
-        uint32_t sf[kM64][4];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) w2_load_sf<Cfg>(st, fr[mi], sf[mi]);
-        uint32_t areg[2][kM64][4];
-        uint4 ch[2][kM64][2];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) w2_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
-        static_for<0, kSteps>([&](auto step) {
-          constexpr int s = decltype(step)::value;
-          if constexpr ((s & 1) == 0 && (s + 2) < kSteps) {
-#pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              w2_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
-                            ch[((s >> 1) + 1) & 1][mi][1]);
-            }
-          }
-          constexpr int cbuf = (s >> 1) & 1;
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
-            dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
-          }
-          const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
-          ptx::wgmma_fence();
-          static_for<0, kM64>([&](auto mi_c) {
-            constexpr int mi = decltype(mi_c)::value;
-            Mma::template run<mi * (kN / 2)>(acc, areg[s & 1][mi], desc);
-          });
-          ptx::wgmma_commit();
-          ptx::wgmma_wait<1>();
-        });
-        ptx::wgmma_wait<0>();
+      });
+
+      // Overlap the final pending wgmma on `st` with issuing the next stage into `nxt_st`
+      // (`nxt_s != cur_s` by invariant), then drain `cur` before the next barrier.
+      if (has_nxt) {
+        const int nxt_s = (cur_s == 0 ? kS - 1 : cur_s - 1);
+        const uint32_t nxt_st = smem + uint32_t(nxt_s * P::kStageBytes);
+        w2_issue_stage<Cfg, kRecompA>(g, nxt_st, ti.e, ti.m0, ti.t, kt + (kS - 1), b_k_tiles128,
+                                      tid, a_codes_e, a_sf_e, code_rb, a_p, sf_row, b_tok);
       }
+      ptx::wgmma_wait<0>();
+
+      if (++cur_s == kS) cur_s = 0;
     }
 
     ptx::cp_async_wait_all();

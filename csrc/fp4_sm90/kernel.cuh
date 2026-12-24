@@ -160,6 +160,17 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
                   ValueError)
         << "SM90 FP4 GEMM (wgmma2): weight codes must be 16B aligned with k_phys % 32 == 0 and "
            "cp4-aligned scales";
+    TVM_FFI_CHECK(epi_gemm2(Cfg::kEpi) ? (b.tiled == 1 || b.tiled == 4)
+                                       : (b.tiled == 1 || b.tiled == 2),
+                  ValueError)
+        << "SM90 FP4 GEMM (wgmma2): unsupported b.tiled mode " << int(b.tiled);
+  }
+  TVM_FFI_CHECK(b.tiled <= 4, ValueError)
+      << "SM90 FP4 GEMM: unsupported b.tiled mode " << int(b.tiled);
+  if (g.epi.out_tiled == 3) {
+    TVM_FFI_CHECK(epi_fq(Cfg::kEpi) == Fq::kNvfp4 && !Cfg::kCrossN && !epi_gemm2(Cfg::kEpi),
+                  ValueError)
+        << "SM90 FP4 GEMM: out_tiled == 3 requires non-cross NVFP4 GEMM1 epilogue";
   }
   TVM_FFI_CHECK(
       b.x != nullptr && (reinterpret_cast<uintptr_t>(b.x) & ((b.tiled == 2 || b.tiled == 4) ? 7 : 15)) == 0,
