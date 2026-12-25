@@ -3445,7 +3445,9 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
         # _pack_weight_inputs checks the scales by element count, so a flat 1-D pack passes;
         # SM90 takes each expert's scale bytes from the leading axis.
         num_experts = self.config.routing.num_experts
-        w1_sf, a1_scale, w2_sf, a2_scale = self._quant_scales(inputs)
+        w1_sf, a1_scale, w2_sf, _ = self._quant_scales(inputs)
+        # CUTLASS reads neither input scale of this pair; the SM90 driver multiplies by its own
+        unit = torch.ones_like(a1_scale)
         cutlass_mxfp4_fp8_sm90_moe(
             dict(
                 self._activation_params,
@@ -3456,9 +3458,9 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
                 fc2_expert_weights=inputs[5],
                 quant_scales=[
                     w1_sf.reshape(num_experts, -1),
-                    a1_scale,
+                    unit,
                     w2_sf.reshape(num_experts, -1),
-                    a2_scale,
+                    unit,
                 ],
                 input_sf=self._input_sf(inputs).view(
                     torch.uint8
