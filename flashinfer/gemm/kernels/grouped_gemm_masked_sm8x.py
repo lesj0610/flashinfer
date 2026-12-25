@@ -1,6 +1,6 @@
-"""``grouped_gemm_nt_masked``'s compiled-kernel API on SM8x: the SM100 kernel's problem check
-and tensor contract, the GEMM on the SM8x MXFP8 or FP4 path, then the kernel's epilogue in
-PyTorch; rows from ``masked_m[e]`` on are left unwritten."""
+"""``grouped_gemm_nt_masked``'s compiled-kernel API on SM8x and SM90: the SM100 kernel's
+problem check and tensor contract, the GEMM on the SM8x MXFP8 or FP4 path or on the SM90 wgmma
+one, then the kernel's epilogue in PyTorch; rows from ``masked_m[e]`` on are left unwritten."""
 
 import functools
 from typing import Callable, Optional, Tuple
@@ -67,7 +67,7 @@ def _compiled_signal(index: int) -> Callable:
                 cutlass.Int64(0),
                 cutlass.Int32(0),
                 cute.runtime.make_fake_stream(),
-                options=f"--gpu-arch sm_{major}{minor} --enable-tvm-ffi",
+                options=f"--gpu-arch sm_{major}{minor}{'' if major == 8 else 'a'} --enable-tvm-ffi",
             )
         )
 
@@ -108,8 +108,9 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
     enable_alpha_up: bool,
     enable_a_per_token_scale: bool,
 ) -> Callable[..., torch.Tensor]:
-    """``get_cute_dsl_compiled_masked_gemm_kernel`` on SM8x: the problem rejected as the SM100
-    compile rejects it, else its ``tensor_api`` on the SM8x GEMMs."""
+    """``get_cute_dsl_compiled_masked_gemm_kernel`` on SM8x and SM90: the problem rejected as
+    the SM100 compile rejects it, else its ``tensor_api`` on the SM8x or SM90 GEMMs."""
+    sm90 = sm_version == "sm_90"
     if not Sm100BlockScaledPersistentDenseGemmKernel.can_implement(
         ab_dtype, sf_dtype, sf_vec_size, c_dtype, mma_tiler_mn, cluster_shape_mn,
         m, n, k, l, a_major, b_major, c_major,
@@ -140,8 +141,10 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         raise ValueError("NVFP4 output does not support combine fusion or swap_ab")
     if is_combine_fusion:
         raise NotImplementedError(
-            "Masked grouped GEMM combine fusion's cross-rank barrier is a multimem.red on "
-            "a multicast object, which SM8x lacks"
+            "Masked grouped GEMM combine fusion is not implemented on SM90"
+            if sm90
+            else "Masked grouped GEMM combine fusion's cross-rank barrier is a multimem.red "
+            "on a multicast object, which SM8x lacks"
         )
     if enable_dst_signals:
         assert l <= 8, "need to be packable into a u64"
@@ -192,9 +195,10 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             raise ValueError("non-default swiglu parameters need runtime_swiglu=True")
         dev = a_tensor_gpu.device
         sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        if sm_count < sms:  # SM8x runs the GEMM on every SM: no smaller budget
+        if sm_count < sms:  # the GEMM runs on every SM: no smaller budget
             raise ValueError(
-                f"SM8x masked grouped GEMM cannot limit its SMs: sm_count {sm_count} < {sms}"
+                f"{'SM90' if sm90 else 'SM8x'} masked grouped GEMM cannot limit its SMs: "
+                f"sm_count {sm_count} < {sms}"
             )
         if c_tensor_gpu is None:
             if quantize_output:
@@ -257,7 +261,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
 
         def gemm(dst: torch.Tensor, scale: Optional[torch.Tensor]) -> None:
             """``dst`` (masked rows) ``= scale (tok @ wt^T)``, ``scale`` FP4 only."""
-            if not fp4:
+            if not fp4 and not sm90:
                 st = (
                     _restack(s_tok, l, big, rk, 128, inverse=True)
                     if big % 128 and l > 1
@@ -272,15 +276,32 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
                 return
             fmt = 0 if sf_dtype == cutlass.Float8E4M3FN else 5
             x, w = tok.reshape(l * big, kb), wt
+            if not fp4 and k % 32:  # the SM90 GEMM takes whole 32-element blocks
+                x, w = (
+                    torch.nn.functional.pad(t.view(torch.uint8), (0, -k % 32)).view(
+                        ab_t
+                    )
+                    for t in (x, w)
+                )
             if fmt and sf_vec_size == 16:  # 16-element blocks as 32-element MXFP4 ones
                 x = torch.cat([x.view(-1, 8), torch.zeros_like(x).view(-1, 8)], 1)
                 w = torch.cat([w.reshape(-1, 8), torch.zeros_like(w).view(-1, 8)], 1)
                 x, w = x.view(l * big, 2 * kb), w.view(l, small, 2 * kb)
             st = (
                 _restack(s_tok, l, big, rk, 128, inverse=True)
-                if not fmt and big % 128 and l > 1
+                if (sm90 or not fmt) and big % 128 and l > 1
                 else s_tok
             )
+            if scale is None:
+                scale = torch.ones(l, dtype=torch.float32, device=dev)
+            if sm90:
+                from ..sm90_fp4_dense import sm90_masked_rows_gemm
+
+                kind = "mxfp8" if not fp4 else "mxfp4" if fmt else "nvfp4"
+                v = torch.empty((l, big, small), dtype=dst.dtype, device=dev)
+                sm90_masked_rows_gemm(kind, x, w, st, s_wt, mm, scale, v)
+                _masked_store(dst, v, keep)
+                return
             starts = torch.arange(l, device=dev) * big
             asf_off = torch.arange(l, dtype=torch.int32, device=dev) * (
                 (round_up(big, 128) - big) if fmt else 0
@@ -288,8 +309,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             o2 = dst if dst.is_contiguous() else dst.contiguous()
             _tuned_rows_fp4(
                 _NAME, fmt,
-                [x, w, st, s_wt, starts, starts + mm.long().clamp(0, big),
-                 torch.ones(l, dtype=torch.float32, device=dev) if scale is None else scale, asf_off,
+                [x, w, st, s_wt, starts, starts + mm.long().clamp(0, big), scale, asf_off,
                  o2.view(l * big, small)],
             )  # fmt: skip
             if o2 is not dst:

@@ -2905,8 +2905,10 @@ def _is_cutlass_mxfp8_runtime_supported() -> bool:
 
 
 cutlass_mxfp8_mxfp4_required = pytest.mark.skipif(
-    not _is_cutlass_nvfp4_runtime_supported(),
-    reason="requires SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU and CUDA toolkit",
+    not _is_cutlass_nvfp4_runtime_supported()
+    and not _is_sm90_cutlass_nvfp4_supported(),
+    reason="requires SM8x/SM90/SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU "
+    "and CUDA toolkit",
 )
 
 cutlass_mxfp8_required = pytest.mark.skipif(
@@ -3764,7 +3766,7 @@ def _assert_backends_share_activation_pack(
     )
 
 
-@cutlass_nvfp4_required
+@cutlass_nvfp4_or_sm90_required
 def test_cutlass_nvfp4_shares_canonical_pack_with_trtllm_and_cute_dsl():
     """The NVFP4 pack from ``TrtllmFp4Config.prepare_activations`` feeds
     TRTLLM, CuTe-DSL, and CUTLASS runners built from one ``MoELayer``."""

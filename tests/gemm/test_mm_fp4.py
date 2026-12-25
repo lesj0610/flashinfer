@@ -870,7 +870,7 @@ def test_mm_fp4_per_token_alpha(m, n, k, res_dtype, backend, auto_tuning):
 def test_mm_fp4_per_token_alpha_rejected_by_other_backends(backend):
     """A backend without a per-row epilogue would apply alpha[0] to every row;
     the implementation must refuse the call instead of running it."""
-    if get_compute_capability(torch.device("cuda"))[0] not in [8, 10, 11, 12]:
+    if get_compute_capability(torch.device("cuda"))[0] not in [8, 9, 10, 11, 12]:
         pytest.skip("nvfp4_quantize needs SM100+.")
     m, n, k = 16, 256, 256
     torch.manual_seed(0)

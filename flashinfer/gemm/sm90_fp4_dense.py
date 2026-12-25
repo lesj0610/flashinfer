@@ -919,6 +919,32 @@ def _sm90_rows_gemm(
     )
 
 
+def sm90_masked_rows_gemm(
+    block_scale_type: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_sf: torch.Tensor,
+    b_sf: torch.Tensor,
+    masked_m: torch.Tensor,
+    alpha: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """``out[q, :masked_m[q]] = alpha[q] * (a[q] @ b[q]^T)`` into the contiguous ``out``
+    ``(Q, M, N)``, whose other rows get arbitrary values. The operands as ``_sm90_rows_gemm``
+    takes them: ``a`` ``(Q * M, K_A)``, its scales those of the stacked rows."""
+    q, m, n = out.shape
+    steps = functools.partial(torch.arange, device=out.device)
+    valid = (steps(m) < masked_m.long()[:, None]).reshape(-1)
+    ids = torch.where(valid, steps(q).repeat_interleave(m), -1)
+    # the GEMM writes the valid rows next to each other; put each back at its own row
+    packed = torch.empty((q * m, n), dtype=out.dtype, device=out.device)
+    _sm90_rows_gemm(
+        block_scale_type, a, b, a_sf, b_sf, ids, alpha, packed, lead_unrouted=False
+    )
+    slot = (valid.cumsum(0) - 1).clamp_(min=0)
+    torch.index_select(packed, 0, slot, out=out.view(q * m, n))
+
+
 def sm90_masked_scaled_bmm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -942,23 +968,15 @@ def sm90_masked_scaled_bmm(
     if c.numel() == 0:
         return c
     q, m, n = c.shape
-    steps = functools.partial(torch.arange, device=a.device)
-    valid = (steps(m) < masked_m.long()[:, None]).reshape(-1)
-    ids = torch.where(valid, steps(q).repeat_interleave(m), -1)
-    # the GEMM writes the valid rows next to each other; put each back at its own row
-    packed = torch.empty((q * m, n), dtype=t.dtype, device=a.device)
-    _sm90_rows_gemm(
+    sm90_masked_rows_gemm(
         block_scale_type,
         a.reshape(q * m, a.shape[2]),
         b,
         *sf,
-        ids,
+        masked_m,
         torch.ones(q, dtype=torch.float32, device=a.device),
-        packed,
-        lead_unrouted=False,
+        t.view(q, m, n),
     )
-    slot = (valid.cumsum(0) - 1).clamp_(min=0)
-    torch.index_select(packed, 0, slot, out=t.view(q * m, n))
     if t is not c:
         c.copy_(t)
     return c

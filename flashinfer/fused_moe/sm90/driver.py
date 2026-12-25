@@ -2111,9 +2111,11 @@ def cutlass_mxfp4_fp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
         )
     fc1, fc2 = a["fc1_expert_weights"], a["fc2_expert_weights"]
     ids, weights = a["token_selected_experts"], a["token_final_scales"]
+    # the scale bytes under any one-byte dtype, as SM100 reads them
+    byte_sf = per_tensor or (x_sf.element_size() == 1 and x_sf.dtype != torch.bool)
     if (
         x.dtype != torch.float8_e4m3fn
-        or (not per_tensor and x_sf.dtype != torch.uint8)
+        or not byte_sf
         or bool(a.get("use_mxfp8_act_scaling", False)) == per_tensor
     ):
         raise _not_on_sm90(
@@ -2184,6 +2186,7 @@ def cutlass_mxfp4_fp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
     if tokens == 0:
         return out
     cols = hidden // 32
+    x_sf = None if per_tensor else _bytes(x_sf)
     if per_tensor:
         pass
     elif a.get("swizzled_input_sf", True):
