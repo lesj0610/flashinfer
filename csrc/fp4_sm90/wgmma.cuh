@@ -24,6 +24,14 @@
 
 #include <cstdint>
 
+// B operand type of the k32 FP8 wgmma (WgmmaRS8): the activation bytes as they are. A (the
+// weight codes) is e4m3 either way.
+#if defined(FP4_SM90_Q8_E5M2)
+#define FP4_SM90_Q8_BTYPE "e5m2"
+#else
+#define FP4_SM90_Q8_BTYPE "e4m3"
+#endif
+
 namespace flashinfer {
 namespace fp4_sm90 {
 namespace ptx {
@@ -933,7 +941,7 @@ struct WgmmaRS<112, true> {
   }
 };
 
-// wgmma.mma_async m64nNk32, f32 (+)= e4m3 (A registers) x e4m3 (B descriptor). Scale-d SD = 1
+// wgmma.mma_async m64nNk32, f32 (+)= e4m3 (A registers) x FP4_SM90_Q8_BTYPE (B descriptor). Scale-d SD = 1
 // accumulates into d, SD = 0 overwrites d with the product (independent partial). A fragment (4
 // registers of 4 e4m3 bytes, k32): a0 row g, k 4q..4q+3; a1 row g + 8, the same k; a2 / a3 the same
 // rows at k 16 + 4q .. 19 + 4q (instruction positions; which K a position holds is chosen by the
@@ -953,7 +961,7 @@ struct WgmmaRS8<8> {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %9, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 "
+        "wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3." FP4_SM90_Q8_BTYPE " "
         "{%0, %1, %2, %3}, "
         "{%4, %5, %6, %7}, %8, p, 1, 1;\n"
         "}\n"
@@ -972,7 +980,7 @@ struct WgmmaRS8<16> {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %13, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 "
+        "wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3." FP4_SM90_Q8_BTYPE " "
         "{%0, %1, %2, %3, %4, %5, %6, %7}, "
         "{%8, %9, %10, %11}, %12, p, 1, 1;\n"
         "}\n"
@@ -992,7 +1000,7 @@ struct WgmmaRS8<32> {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %21, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 "
+        "wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3." FP4_SM90_Q8_BTYPE " "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, "
         "{%16, %17, %18, %19}, %20, p, 1, 1;\n"
         "}\n"
@@ -1014,7 +1022,7 @@ struct WgmmaRS8<64> {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %37, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+        "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3." FP4_SM90_Q8_BTYPE " "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, "
         "{%32, %33, %34, %35}, %36, p, 1, 1;\n"
@@ -1041,7 +1049,7 @@ struct WgmmaRS8<128> {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %69, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+        "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3." FP4_SM90_Q8_BTYPE " "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, "
         "%32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, "
@@ -1078,7 +1086,7 @@ struct WgmmaRS8<256> {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %133, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n256k32.f32.e4m3.e4m3 "
+        "wgmma.mma_async.sync.aligned.m64n256k32.f32.e4m3." FP4_SM90_Q8_BTYPE " "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, "
         "%32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, "

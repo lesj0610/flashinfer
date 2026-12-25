@@ -58,6 +58,8 @@ class XFmt(IntEnum):
     MXFP4_SWZ128X4 = 4
     #: e4m3 bytes [T, K] with UE8M0 scales per 32 (128x4-swizzled): the raw MXFP4-weight path only
     MXFP8_SWZ128X4 = 5
+    #: NVFP4 codes with E4M3 scales 8x4-swizzled (the TRT-LLM dense activation layout): dense only
+    NVFP4_SWZ8X4 = 6
 
 
 class Fq(IntEnum):

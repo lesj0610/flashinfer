@@ -1539,7 +1539,8 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
                              int64_t num_local_experts, TensorView w1_codes, TensorView w1_sf,
                              Array<int64_t> w1_geom, TensorView alpha1, int64_t act,
                              TensorView workspace, TensorView src_permuted, TensorView rows_out,
-                             int64_t cta_m, int64_t n, int64_t stages, int64_t a_path) {
+                             int64_t cta_m, int64_t n, int64_t stages, int64_t a_path,
+                             bool lead_unrouted, Optional<TensorView> x_sf_row_off) {
   CHECK_CUDA(x);
   CHECK_CONTIGUOUS(x);
   CHECK_CUDA(x_sf);
@@ -1551,6 +1552,15 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   for (const TensorView& t :
        {x_sf, topk_ids, w1_codes, w1_sf, workspace, src_permuted, rows_out, alpha1}) {
     CHECK_DEVICE(t, x);
+  }
+  const int32_t* sf_row_off = nullptr;
+  if (x_sf_row_off.has_value()) {
+    TVM_FFI_ICHECK(kModuleQ8) << "x_sf_row_off: MXFP4-weight raw paths only";
+    CHECK_INPUT_AND_TYPE(x_sf_row_off.value(), dl_int32);
+    CHECK_DEVICE(x_sf_row_off.value(), x);
+    TVM_FFI_ICHECK_EQ(x_sf_row_off.value().numel(), num_local_experts)
+        << "x_sf_row_off must be [num_local_experts]";
+    sf_row_off = static_cast<const int32_t*>(x_sf_row_off.value().data_ptr());
   }
   TVM_FFI_ICHECK_EQ(act, kModuleAct) << "activation " << act << " is not this module's";
   TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
@@ -1587,8 +1597,12 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
                               : (int64_t(tokens) + 127) / 128 * 128 * ((sf_cols + 3) / 4 * 4);
   TVM_FFI_ICHECK_GE(x_sf.numel(), sf_need) << "x_sf is smaller than its scale layout";
   CHECK_DIM(2, rows_out);
+#if defined(FP4_SM90_OUT_F32)
+  TVM_FFI_ICHECK(rows_out.dtype() == dl_float32) << "rows_out must be FP32";
+#else
   TVM_FFI_ICHECK(rows_out.dtype() == dl_bfloat16 || rows_out.dtype() == dl_float16)
       << "rows_out must be BF16 or FP16";
+#endif
   TVM_FFI_ICHECK(rows_out.size(0) >= rows && rows_out.size(1) >= inter && rows_out.stride(1) == 1 &&
                  rows_out.stride(0) >= inter)
       << "rows_out must be [>= num_tokens * top_k, >= " << inter << "] with unit column stride";
@@ -1620,6 +1634,8 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   prep.x_ld = x.stride(0);
   prep.x_fmt = static_cast<XFmt>(x_fmt);
   prep.raw = 1;
+  prep.lead_unrouted = lead_unrouted;
+  prep.x_sf_row_off = sf_row_off;
   prep.x_tiles = ws + l.x_tiles;
   prep.x_sa_tiles = ws + l.sa_tiles;
   launch_fp4_sm90_prep(prep, stream);
@@ -1660,6 +1676,9 @@ void fp4_moe_sm90_run_raw_g2(TensorView fc2_codes, TensorView fc2_sf, Optional<T
                              TensorView src_permuted, TensorView y, Optional<TensorView> out,
                              int64_t cta_m, int64_t n, int64_t stages, int64_t a_path,
                              bool keep_unrouted, int64_t x_fmt) {
+#if defined(FP4_SM90_OUT_F32) || defined(FP4_SM90_Q8_E5M2)
+  TVM_FFI_ICHECK(false) << "the FP32-output and e5m2-activation modules run GEMM1 only";
+#endif
   CHECK_CUDA(fc2_codes);
   CHECK_INPUT_AND_TYPE(fc2_codes, dl_uint8);
   CHECK_INPUT_AND_TYPE(fc2_sf, dl_uint8);

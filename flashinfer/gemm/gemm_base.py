@@ -10705,7 +10705,7 @@ def _cudnn_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 def _trtllm_gemm_fp4_requirement(
     a: torch.Tensor,  # unused
     b: torch.Tensor,  # unused
@@ -10840,7 +10840,7 @@ def _cute_dsl_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 def _cutedsl_low_latency_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -12810,15 +12810,18 @@ def mm_fp4(
         tuning_config = _cutedsl_low_latency_chain_timing(tuning_config, 1, 3)
 
     if (major, minor) == (9, 0):
-        # SM90: the cudnn, cutlass and cute-dsl names run the wgmma GEMM on the same
-        # operands, after the requirement checks of the name above.
-        # skip_check=True bypasses those checks. This GEMM reads only 128x4 scales and the
-        # unshuffled weight of these names, so reject anything else rather than return a
-        # wrong product.
-        if use_8x4_sf_layout or backends[0] not in ("cudnn", "cutlass", "cute-dsl"):
+        # SM90: every name runs the wgmma GEMM on the operands of its SM100+ format, after
+        # the requirement checks of the name above: a row-shuffled weight with 'trtllm', an
+        # unshuffled one with the others.
+        # skip_check=True bypasses those checks, so reject any other name or scale layout
+        # rather than return a wrong product.
+        sm90_names = ("cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency")
+        if backends[0] not in sm90_names or (
+            use_8x4_sf_layout and list(backends) != ["trtllm"]
+        ):
             raise ValueError(
-                "mm_fp4 on SM90 takes 128x4 scale factors with the 'cudnn', 'cutlass' or "
-                f"'cute-dsl' backend, also with skip_check=True; got backend "
+                f"mm_fp4 on SM90 takes one of the backends {sm90_names}, with 8x4 scale "
+                "factors for 'trtllm' only, also with skip_check=True; got backend "
                 f"{backends[0]!r}, use_8x4_sf_layout={use_8x4_sf_layout}."
             )
         from .sm90_fp4_dense import sm90_mm_fp4
@@ -12836,6 +12839,7 @@ def mm_fp4(
             workspace_buffer,
             backends=list(backends),
             tuning_config=tuning_config,
+            use_8x4_sf_layout=use_8x4_sf_layout,
         )
 
     if major == 8:  # every backend runs the SM8x dense GEMM
@@ -14441,7 +14445,7 @@ def group_gemm_fp8_nt_groupwise(
     return out
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -14631,6 +14635,11 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
         from .fp8_gemm_sm8x import sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise
 
         sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise(a, b, a_scale, b_scale, m_indptr, out)
+        return out
+    if get_compute_capability(a.device)[0] == 9:
+        from .sm90_fp4_dense import sm90_group_gemm_mxfp8_mxfp4_nt_groupwise
+
+        sm90_group_gemm_mxfp8_mxfp4_nt_groupwise(a, b, a_scale, b_scale, m_indptr, out)
         return out
 
     int_workspace_buffer = _get_stream_cache_buf(

@@ -121,6 +121,16 @@ template <>
 __device__ __forceinline__ half from_f<half>(float v) {
   return __float2half_rn(v);
 }
+#if defined(FP4_SM90_OUT_F32)
+template <>
+__device__ __forceinline__ float to_f<float>(float v) {
+  return v;
+}
+template <>
+__device__ __forceinline__ float from_f<float>(float v) {
+  return v;
+}
+#endif
 __device__ __forceinline__ float fin_ld_w(const void* w, uint8_t w_dtype, int flat) {
   if (w == nullptr) return 1.f;
   if (w_dtype == 0) return __ldg(static_cast<const float*>(w) + flat);
@@ -555,10 +565,15 @@ struct Epilogue {
   __device__ static void apply(const float (&acc)[Cfg::kAccPerThread], const GemmArgs& args,
                                int expert, int m0, int tile, int n0, int n_valid, int wg, int warp,
                                int lane, uint32_t staging_smem) {
+#if defined(FP4_SM90_OUT_F32)
+    // A dense module of its own (row-major FP32 output): out_f16 is not read.
+    run<float>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
+#else
     if (args.epi.out_f16)
       run<half>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
     else
       run<__nv_bfloat16>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
+#endif
   }
 
  private:

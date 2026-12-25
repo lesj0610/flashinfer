@@ -989,7 +989,7 @@ __device__ __forceinline__ void consumer_loop_raw(const GemmArgs& g, uint32_t sm
 // weight row and the token and c = BSrc::q8_c the step contributes P * 2^(e_w + e_a + c - 254):
 //   fast (every e_w in [17, 231] and every e_a of the K tile in [1, 254]; one warp vote per K
 //   tile):
-//     t = P * 2^(e_w - 127 + c); acc = fma(t, 2^(e_a - 127), acc)    (t and both factors normal)
+//     t = P * 2^(e_w - 127 + c); acc = fma(t, 2^(e_a - 127), acc)    (t exact: an e5m2 B can make it subnormal, the module has no FTZ)
 //   slow (any other byte in the warp): E = e_w + e_a + c - 254 is split into two normal powers of
 //     two, 2^d1 for P and 2^d2 for the fma; acc is NaN for e_w or e_a == 255 (also for P == 0).
 // The accumulators hold the values (EpiCfg::kAccScale 1). The wgmma issue code is outside every

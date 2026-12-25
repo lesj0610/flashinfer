@@ -847,7 +847,7 @@ _NVFP4_SVDQUANT_GEMM_TUNING_CONFIG = TuningConfig(
 )
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 def _cutlass_nvfp4_svdquant_requirement(*args, **kwargs):
     return True
 
@@ -1044,7 +1044,7 @@ def mm_nvfp4_svdquant(
     be a positive multiple of 32 (ranks 32-128 are validated). ``1/alpha`` must be folded
     into ``l1`` by the caller (``l1 = svdquant_lora_b / alpha``), so both backends yield
     the correction at its original scale.
-    On SM80/SM86/SM87/SM89, CUTLASS runs the NVFP4 GEMM into FP32 and adds the
+    On SM80/SM86/SM87/SM89/SM90, CUTLASS runs the NVFP4 GEMM into FP32 and adds the
     correction and bias there, rounded once.
 
     Parameters
@@ -1119,7 +1119,7 @@ def mm_nvfp4_svdquant(
     # backend kernels and autotune keys on one scalar device element.
     alpha_scalar = alpha.reshape(-1)[:1]
 
-    if get_compute_capability(a.device)[0] == 8:
+    if get_compute_capability(a.device)[0] in (8, 9):
         if backend in ("cutlass", "auto"):
             # The SM100 CUTLASS launcher's operand contract.
             for name, t in (("d", d), ("l1", l1)):
@@ -1127,9 +1127,12 @@ def mm_nvfp4_svdquant(
                     raise ValueError(f"{name} must be 16-byte aligned for TMA")
             if bias is not None and not bias.is_contiguous():
                 raise ValueError("bias must be contiguous")
-        from .fp4_dense_sm8x import sm8x_mm_nvfp4_svdquant
+        if get_compute_capability(a.device)[0] == 9:
+            from .sm90_fp4_dense import sm90_mm_nvfp4_svdquant as _mm_dense
+        else:
+            from .fp4_dense_sm8x import sm8x_mm_nvfp4_svdquant as _mm_dense
 
-        sm8x_mm_nvfp4_svdquant(a, b, a_sf, b_sf, alpha_scalar, d, l1, bias, out)
+        _mm_dense(a, b, a_sf, b_sf, alpha_scalar, d, l1, bias, out)
         return out
 
     if backend == "cake":
@@ -1297,7 +1300,7 @@ def nvfp4_quantize_smooth(
     and NVFP4-quantizes in one pass. The SM120/SM121 CuTe DSL backend also
     applies smoothing inside the NVFP4 quantizer, avoiding a BF16 intermediate.
     Both use ue4m3 block scales, the 128x4 swizzled layout, and SF vector size 16.
-    On SM80/SM86/SM87/SM89 it quantizes the BF16 product ``x * pre_quant_scale``.
+    On SM80/SM86/SM87/SM89/SM90 it quantizes the BF16 product ``x * pre_quant_scale``.
 
     Parameters
     ----------
@@ -1327,8 +1330,8 @@ def nvfp4_quantize_smooth(
     if backend == "auto":
         backend = nvfp4_quantize_smooth.suitable_auto_backends[0]
     x, pre_quant_scale = _normalize_nvfp4_quantize_smooth_inputs(x, pre_quant_scale)
-    # SM8x runs the stock quantizer on x * pre_quant_scale.
-    if get_compute_capability(x.device)[0] == 8:
+    # SM8x and SM90 run the stock quantizer on x * pre_quant_scale.
+    if get_compute_capability(x.device)[0] in (8, 9):
         # The SM100 launcher's checks, ahead of its empty-batch return.
         if global_scale.dtype != torch.float32 or not global_scale.is_contiguous():
             raise ValueError("global_scale must be a contiguous float32 tensor")

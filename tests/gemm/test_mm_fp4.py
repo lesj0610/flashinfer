@@ -32,9 +32,6 @@ from flashinfer.gemm.gemm_base import (
 )
 from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 
 
 def _test_mm_fp4(
@@ -84,7 +81,6 @@ def _test_mm_fp4(
             "mx_fp4 is only supported for cudnn, cute-dsl, b12x, cutedsl_low_latency, and auto backends"
         )
 
-    skip_if_sm90_cannot_build_fp4_operands()
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     a_sf_layout = SfLayout.layout_128x4 if use_128x4_sf_layout else SfLayout.layout_8x4
@@ -322,7 +318,6 @@ def test_mm_fp4_b12x_misaligned_k_raises():
 
 
 def _nvfp4_operands(m, n, k):
-    skip_if_sm90_cannot_build_fp4_operands()
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     g_in = (448 * 6) / a.float().abs().nan_to_num().max()
@@ -343,7 +338,6 @@ def _nvfp4_operands_wide_range(m, n, k, seed):
     # data-parallel tactic from a stream-K one. With the magnitudes spread over
     # several powers of two (sigma 2.5), the stream-K tactics return different bits
     # on most seeds. Narrower and wider spreads were measured to be worse.
-    skip_if_sm90_cannot_build_fp4_operands()
     gen = torch.Generator(device="cuda").manual_seed(seed)
     a = torch.randn([m, k], device="cuda", dtype=torch.float32, generator=gen)
     b = torch.randn([n, k], device="cuda", dtype=torch.float32, generator=gen)
@@ -607,7 +601,6 @@ def test_mm_fp4_cute_dsl_misaligned_n_raises():
     device = torch.device("cuda")
     if get_compute_capability(device)[0] not in [8, 9, 10]:
         pytest.skip("cute_dsl backend only supports SM8x/SM90/SM100/SM103 GPUs.")
-    skip_if_sm90_cannot_build_fp4_operands()
     m, n, k = 16, 130, 128  # n % 8 == 2
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
@@ -1230,7 +1223,6 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     cc = get_compute_capability(torch.device("cuda"))
     if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
         pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
-    skip_if_sm90_cannot_build_fp4_operands()
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     a_global_sf = (448 * 6) / a.float().abs().max()

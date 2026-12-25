@@ -18,9 +18,11 @@ from . import env as jit_env
 from .core import JitSpec, gen_jit_spec, sm90a_nvcc_flags
 from .utils import write_if_different
 
-#: Weight formats (``fp4_sm90::AFmt`` names) a dense module is built for. The TRTLLM-shuffled
-#: formats are MoE layouts and have no dense entry point on SM90.
+#: Weight formats (``fp4_sm90::AFmt`` names) a dense module is built for.
+#: ``nvfp4_trtllm_shuffled`` is the dense weight of ``mm_fp4``'s ``trtllm`` backend (rows in the
+#: TRT-LLM epilogue-tile shuffle).
 FP4_DENSE_SM90_A_FMTS = {
+    "nvfp4_trtllm_shuffled": 0,
     "nvfp4_swz128x4": 1,
     "nvfp4_linear_sf": 2,
     "mxfp4_swz128x4": 4,
@@ -31,13 +33,16 @@ FP4_DENSE_SM90_A_FMTS = {
 FP4_DENSE_SM90_PARTS = 22
 
 
-def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str, raw: bool = False) -> JitSpec:
+def gen_fp4_dense_sm90_module(
+    f16: bool, a_fmt: str, raw: bool = False, f32_out: bool = False
+) -> JitSpec:
     """SM90 (wgmma) dense FP4 GEMM (``csrc/fp4_dense_sm90.cu``), sm_90a only.
 
     One module per weight (wgmma A operand) format ``a_fmt`` (a name of
     ``FP4_DENSE_SM90_A_FMTS``) and per ``f16``, the wgmma B operand type (FP16 instead of
     BF16; MXFP4 weights are BF16 only, their E8M0 scales overflow FP16). The output type is a
-    runtime argument. The FP4 activation dequantization of the prep kernel runs in software
+    runtime argument; ``f32_out`` builds a module of its own that writes the FP32 product
+    instead (``mm_nvfp4_svdquant`` adds its low-rank term to it). The FP4 activation dequantization of the prep kernel runs in software
     (FLASHINFER_FP4_SOFTWARE_CVT).
 
     ``raw`` builds the raw-code variant for NVFP4 weights x NVFP4 x (FP16 operands): both operands
@@ -65,6 +70,7 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str, raw: bool = False) -> JitSp
             "with e4m3 operands (f16 False)"
         )
     name = f"fp4_dense_sm90_{a_fmt}" + ("_f16" if f16 else "") + ("_raw" if raw else "")
+    name += "_f32out" if f32_out else ""
     defines = [
         "ENABLE_BF16",
         "ENABLE_FP8",
@@ -77,6 +83,8 @@ def gen_fp4_dense_sm90_module(f16: bool, a_fmt: str, raw: bool = False) -> JitSp
         f"FP4_DENSE_SM90_F16={int(f16)}",
         f"FP4_DENSE_SM90_RAW={int(raw)}",
     ]
+    if f32_out:
+        defines.append("FP4_SM90_OUT_F32")
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / name
     parts = []
     for part in range(FP4_DENSE_SM90_PARTS):

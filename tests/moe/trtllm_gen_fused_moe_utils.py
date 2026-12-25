@@ -65,9 +65,6 @@ from flashinfer.fused_moe.core import (
     Fp8QuantizationType,
 )
 from tests.infra.test_helpers.parametrize import parametrize_product
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 from .utils import is_gated_activation, skip_checks, static_skip_reason, QuantMode
 
 # Max num tokens to tune for trtllm-gen fused moe
@@ -2894,7 +2891,6 @@ def quant_fp4(a, a_global_sf, use_ue8m0=False, is_sf_swizzled_layout=True):
 
     Pure function - same inputs always produce same outputs.
     """
-    skip_if_sm90_cannot_build_fp4_operands()
     sf_vec_size = 32 if use_ue8m0 else 16
 
     a_fp4, a_sf = fp4_quantize(
@@ -2926,7 +2922,6 @@ def quant_fp4_batches(a, num_experts, use_ue8m0=False, is_sf_swizzled_layout=Tru
 
 def quant_dequant_fp4(a, use_ue8m0=False, is_sf_swizzled_layout=True):
     """FP4 quantize-dequantize roundtrip function with centralized global scale factor calculation."""
-    skip_if_sm90_cannot_build_fp4_operands()
     # Use centralized global scale factor calculation
     a_global_sf = calculate_fp4_global_scale_factor(a, use_ue8m0)
     sf_vec_size = 32 if use_ue8m0 else 16

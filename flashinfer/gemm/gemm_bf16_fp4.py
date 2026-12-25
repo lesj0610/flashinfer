@@ -142,7 +142,7 @@ def _cute_dsl_bf16_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
 def _blackwell_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -207,7 +207,8 @@ def prepare_bf16_fp4_weights(
             ``"cute-dsl"``, ``"blackwell-native"``, or
             ``"blackwell-tiled"``. The ``"cute-dsl-native"``
             backend returns the original canonical buffers without preparation.
-            On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
+            On SM90 ``blackwell-tiled`` returns the canonical buffers.
+        On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
             ``(N, ceil(size / N))`` holding them in its first ``size`` bytes, an
             empty ``float8_e4m3fn`` ``b_descale`` and ``alpha`` unchanged.
         block_size: SF block size.  Always 16 for FP4.

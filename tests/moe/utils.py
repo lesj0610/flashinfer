@@ -50,9 +50,6 @@ from flashinfer.tllm_enums import (
     RoutingMethodType,
 )
 from flashinfer.utils import get_compute_capability
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 
 
 def quant_id(quant: QuantConfig) -> str:
@@ -556,7 +553,6 @@ def quant_dequant_fp4_reference(
     """Simulate FP4 quantization and dequantization for reference computation."""
     from flashinfer.fp4_quantization import fp4_quantize, e2m1_and_ufp8sf_scale_to_float
 
-    skip_if_sm90_cannot_build_fp4_operands(tensor.device)
     tensor_bf16 = tensor.to(torch.bfloat16)
     fp4_packed, sf = fp4_quantize(
         tensor_bf16,
@@ -596,7 +592,6 @@ def quant_dequant_fp4_per_token_reference(
         nvfp4_quantize,
     )
 
-    skip_if_sm90_cannot_build_fp4_operands(tensor.device)
     tensor_bf16 = tensor.to(torch.bfloat16)
     fp4_packed, sf, per_token_scale = nvfp4_quantize(
         tensor_bf16,
@@ -855,7 +850,6 @@ def _fp4_quantize_per_expert(weight, global_scale, sf_vec_size):
     """
     from flashinfer.fp4_quantization import fp4_quantize
 
-    skip_if_sm90_cannot_build_fp4_operands(weight.device)
     quantized, scales = zip(
         *(
             fp4_quantize(
@@ -890,7 +884,6 @@ def _quantize_moe_input(x_bf16, sf_vec_size, use_per_token_activation):
     )
 
     device = x_bf16.device
-    skip_if_sm90_cannot_build_fp4_operands(device)
     x_per_token_scale = None
     if use_per_token_activation:
         x_global_scale = make_nvfp4_global_scale(

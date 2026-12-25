@@ -440,7 +440,7 @@ def grouped_mm_mxfp8(
 # =========================================================================
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _check_grouped_mm_fp4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -575,7 +575,8 @@ def grouped_mm_fp4(
     backend : str
         Backend selector.  Currently only ``"cudnn"`` is supported.
         SM80 / SM86 / SM87 / SM89 have no cuDNN block-scaled grouped GEMM: they run
-        the SM8x dense FP4 GEMM (``K % 32 == 0``, no execution plans).
+        the SM8x dense FP4 GEMM; SM90 runs the wgmma FP4 GEMM (both
+        ``K % 32 == 0``, no execution plans).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
         plan; non-negative values select a specific plan.
@@ -591,7 +592,7 @@ def grouped_mm_fp4(
 
     if backend == "cudnn":
         major, minor = get_compute_capability(a.device)
-        if major != 8:  # SM8x runs without cuDNN
+        if major not in (8, 9):  # SM8x and SM90 run without cuDNN
             _check_cudnn_version(
                 _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_fp4"
             )

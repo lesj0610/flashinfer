@@ -1131,6 +1131,10 @@ def gen_all_modules(
                     for f16 in (False, True):
                         if not (f16 and a_fmt.startswith("mxfp4")):
                             jit_specs.append(gen_fp4_dense_sm90_module(f16, a_fmt))
+                # the FP32 product of mm_nvfp4_svdquant
+                jit_specs.append(
+                    gen_fp4_dense_sm90_module(True, "nvfp4_swz128x4", f32_out=True)
+                )
             # The generic module only: the device-specific prebuilt-D variants are
             # selected at JIT time and must not follow the build host's GPU.
             jit_specs.append(gen_cutlass_fused_moe_sm90_module(enable_prebuilt_d=False))

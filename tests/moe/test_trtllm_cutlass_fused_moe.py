@@ -44,9 +44,6 @@ from flashinfer import (
     mxfp4_dequantize_host,
 )
 from tests.quantization.test_helpers.utils_fp4 import nvfp4_global_encode_scale_te
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 
 from . import utils as moe_utils
 
@@ -1402,7 +1399,6 @@ def _run_moe_nvfp4(
         pytest.skip(
             f"top_k ({top_k}) cannot be greater than num_experts ({num_experts})"
         )
-    skip_if_sm90_cannot_build_fp4_operands()
 
     torch.manual_seed(42)
     quant_blocksize = 16
@@ -1673,7 +1669,6 @@ def test_moe_nvfp4_pinned_4over6_requires_nvfp4():
 def _nvfp4_recipe_case(device):
     """Small NVFP4×NVFP4 call with unquantized BF16 input, so both CUTLASS
     activation quantizations (GEMM1 input and GEMM2 input) run in-kernel."""
-    skip_if_sm90_cannot_build_fp4_operands(device)
     torch.manual_seed(42)
     e, m, n, k = 8, 64, 512, 1024
     w1 = torch.randn((e, 2 * n, k), device=device, dtype=torch.bfloat16) / 10
@@ -4051,7 +4046,6 @@ def test_moe_nvfp4_unaligned_hidden_size(
         pytest.skip(
             f"top_k ({top_k}) cannot be greater than num_experts ({num_experts})"
         )
-    skip_if_sm90_cannot_build_fp4_operands()
 
     torch.manual_seed(42)
     quant_blocksize = 16

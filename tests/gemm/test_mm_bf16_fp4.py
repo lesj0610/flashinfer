@@ -14,9 +14,6 @@ from flashinfer.gemm.gemm_bf16_fp4 import (
 )
 from flashinfer.utils import get_compute_capability
 from tests.utils.test_helpers.pdl import late_store
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 from tests.moe_ep.test_helpers.w4a16_reference import (
     assert_w4a16_bits,
     dense_w4a16_reference,
@@ -202,7 +199,6 @@ def _make_random_fp4_weights(
     ``b_fp4, b_sf = flashinfer.nvfp4_quantize(mat2, g_b, ...)`` and pairs
     that with ``alpha = 1 / g_b``.
     """
-    skip_if_sm90_cannot_build_fp4_operands(device)
     mat2 = torch.randn((n, k), device=device, dtype=torch.bfloat16)
     g_b = (448 * 6) / mat2.float().abs().nan_to_num().max()
     b_fp4, b_sf = flashinfer.nvfp4_quantize(

@@ -107,6 +107,22 @@ __device__ __forceinline__ int local_expert(const PrepArgs& a, int flat) {
   return (e >= 0 && e < a.num_local_experts) ? e : -1;
 }
 
+// The index of the first routed entry (`total`: none), left in *first (shared). Reads one CTA width
+// of entries at a time and stops at the first block holding a routed one. Every thread calls it.
+__device__ __forceinline__ int first_routed(const PrepArgs& a, int total, int* first) {
+  if (threadIdx.x == 0) *first = total;
+  __syncthreads();
+  for (int base = 0; base < total; base += blockDim.x) {
+    int const i = base + threadIdx.x;
+    if (i < total && local_expert(a, i) >= 0) atomicMin(first, i);
+    __syncthreads();
+    int const found = *first;
+    __syncthreads();
+    if (found < total) break;
+  }
+  return *first;
+}
+
 // Per chunk of kChunk entries: rows per local expert -> workspace[chunk][expert].
 __global__ void __launch_bounds__(kSortThreads) prep_count(PrepArgs a, int total) {
   extern __shared__ int hist[];
@@ -134,6 +150,10 @@ __global__ void __launch_bounds__(kScanThreads) prep_scan(PrepArgs a, int total,
   int const E = a.num_local_experts, n = a.n;
   if (threadIdx.x == 0) carry[0] = carry[1] = 0;
   __syncthreads();
+  if (a.lead_unrouted && !dense) {  // expert 0's first row, as if carried from before it
+    first_routed(a, total, &carry[0]);
+    __syncthreads();
+  }
   for (int e0 = 0; e0 < E; e0 += kScanThreads) {
     int const e = e0 + threadIdx.x;
     int cnt = 0;
@@ -344,8 +364,11 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
   int const cnt = ei < E ? run[ei] : 0;
   int ex, total_rt;
   Scan(scan_tmp).ExclusiveSum(cnt | (((cnt + n - 1) / n) << 16), ex, total_rt);
+  // The leading unrouted entries' rows (never in the packed scan: added after it).
+  __shared__ int first;
+  int const lead = a.lead_unrouted ? first_routed(a, total, &first) : 0;
   if (ei < E) {
-    int const row0 = ex & 0xffff, tile0 = ex >> 16;
+    int const row0 = (ex & 0xffff) + lead, tile0 = ex >> 16;
     run[ei] = row0;
     tile_base[ei] = tile0;
     if (a.expert_offset) a.expert_offset[ei] = row0;
@@ -354,7 +377,7 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
   __syncthreads();
   int const num_tiles = total_rt >> 16;
   if (threadIdx.x == 0) {
-    if (a.expert_offset) a.expert_offset[E] = total_rt & 0xffff;
+    if (a.expert_offset) a.expert_offset[E] = (total_rt & 0xffff) + lead;
     if (a.expert_tile_base) a.expert_tile_base[E] = num_tiles;
     if (a.num_tiles) *a.num_tiles = num_tiles;
   }
@@ -506,6 +529,16 @@ __device__ __forceinline__ void dequant16_mx(uint64_t codes, uint8_t sf, uint4& 
   hi = make_uint4(w[4], w[5], w[6], w[7]);
 }
 
+// Byte offset of the E4M3 scale of 16-value group j of token tok in the three NVFP4 layouts
+// (linear [T, cols], 128x4-swizzled, 8x4-swizzled).
+__device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j) {
+  if (a.x_fmt == XFmt::kNvfp4Linear) return int64_t(tok) * a.x_sf_cols + j;
+  if (a.x_fmt == XFmt::kNvfp4Swz8x4) {
+    return (int64_t(tok / 8) * ((a.x_sf_cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
+  }
+  return tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
+}
+
 template <class TIn>
 __device__ __forceinline__ void load16(tk::PackedVec<TIn, 16>& v, TIn const* src) {
   uint4 raw[2];
@@ -578,9 +611,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
       uint16_t* const orow = out_x + int64_t(tok) * k;
       for (int j = threadIdx.x; j < k16; j += kTileThreads) {
         uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
-        int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
-                                   ? int64_t(tok) * a.x_sf_cols + j
-                                   : tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
+        int64_t const sf_off = nvfp4_sf_offset(a, tok, j);
         uint4 lo, hi;
         dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
         uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
@@ -622,6 +653,8 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
       int const nb = k_tiles * 4;
       uint8_t const* const xrow =
           token < 0 ? nullptr : static_cast<uint8_t const*>(a.x) + int64_t(token) * a.x_ld;
+      int const sf_row =
+          token >= 0 && a.x_sf_row_off != nullptr ? token + a.x_sf_row_off[e] : token;
       for (int base = 0; base < nb; base += kTileThreads) {
         int const kb = base + threadIdx.x;
         uint4 c0 = zero, c1 = zero;
@@ -632,7 +665,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
           } else {
             q8_fp4_block(xrow + kb * 16, c0, c1);
           }
-          ea = a.x_sf[tk::get_sf_out_offset_128x4(token, kb, a.x_sf_cols)];
+          ea = a.x_sf[tk::get_sf_out_offset_128x4(sf_row, kb, a.x_sf_cols)];
         }
         uint32_t flag = (ea == 0u || ea == 255u) ? 1u : 0u;
         flag |= __shfl_xor_sync(0xFFFFFFFFu, flag, 1);
@@ -678,9 +711,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
             dequant16_mx(codes, a.x_sf[tk::get_sf_out_offset_128x4(token, j / 2, a.x_sf_cols)], lo,
                          hi);
           } else {
-            int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
-                                       ? int64_t(token) * a.x_sf_cols + j
-                                       : tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols);
+            int64_t const sf_off = nvfp4_sf_offset(a, token, j);
             dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
           }
         }
@@ -695,10 +726,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
         uint8_t sfb = 0;
         if (j < k16) {
           raw16(*reinterpret_cast<uint64_t const*>(xrow + j * 8), lo, hi);
-          int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
-                                     ? int64_t(token) * a.x_sf_cols + j
-                                     : tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols);
-          sfb = a.x_sf[sf_off];
+          sfb = a.x_sf[nvfp4_sf_offset(a, token, j)];
         }
         store16(tiles, t, k_tiles, n, r, j, lo, hi);
         a.x_sa_tiles[b_sa_byte(t, k_tiles, j >> 3, n, r, j & 7)] = sfb;
@@ -895,7 +923,8 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
   // B tile source checks (before any launch: an error leaves no partial output).
   bool const mx_in = a.x_fmt == XFmt::kMxfp4Swz128x4;
   bool const mx8_in = a.x_fmt == XFmt::kMxfp8Swz128x4;
-  bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 || mx_in;
+  bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 ||
+                      a.x_fmt == XFmt::kNvfp4Swz8x4 || mx_in;
   bool const f16_in = a.x_fmt == XFmt::kF16;
   bool const q8 = a.raw && (mx_in || mx8_in);  // e4m3 B tiles for the k32 wgmma (Cfg::kQ8)
   TileParams tp{dense && a.num_tiles == nullptr ? a.max_tiles : int((total64 + n - 1) / n), 0.0f};

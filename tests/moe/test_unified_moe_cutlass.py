@@ -61,9 +61,6 @@ from flashinfer.fused_moe.prepare import _quantize_mxfp4_linear
 from flashinfer.fused_moe.utils import map_to_hybrid_bucket
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from tests.moe.test_unified_moe import _nvfp4_4over6_env
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 from tests.moe.utils import (
     fp8_per_tensor_global_scale,
     fp8_per_tensor_requant_hook,
@@ -2621,7 +2618,6 @@ def _flat_cutlass_nvfp4_runs() -> bool:
 
 
 def _make_nvfp4_case(num_tokens: int = 16, activation=None):
-    skip_if_sm90_cannot_build_fp4_operands()
     torch.manual_seed(44)
     device = torch.device("cuda", torch.cuda.current_device())
     num_experts, top_k = 4, 2
@@ -2741,7 +2737,6 @@ def _nvfp4_requant_hook(device):
     backend does this, so a reference without it carries ~2x the error."""
     from flashinfer import fp4_quantize
 
-    skip_if_sm90_cannot_build_fp4_operands(device)
     one = torch.ones(1, device=device)
 
     def hook(intermediate: torch.Tensor) -> torch.Tensor:

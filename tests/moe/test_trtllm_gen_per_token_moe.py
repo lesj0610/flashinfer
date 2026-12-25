@@ -48,9 +48,6 @@ from flashinfer.fused_moe.core import (
 )
 from flashinfer.utils import device_support_pdl, get_compute_capability
 from tests.quantization.test_helpers.utils_fp4 import nvfp4_global_decode_scale_te
-from tests.utils.test_helpers.sm90_operands import (
-    skip_if_sm90_cannot_build_fp4_operands,
-)
 from . import utils as moe_utils
 from .trtllm_gen_fused_moe_utils import (
     check_accuracy,
@@ -154,7 +151,6 @@ def _per_token_routed_case(
     ].to(torch.bfloat16)
 
     # ======== Quantize =======
-    skip_if_sm90_cannot_build_fp4_operands(device)
     nvfp4_4over6_config = NVFP44Over6Config() if use_4over6 else None
     weights_nvfp4_4over6_config = NVFP44Over6Config() if weights_use_4over6 else None
     hidden_states_global_scale_inv = nvfp4_global_decode_scale_te(

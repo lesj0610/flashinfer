@@ -152,7 +152,7 @@ bool valid_n(int64_t n) { return n >= 8 && n <= 256 && (n & (n - 1)) == 0; }
 
 bool is_fp4_x(int64_t x_fmt) {
   return x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4) ||
-         x_fmt == int64_t(XFmt::kMxfp4Swz128x4);
+         x_fmt == int64_t(XFmt::kNvfp4Swz8x4) || x_fmt == int64_t(XFmt::kMxfp4Swz128x4);
 }
 
 // An x that prep turns into B tiles: FP4 codes, or MXFP8 bytes (Q8 module only).
@@ -232,8 +232,12 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   TVM_FFI_ICHECK_EQ(w_geom.size(), 10) << "weight geometry must hold 10 values";
   TVM_FFI_ICHECK(w_codes.dtype() == dl_uint8 && w_sf.dtype() == dl_uint8)
       << "weight codes and block scales must be uint8 views";
+#if defined(FP4_SM90_OUT_F32)
+  TVM_FFI_ICHECK(out.dtype() == dl_float32) << "out must be FP32";
+#else
   TVM_FFI_ICHECK(out.dtype() == dl_bfloat16 || out.dtype() == dl_float16)
       << "out must be BF16 or FP16";
+#endif
   TVM_FFI_ICHECK(valid_n(n)) << "n must be a power of two in [8, 256]";
   TVM_FFI_ICHECK(cta_m == 128 || cta_m == 256) << "cta_m must be 128 or 256";
   TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";

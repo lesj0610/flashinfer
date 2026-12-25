@@ -99,6 +99,9 @@ enum class XFmt : uint8_t {
   // MXFP8 (E4M3 values, UE8M0 SF per 32) for the raw MXFP4 weight path only (Cfg::kQ8): codes
   // [T, K] bytes, UE8M0 SF 128x4-swizzled. Not a dequantized-value format.
   kMxfp8Swz128x4 = 5,
+  // NVFP4 codes [T, K/2], E4M3 SF 8x4-swizzled (tiles of 8 rows x 4 columns, the TRT-LLM dense
+  // activation layout). Read by prep only.
+  kNvfp4Swz8x4 = 6,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -346,6 +349,14 @@ struct PrepArgs {
   // by an earlier call; build the B tiles from it and run no routing launch. x rows are then
   // indexed by permuted_src as is (pass top_k 1, tokens = expanded rows).
   uint8_t tiles_only;
+  // 1 (routed only): the unrouted entries before the first routed one take rows before expert 0's
+  // (expert_offset[0] = their count); later unrouted entries take no row. With the routed entries
+  // contiguous and in expert order (grouped GEMM), every routed expanded row is then its entry's
+  // own index, so GEMM1 writes straight into an output in input order.
+  uint8_t lead_unrouted;
+  // [num_local_experts] or null (Q8 paths): the activation scales of token t of expert e are row
+  // t + x_sf_row_off[e] of x_sf (grouped GEMM: each group's rows start their own 128x4 tiles).
+  const int32_t* x_sf_row_off;
   int n;  // kN of the GEMMs (n-tile size)
   int max_tiles;
   uint8_t x_global_per_expert;  // 1: x_global per local expert (per tensor, MoE only)

@@ -366,6 +366,8 @@ def gen_fp4_moe_sm90_module(
     w4a16: bool = False,
     raw: bool = False,
     q8: bool = False,
+    f32_out: bool = False,
+    e5m2: bool = False,
 ) -> JitSpec:
     """SM90 (wgmma) FP4 MoE: prep, the two GEMMs, row quantization and finalize
     (``csrc/fp4_moe_sm90.cu``), sm_90a only. A module per NVFP4 ``recipe`` (an
@@ -382,7 +384,9 @@ def gen_fp4_moe_sm90_module(
     (``sm90/raw.py``). ``q8`` (with ``raw``) builds the MXFP4-weight module: UE8M0 block-32 FP4
     weights times MXFP8 or MXFP4 activations in the e4m3 k32 wgmma (``fp4_moe_sm90_run_raw_g1`` /
     ``_g2`` as the NVFP4 raw module, built without ``-use_fast_math`` so the FP32 post-scale
-    keeps subnormals).
+    keeps subnormals). ``f32_out`` (with ``raw``) builds the variant whose GEMM1 writes FP32 rows
+    (name suffix ``_f32out``, GEMM1 only). ``e5m2`` (with ``q8``) builds the variant whose wgmma
+    reads e5m2 MXFP8 activations (name suffix ``_e5``, GEMM1 only).
     The FP4 quantizers run in software (FLASHINFER_FP4_SOFTWARE_CVT). Numeric flags as the SM100
     MoE modules: ``-use_fast_math`` (``gen_jit_spec``'s default) and the comparison-based E2M1
     conversion, so the in-kernel quantizations give the same bits."""
@@ -396,6 +400,10 @@ def gen_fp4_moe_sm90_module(
         raise ValueError(
             "the SM90 e4m3 (q8) MoE module is a raw-code module: q8 needs raw=True"
         )
+    if f32_out and not raw:
+        raise ValueError("the SM90 FP32-output MoE module is a raw-code module")
+    if e5m2 and not q8:
+        raise ValueError("the SM90 e5m2-activation MoE module is a q8 module")
     if raw:
         if recipe is not None or exact or w4a16:
             raise ValueError(
@@ -405,6 +413,8 @@ def gen_fp4_moe_sm90_module(
         # NVFP4 codes enter as FP16-embedded operands; the MXFP4 module's are e4m3 bytes
         f16 = not q8
         name = f"fp4_moe_sm90_{'q8' if q8 else 'raw'}_act{int(act_type)}"
+        name += "_f32out" if f32_out else ""
+        name += "_e5" if e5m2 else ""
     elif w4a16:
         w4a16_acts = (
             ActivationType.Swiglu,
@@ -446,6 +456,10 @@ def gen_fp4_moe_sm90_module(
         defines.append("FP4_SM90_RAW=1")
     if q8:
         defines.append("FP4_SM90_Q8=1")
+    if f32_out:
+        defines.append("FP4_SM90_OUT_F32")
+    if e5m2:
+        defines.append("FP4_SM90_Q8_E5M2")
     # Each part instantiates one (GEMM variant, APath) of the kernel table.
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / name
     parts = []
