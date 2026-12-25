@@ -1357,6 +1357,7 @@ def _mxfp4_fp8_sm90_moe(
         if act_out is None
         else act_out[:, :inter]
     )
+    rows[:1].zero_()  # GEMM1 writes no row when no route is local
     raw.sm90_fp4_moe_raw_g1(
         int(act),
         x.view(torch.uint8),
@@ -2519,6 +2520,7 @@ def _nvfp4_pre_fc2_sm90_moe(
     x_sf = a["x_sf"].view(torch.uint8).reshape(tokens, hidden // 16)
     src = torch.empty(tokens * top_k, dtype=torch.int32, device=x.device)
     rows = torch.empty(tokens * top_k, inter, dtype=torch.bfloat16, device=x.device)
+    rows[:1].zero_()  # GEMM1 writes no row when no route is local
     raw.sm90_fp4_moe_raw_g1(
         int(act1),
         x.view(torch.uint8),
