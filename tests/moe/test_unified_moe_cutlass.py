@@ -2351,8 +2351,10 @@ def _run_flat_cutlass_independently(
         swizzled_input_sf=swizzled_input_sf,
         # Written out rather than read off the runner: if a runner stops using
         # the fused finalize, this comparison should surface that as a
-        # difference instead of silently following it.
-        use_fused_finalize=True,
+        # difference instead of silently following it. FP4 weights on SM90 have none.
+        use_fused_finalize=not (
+            packed_fp4 and get_compute_capability(x.device)[0] == 9
+        ),
         profile_ids=[-1, -1],
         **_independent_activation_params(config.activation, num_experts, x.device),
     )

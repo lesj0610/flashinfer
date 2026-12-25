@@ -322,8 +322,8 @@ def skip_checks(
     if moe_gemm_backend is None:
         moe_gemm_backend = MoeGemmBackend.TRTLLM
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    # SM90 runs the NVFP4 x NVFP4 tuples FlashInfer reports it runs, and MxE2m1 x BF16 at any
-    # activation parameters (flashinfer.fused_moe.sm90).
+    # SM90 runs the NVFP4 x NVFP4 and MXFP4 x MXFP8 tuples FlashInfer reports it runs, and
+    # MxE2m1 x BF16 at any activation parameters (flashinfer.fused_moe.sm90).
     sm90_runs = (
         type(moe_impl).__name__ == "FP4Moe"
         and moe_gemm_backend == MoeGemmBackend.TRTLLM
@@ -332,10 +332,14 @@ def skip_checks(
                 "trtllm", per_token=False, activation_type=activation_type, w4a16=True
             )
             if moe_impl.quant_mode == QuantMode.FP4_MXFP4_Bf16
-            else moe_impl.quant_mode == QuantMode.FP4_NVFP4_NVFP4
+            else moe_impl.quant_mode
+            in (QuantMode.FP4_NVFP4_NVFP4, QuantMode.FP4_MXFP4_MXFP8)
             and not activation_params
             and sm90_fp4_moe_runs(
-                "trtllm", per_token=False, activation_type=activation_type
+                "trtllm",
+                per_token=False,
+                activation_type=activation_type,
+                w4a8=moe_impl.quant_mode == QuantMode.FP4_MXFP4_MXFP8,
             )
         )
     )

@@ -1470,8 +1470,6 @@ def trtllm_fp4_sm90_moe(
         else ()
     )
     biases = ("gemm1_bias", "gemm2_bias")
-    # SM100 has no SiTU GEMM1 kernel with a BiasType::Mn delta
-    lora_ok = () if act == ActivationType.Situ else ("gemm1_lora_delta",)
     if act == ActivationType.SwigluStep and (
         a.get("gemm1_alpha") is not None or a.get("gemm1_beta") is not None
     ):  # as SM100's launcher
@@ -1513,10 +1511,9 @@ def trtllm_fp4_sm90_moe(
             "gemm1_beta",
             "gemm1_clamp_limit",
             "gemm2_bias",
-            "gemm1_lora_delta",
             "routing_metadata",
         )
-        if a.get(n) is not None and n not in params + ignored + biases + lora_ok
+        if a.get(n) is not None and n not in params + ignored + biases
     ]
     if mx16 or fp8:  # SM100's launcher checks, in its order
         if act == ActivationType.SwigluStep:
@@ -1626,16 +1623,11 @@ def trtllm_fp4_sm90_moe(
         for n in ("gemm1", "gemm2"):
             if a[f"{n}_weights"].shape[0] != experts:
                 raise RuntimeError(f"{n} weights dim 0 {each}")
-        # SM100 passes gemm1_lora_delta in gemm1_bias's place, so a delta fails as gemm1_bias
-        g1 = a.get("gemm1_lora_delta")
         for n, t, d in (
             ("output1_scales_scalar", s1, 1),
             ("output1_scales_gate_scalar", s_gate, 1),
             ("output2_scales_scalar", s2, 1),
-            *(
-                (n, g1 if g1 is not None and n == "gemm1_bias" else a.get(n), 2)
-                for n in biases
-            ),
+            *((n, a.get(n), 2) for n in biases),
         ):
             if t is not None and t.dim() != d:
                 raise RuntimeError(f"{n} must be {d}D.")
@@ -1661,21 +1653,19 @@ def trtllm_fp4_sm90_moe(
             )
     gated = act.is_gated
     lora = a.get("gemm1_lora_delta")
-    # Same check as the SM80 path. SM100's FP4 entry passes the delta in gemm1_bias's
-    # place, so a per-expert gemm1_bias beside it is neither read nor checked
+    # As the SM80 path: added to GEMM1 beside gemm1_bias, the routed slots only (the fused
+    # shared experts come last, without a delta)
     if lora is not None:
         if not gated or lora.dtype != torch.bfloat16 or lora.shape != (
-            tokens, top_k, 2 * inter
+            tokens, top_k - nfse, 2 * inter
         ) or lora.device != x.device:  # fmt: skip
             raise ValueError(
                 "gemm1_lora_delta takes a gated activation, BF16 [num_tokens, top_k, 2 * "
                 "intermediate_size]."
             )
-        lora = lora.contiguous()
+        lora = torch.nn.functional.pad(lora, (0, 0, 0, nfse)).contiguous()
     # TRT-LLM's biases: FP32 on the weights' (shuffled) rows, in accumulator units
-    bias = [
-        None if lora is not None and n == "gemm1_bias" else a.get(n) for n in biases
-    ]
+    bias = [a.get(n) for n in biases]
     for n, t, rows in zip(biases, bias, (inter * (2 if gated else 1), rh), strict=True):
         if t is not None and (
             t.dtype != torch.float32
