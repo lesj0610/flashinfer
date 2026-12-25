@@ -273,6 +273,7 @@ __global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int tot
   int* const run = smem;           // [E] next expanded row of each expert
   int* const warp_cnt = smem + E;  // [kSortWarps][E]
   int const* const bases = static_cast<int const*>(a.workspace) + int64_t(blockIdx.x) * E;
+  ptx::pdl_wait();  // launched with PDL: no global read before the producer's writes are visible
   for (int e = threadIdx.x; e < E; e += kSortThreads) run[e] = bases[e];
   int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   for (int round0 = blockIdx.x * kChunk; round0 < min(total, (blockIdx.x + 1) * kChunk);
@@ -328,6 +329,7 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
   int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   for (int e = threadIdx.x; e < E; e += kScanThreads) run[e] = 0;
   for (int i = threadIdx.x; i < kRouteWarps * E; i += kScanThreads) warp_cnt[i] = 0;  // round 0
+  ptx::pdl_wait();  // launched with PDL: topk_ids may come from the preceding kernel
   int const e_first = threadIdx.x < total ? local_expert(a, threadIdx.x) : -1;  // round 0's entry
   __syncthreads();
   if (e_first >= 0) atomicAdd(&run[e_first], 1);
@@ -566,6 +568,7 @@ __device__ __forceinline__ void q8_fp4_block(const uint8_t* src, uint4& c0, uint
 // are written as 0.
 template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParams tp) {
+  ptx::pdl_wait();  // launched with PDL: reads the routing outputs and x
   if constexpr (kMode == TileMode::kFp4Flat) {
     int const k = a.k;
     int const k16 = k / 16;
