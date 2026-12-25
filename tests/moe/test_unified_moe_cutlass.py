@@ -2328,6 +2328,9 @@ def _run_flat_cutlass_independently(
     fc2 = view["fc2_expert_weights"]
     if packed_fp4:
         fc1, fc2 = fc1.view(torch.int64), fc2.view(torch.int64)
+    # FP4 weights on SM90 have no fused finalize, and MXFP4 there takes no profile_ids.
+    sm90_fp4 = packed_fp4 and get_compute_capability(x.device)[0] == 9
+    sm90_mxfp4 = sm90_fp4 and config_cls is CutlassMxfp8Mxfp4Config
     cutlass_fused_moe(
         x,
         act.topk_ids,
@@ -2351,11 +2354,9 @@ def _run_flat_cutlass_independently(
         swizzled_input_sf=swizzled_input_sf,
         # Written out rather than read off the runner: if a runner stops using
         # the fused finalize, this comparison should surface that as a
-        # difference instead of silently following it. FP4 weights on SM90 have none.
-        use_fused_finalize=not (
-            packed_fp4 and get_compute_capability(x.device)[0] == 9
-        ),
-        profile_ids=[-1, -1],
+        # difference instead of silently following it.
+        use_fused_finalize=not sm90_fp4,
+        profile_ids=None if sm90_mxfp4 else [-1, -1],
         **_independent_activation_params(config.activation, num_experts, x.device),
     )
     return output
@@ -2614,9 +2615,10 @@ def _flat_cutlass_sm100(*args):
         return _run_flat_cutlass_independently(*args)
 
 
-def _flat_cutlass_nvfp4_runs() -> bool:
-    # The flat API's NVFP4 runs on packed weights below SM90 and on sm90.driver on SM90.
-    return get_compute_capability(torch.device("cuda"))[0] >= 9
+def _flat_cutlass_fp4(*args):
+    # As _flat_cutlass_sm100, plus SM90: its flat API takes the FP4 weights themselves.
+    if get_compute_capability(torch.device("cuda"))[0] >= 9:
+        return _run_flat_cutlass_independently(*args)
 
 
 def _make_nvfp4_case(num_tokens: int = 16, activation=None):
@@ -2773,11 +2775,7 @@ def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     runner = _pin_fallback_winner(layer, act)
 
     actual = layer(act, weights)
-    flat = None
-    if _flat_cutlass_nvfp4_runs():
-        flat = _run_flat_cutlass_independently(
-            CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config
-        )
+    flat = _flat_cutlass_fp4(CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config)
     expected = _nvfp4_quantized_reference(act, view, activation)
 
     assert layer.winner_backend == "cutlass_nvfp4"
@@ -3211,7 +3209,7 @@ def test_cutlass_mxfp8_mxfp4_moe_layer_matches_quantized_reference(activation):
     layer = MoELayer(config)
     _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = _flat_cutlass_sm100(
+    flat = _flat_cutlass_fp4(
         CutlassMxfp8Mxfp4Config, "cutlass_mxfp8_mxfp4", act, weights, config
     )
     expected = _reference(

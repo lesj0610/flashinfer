@@ -3425,7 +3425,8 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
         if self._device_arch != 90:
             return super().get_valid_tactics(inputs, _profile)
         self._validate_input_count(inputs)
-        return [-1]  # the raw GEMMs take their tactics from the autotuner's cache
+        # One choice, as the SM8x pipeline: the raw GEMMs take theirs from the autotuner's cache.
+        return [(0, 0)]
 
     def forward(
         self,
