@@ -938,6 +938,7 @@ def sm90_masked_rows_gemm(
     ids = torch.where(valid, steps(q).repeat_interleave(m), -1)
     # the GEMM writes the valid rows next to each other; put each back at its own row
     packed = torch.empty((q * m, n), dtype=out.dtype, device=out.device)
+    packed[:1].zero_()  # the rows before the first valid one read it, written or not
     _sm90_rows_gemm(
         block_scale_type, a, b, a_sf, b_sf, ids, alpha, packed, lead_unrouted=False
     )

@@ -3735,11 +3735,9 @@ class CudnnFrostMxfp8Mxfp4Config:
 class FrostLowLatencyConfig:
     """Low-token routed MoE on SM8x/SM90/SM100/SM103/SM107/SM120.
 
-    SM8x runs every SM120 format through the scalar FMA kernels; SM80 also
-    tunes Ampere MMA tiles for BF16/FP16.
+    SM8x and SM90 run every SM120 format through the scalar FMA kernels; SM80
+    also tunes Ampere MMA tiles for BF16/FP16.
 
-    SM90 supports BF16, FP16, ordinary per-tensor FP8, DeepSeek FP8 and
-    NVFP4/MXFP4/MXINT4-weight with BF16/FP16-activation FMA.
     Explicit opt-in; omitted from the default backend list. Autotuning selects
     Tensor Core tile sizes or a scalar FMA tactic (top-k <= 32) using the same
     prepared weights and numerical contract. Both are multi-kernel pipelines,
