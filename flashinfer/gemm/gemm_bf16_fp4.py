@@ -131,11 +131,8 @@ def _cute_dsl_bf16_fp4_requirement(
         if major == 8 or cc == 90 or _cute_dsl_uses_sm100_layout(major, minor)
         else torch.int32
     )
-    # SM8x runs its own packed weights or either SM100+ layout; SM90 runs the weight of
-    # either SM100+ prep: uint8 (SM10x) or int32 (SM12x).
-    if b.dtype != expected_dtype and not (
-        (major == 8 or cc == 90) and b.dtype == torch.int32
-    ):
+    # SM8x runs its own packed weights or either SM100+ layout; SM90 runs the SM10x prep (uint8).
+    if b.dtype != expected_dtype and not (major == 8 and b.dtype == torch.int32):
         raise ValueError(
             f"cute-dsl bf16 x fp4 on SM{cc} expects the {expected_dtype} weight "
             "returned by prepare_bf16_fp4_weights(..., backend='cute-dsl'); "
@@ -145,7 +142,7 @@ def _cute_dsl_bf16_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
+@supported_compute_capability([80, 86, 87, 89, 100, 103])
 def _blackwell_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -353,7 +350,7 @@ def mm_bf16_fp4(
             a, b, b_descale, alpha, backend=backend, out_dtype=out_dtype, out=out
         )
     if get_compute_capability(a.device) == (9, 0):
-        # SM90: every backend name runs the wgmma GEMM on its own prepared format.
+        # SM90: the cudnn and cute-dsl names run the wgmma GEMM on their prepared weights.
         from .sm90_fp4_dense import sm90_mm_bf16_fp4
 
         return sm90_mm_bf16_fp4(

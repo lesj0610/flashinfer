@@ -10637,7 +10637,7 @@ def _cudnn_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _trtllm_gemm_fp4_requirement(
     a: torch.Tensor,  # unused
     b: torch.Tensor,  # unused
@@ -10767,12 +10767,12 @@ def _cute_dsl_gemm_fp4_requirement(
                 f"only, got SM{major}{minor}."
             )
     _check_cute_dsl_availability()
-    if major != 8:  # SM8x generates no CuTe-DSL code
+    if major not in (8, 9):  # SM8x and SM90 generate no CuTe-DSL code
         _check_cute_dsl_arch(a.device)
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _cutedsl_low_latency_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -10810,7 +10810,7 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([90, 120, 121])
+@supported_compute_capability([120, 121])
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -12750,8 +12750,17 @@ def mm_fp4(
         tuning_config = _cutedsl_low_latency_chain_timing(tuning_config, 1, 3)
 
     if (major, minor) == (9, 0):
-        # SM90: every backend name runs the wgmma GEMM on its own operand format, after the
-        # requirement checks of the name above.
+        # SM90: the cudnn, cutlass and cute-dsl names run the wgmma GEMM on the same
+        # operands, after the requirement checks of the name above.
+        # skip_check=True bypasses those checks. This GEMM reads only 128x4 scales and the
+        # unshuffled weight of these names, so reject anything else rather than return a
+        # wrong product.
+        if use_8x4_sf_layout or backends[0] not in ("cudnn", "cutlass", "cute-dsl"):
+            raise ValueError(
+                "mm_fp4 on SM90 takes 128x4 scale factors with the 'cudnn', 'cutlass' or "
+                f"'cute-dsl' backend, also with skip_check=True; got backend "
+                f"{backends[0]!r}, use_8x4_sf_layout={use_8x4_sf_layout}."
+            )
         from .sm90_fp4_dense import sm90_mm_fp4
 
         return sm90_mm_fp4(
@@ -12766,7 +12775,6 @@ def mm_fp4(
             use_nvfp4,
             workspace_buffer,
             backends=list(backends),
-            use_8x4_sf_layout=use_8x4_sf_layout,
             tuning_config=tuning_config,
         )
 

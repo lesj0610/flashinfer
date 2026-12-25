@@ -5382,7 +5382,7 @@ def test_ranking_relevant_dimension_changes_both_cache_keys(dimension, override)
 # ``flashinfer.fused_moe.sm90`` runs these through the unified runners: TRT-LLM
 # (per token: SwiGLU, SwiGLUStep, ReLU2; per tensor: also SiTU; any
 # activation parameters; fused shared experts) and CuTe DSL (per token or per
-# tensor: SwiGLU at any alpha, beta, limit, and ReLU2).  The guard tests need
+# tensor: SwiGLU at any alpha, beta, limit, GeGLU-tanh and ReLU2).  The guard tests need
 # no GPU; the accuracy tests need an SM90 GPU and compare each prepare -> pack
 # -> forward run with the PyTorch reference, plus a wrong-formula control.
 
@@ -5626,6 +5626,7 @@ def test_sm90_trtllm_unified_matches_reference(activation, per_token, boost):
         pytest.param(SwiGLU(), id="swiglu"),
         pytest.param(SwiGLU(alpha=1.7, beta=1.0, limit=7.0), id="oai"),
         pytest.param(SwiGLU(alpha=1.7, beta=1.0, limit=0.25), id="oai-limit"),
+        pytest.param(GeGLUTanh(), id="geglu-tanh"),
         pytest.param(ReLU2(), id="relu2"),
     ],
 )
@@ -5671,7 +5672,7 @@ def test_sm90_trtllm_fused_shared_experts_match_explicit_routing():
     the runner routes with, which an unfused runner over ``num_experts + 1`` rows then
     takes precomputed; the outputs must be bit-identical and match the reference.
     """
-    from flashinfer.fused_moe.core import _trtllm_routing_sm80
+    from flashinfer.fused_moe.w4a16_moe_sm80 import _trtllm_routing_sm80
 
     device = torch.device("cuda", torch.cuda.current_device())
     num_tokens, hidden, inter = 16, 1024, 512
@@ -5844,14 +5845,15 @@ class TestSm90Fp4RunnerGuards:
 
     @pytest.mark.parametrize("per_token", [False, True])
     @pytest.mark.parametrize(
-        "activation", [SwiGLU(), SwiGLU(alpha=1.7, beta=1.0, limit=7.0), ReLU2()]
+        "activation",
+        [SwiGLU(), SwiGLU(alpha=1.7, beta=1.0, limit=7.0), GeGLUTanh(), ReLU2()],
     )
     def test_cute_dsl_accepts(self, activation, per_token):
         runner = self._cute_dsl(self._config(activation, per_token))
         assert runner.check_support() is None
 
     @pytest.mark.parametrize("per_token", [False, True])
-    @pytest.mark.parametrize("activation", [SiTU(), GeGLUTanh()])
+    @pytest.mark.parametrize("activation", [SiTU()])
     def test_cute_dsl_still_rejects(self, activation, per_token):
         runner = self._cute_dsl(self._config(activation, per_token))
         with pytest.raises(NotImplementedError, match="SM90 FP4 MoE"):
@@ -5939,3 +5941,124 @@ class TestSm90Fp4RunnerGuards:
             ActivationType.Swiglu
         )
         assert _sm90_epilogue_activation(SiTU(), w4a16=True) == int(ActivationType.Situ)
+
+    @staticmethod
+    def _w4a8(activation, routing=None, **experts):
+        from flashinfer.fused_moe.runners import CutlassMxfp8Mxfp4Runner
+
+        runner = CutlassMxfp8Mxfp4Runner.__new__(CutlassMxfp8Mxfp4Runner)
+        runner.config = MoEConfig(
+            routing=routing or RoutingConfig(num_experts=32, top_k=2),
+            quant=QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8),
+            experts=ExpertConfig(intermediate_size=512, **experts),
+            activation=activation,
+        )
+        runner.device = torch.device("cuda")
+        runner._device_arch = 90
+        runner._sm8x = None
+        return runner
+
+    @pytest.mark.parametrize(
+        "activation",
+        [SwiGLU(), GeGLU(), GeGLUTanh(), ReLU2()],
+        ids=lambda a: repr(a),
+    )
+    def test_cutlass_mxfp4_mxfp8_accepts(self, activation):
+        """MXFP4 x MXFP8 (W4A8) runs on SM90 for the activations without parameters."""
+        runner = self._w4a8(activation)
+        assert runner._check_support() is None
+
+    @pytest.mark.parametrize(
+        "activation",
+        [SwiGLU(alpha=1.7, beta=1.0, limit=7.0), SwiGLUStep(), SiTU()],
+        ids=lambda a: repr(a),
+    )
+    def test_cutlass_mxfp4_mxfp8_still_rejects(self, activation):
+        runner = self._w4a8(activation)
+        with pytest.raises(NotImplementedError, match="SM90 FP4 MoE"):
+            runner._check_support()
+
+    def test_cutlass_mxfp4_mxfp8_rejects_fused_shared_experts(self):
+        routing = RoutingConfig(
+            num_experts=64,
+            top_k=2,
+            method=RoutingMethodType.DeepSeekV3,
+            n_group=8,
+            topk_group=4,
+            routed_scaling_factor=2.5,
+        )
+        runner = self._w4a8(SwiGLU(), routing, num_fused_shared_experts=1)
+        with pytest.raises(NotImplementedError, match="fused shared experts"):
+            runner._check_support()
+
+    def test_cutlass_mxfp4_mxfp8_is_a_supported_arch(self):
+        from flashinfer.fused_moe import CutlassMxfp8Mxfp4Config
+
+        assert CutlassMxfp8Mxfp4Config.supported(90)
+
+    def test_cutlass_mxfp4_mxfp8_scales_reach_sm90_with_an_expert_axis(
+        self, monkeypatch
+    ):
+        """The runner checks the weight scales by element count and so takes a flat pack, the
+        [experts, -1] pack and the quantizer's 3-D one; SM90 reads each expert's bytes from the
+        leading axis, so all three must arrive as the same [experts, -1] int32 scales."""
+        import flashinfer.fused_moe.sm90.driver as driver
+        from flashinfer.fused_moe.runners import _mxfp8_swizzled_act_sf_numel
+
+        experts, hidden, inter, tokens = 2, 128, 512, 4
+        runner = self._w4a8(SwiGLU(), RoutingConfig(num_experts=experts, top_k=2))
+        runner.device = torch.device("cpu")
+        runner._built = True
+        runner._activation_params = {}
+        rows1 = 2 * inter
+        n1 = _mxfp8_swizzled_act_sf_numel(rows1, hidden)
+        n2 = _mxfp8_swizzled_act_sf_numel(hidden, inter)
+        gen = torch.Generator().manual_seed(3)
+        sf1 = torch.randint(0, 255, (experts * n1,), dtype=torch.uint8, generator=gen)
+        sf2 = torch.randint(0, 255, (experts * n2,), dtype=torch.uint8, generator=gen)
+        layouts = {
+            "flat": (sf1, sf2),
+            "expert axis": (sf1.view(experts, n1), sf2.view(experts, n2)),
+            "3-D": (sf1.view(experts, rows1, -1), sf2.view(experts, hidden, -1)),
+        }
+        seen = []
+        monkeypatch.setattr(
+            driver,
+            "cutlass_mxfp4_mxfp8_sm90_moe",
+            lambda a: seen.append(a["quant_scales"]),
+        )
+        ones = torch.ones(experts)
+        for name, (s1, s2) in layouts.items():
+            packed = runner._pack_weight_inputs(
+                {
+                    "fc1_expert_weights": torch.zeros(
+                        experts, rows1, hidden // 2, dtype=torch.uint8
+                    ),
+                    "fc2_expert_weights": torch.zeros(
+                        experts, hidden, inter // 2, dtype=torch.uint8
+                    ),
+                    "fc1_expert_scales": s1,
+                    "fc2_expert_scales": s2,
+                    "fc1_input_scale": ones,
+                    "fc2_input_scale": ones.clone(),
+                },
+                hidden,
+            )
+            inputs = [
+                torch.zeros(tokens, hidden, dtype=torch.bfloat16),
+                torch.zeros(tokens, hidden, dtype=torch.float8_e4m3fn),
+                torch.zeros(tokens, 2, dtype=torch.int32),
+                torch.ones(tokens, 2),
+                *packed,
+                torch.zeros(
+                    _mxfp8_swizzled_act_sf_numel(tokens, hidden), dtype=torch.uint8
+                ),
+            ]
+            runner.forward(inputs)
+            w1_sf, _, w2_sf, _ = seen[-1]
+            assert w1_sf.dtype == w2_sf.dtype == torch.int32, name
+            assert tuple(w1_sf.shape) == (experts, n1 // 4), name
+            assert tuple(w2_sf.shape) == (experts, n2 // 4), name
+            assert torch.equal(w1_sf.view(torch.uint8).reshape(-1), sf1), name
+            assert torch.equal(w2_sf.view(torch.uint8).reshape(-1), sf2), name
+        assert len(seen) == len(layouts)

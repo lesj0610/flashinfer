@@ -1090,6 +1090,8 @@ def gen_all_modules(
             # Match the toolkit gate for the enabled stock block-scale op.
             if get_cuda_version() >= Version("12.8"):
                 jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
+                # the SM90 MXFP4 x MXFP8 MoE's requantization (software conversions)
+                jit_specs.append(gen_mxfp8_quantization_sm100_module("90"))
                 # wgmma FP4 MoE (flashinfer.fused_moe.sm90)
                 jit_specs.extend(gen_fp4_moe_sm90_aot_modules())
                 # wgmma FP4 dense GEMM (flashinfer.gemm.sm90_fp4_dense)

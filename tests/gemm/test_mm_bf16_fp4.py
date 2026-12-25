@@ -732,7 +732,7 @@ def test_cute_dsl_prepare_uses_architecture_specific_layout():
         100,
         103,
         107,
-    ):  # SM90: the SM10x format (D10 default)
+    ):  # SM90: the SM10x format by default
         assert b_p.dtype == torch.uint8
         assert b_p.shape == b_fp4.shape
         assert sf_p.data_ptr() == b_sf.data_ptr()

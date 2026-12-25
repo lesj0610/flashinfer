@@ -624,7 +624,7 @@ _CUTLASS_FP8_BLOCK_ARCHS = (90,)
 # MXFP8 activations x MXFP4 weights matches a *wider* flat-API skip than
 # MXFP8 x MXFP8: ``capability[0] not in [10, 11, 12]`` (SM100/103/107, SM110,
 # SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``.
-_CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
+_CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # MXFP8 x MXFP8 follows the narrower flat skip: ``capability[0] not in [10]``
 # (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x.
@@ -2528,7 +2528,8 @@ def _mxfp8_activation_quant(
 
 @dataclass(frozen=True)
 class CutlassMxfp8Mxfp4Config:
-    """CUTLASS MXFP8-activation x MXFP4-weight backend for SM100 / SM110 / SM12x.
+    """CUTLASS MXFP8-activation x MXFP4-weight backend for SM80 to SM89, SM90 (W4A8 on
+    ``flashinfer.fused_moe.sm90``'s e4m3 wgmma) and SM100 / SM110 / SM12x.
 
     Activations follow the TRTLLM canonical MXFP8 pack (E4M3 ``[M, H]`` plus a
     linear E8M0 block scale ``[M, H // 32]``), so one ``MoEActivationPack``
@@ -2538,6 +2539,12 @@ class CutlassMxfp8Mxfp4Config:
     int64 at launch. Packed precomputed routing with all flat CUTLASS
     activation semantics and ``do_finalize=True``. Both ``hidden_size`` and
     ``intermediate_size`` must be divisible by 128.
+
+    On SM90 the config takes prepared packs only: ``prepare_weights`` and
+    ``prepare_activations`` do not run there, because the block-scale
+    quantize APIs reject SM90 on the device. The caller supplies the MXFP4
+    weight view and the MXFP8 activation pack (for example from
+    ``mxfp8_quantize`` on a float32 host tensor).
     """
 
     @classmethod

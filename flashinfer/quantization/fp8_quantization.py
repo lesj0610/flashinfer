@@ -371,7 +371,10 @@ def get_mxfp8_quantization_sm100_module(backend: str = "100"):
             )
             return out_val, out_sf
         else:
-            _check_mxfp8_cuda_capability(input.device, int(backend) // 10)
+            # "90" is the SM90 MoE driver's own requantization: the public
+            # mxfp8_quantize keeps rejecting SM90.
+            if backend != "90":
+                _check_mxfp8_cuda_capability(input.device, int(backend) // 10)
             if enable_pdl is None:
                 enable_pdl = device_support_pdl(input.device)
             m = input.numel() // input.shape[-1]

@@ -15,19 +15,16 @@ limitations under the License.
 
 SM90 (wgmma) dense FP4 GEMM (``csrc/fp4_dense_sm90.cu``).
 
-The SM100+ dense entry points (``mm_bf16_fp4``, ``mm_fp4`` and the experimental cake
-per-token backend) run on SM90 here, on the operands in each entry point's own SM100+
-format. No call reorders a weight or caches a data pointer: the kernel reads the bytes the
+The SM100+ dense entry points ``mm_bf16_fp4`` and ``mm_fp4`` run on SM90 here, on the
+operands in each entry point's own SM100+ format. No call reorders a weight or caches a data pointer: the kernel reads the bytes the
 caller prepared (``Sm90WeightView``). Every backend name of an entry point keeps its SM100+
 requirements and reaches this module only after them.
 
 Weight formats (``AFmt``) by entry point and backend:
 
-* ``mm_bf16_fp4``  cudnn, blackwell-native: ``LINEAR_SF`` (uint8 ``[N, K/2]``, linear E4M3
-  ``[N, K/16]``); cute-dsl uint8 (SM10x prep) and cute-dsl-native: ``NVFP4_SWZ128X4``;
-  cute-dsl int32 (SM12x prep) and blackwell-tiled: ``DENSE_CUTE_SM12X``.
-* ``mm_fp4`` NVFP4: ``NVFP4_SWZ128X4``, trtllm ``NVFP4_TRTLLM_SHUFFLED``; MXFP4:
-  ``MXFP4_SWZ128X4``.
+* ``mm_bf16_fp4``  cudnn: ``LINEAR_SF`` (uint8 ``[N, K/2]``, linear E4M3 ``[N, K/16]``);
+  cute-dsl (SM10x prep): ``NVFP4_SWZ128X4``.
+* ``mm_fp4`` NVFP4: ``NVFP4_SWZ128X4``; MXFP4: ``MXFP4_SWZ128X4``.
 """
 
 from __future__ import annotations
@@ -52,7 +49,7 @@ __all__ = [
     "sm90_mm_fp4",
 ]
 
-#: D7 shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
+#: Tactic shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
 SM90_DENSE_TACTICS: Tuple[Tuple[int, int, int], ...] = tuple(
     (cta_m, n, 0)
     for cta_m in (128, 256)
@@ -61,38 +58,38 @@ SM90_DENSE_TACTICS: Tuple[Tuple[int, int, int], ...] = tuple(
 )
 
 _DENSE_A_FMTS = {
-    AFmt.NVFP4_TRTLLM_SHUFFLED: "nvfp4_trtllm_shuffled",
     AFmt.NVFP4_SWZ128X4: "nvfp4_swz128x4",
     AFmt.NVFP4_LINEAR_SF: "nvfp4_linear_sf",
     AFmt.MXFP4_SWZ128X4: "mxfp4_swz128x4",
-    AFmt.DENSE_CUTE_SM12X: "dense_cute_sm12x",
 }
 _ACT_LAYOUTS = {
     "128x4": XFmt.NVFP4_SWZ128X4,
-    "8x4": XFmt.NVFP4_SWZ8X4,
     "linear": XFmt.NVFP4_LINEAR,
 }
 
 
 @functools.cache
-def get_fp4_dense_sm90_module(f16: bool, a_fmt: AFmt):
+def get_fp4_dense_sm90_module(f16: bool, a_fmt: AFmt, raw: bool = False):
     if a_fmt not in _DENSE_A_FMTS:
         raise ValueError(f"SM90 dense FP4 has no weight format {a_fmt!r}")
-    return gen_fp4_dense_sm90_module(f16, _DENSE_A_FMTS[a_fmt]).build_and_load()
+    return gen_fp4_dense_sm90_module(f16, _DENSE_A_FMTS[a_fmt], raw).build_and_load()
 
 
 @functools.cache
 def _module_tactics(
-    f16: bool, a_fmt: AFmt, a_path: int
+    f16: bool, a_fmt: AFmt, a_path: int, raw: bool = False
 ) -> Tuple[Tuple[int, int, int], ...]:
-    flat = list(get_fp4_dense_sm90_module(f16, a_fmt).fp4_dense_sm90_tactics(a_path))
+    flat = list(
+        get_fp4_dense_sm90_module(f16, a_fmt, raw).fp4_dense_sm90_tactics(a_path)
+    )
     return tuple(tuple(flat[i : i + 3]) for i in range(0, len(flat), 3))
 
 
-def default_sm90_dense_tactic(m: int) -> Tuple[int, int, int]:
-    """Untuned tactic (D7): CTA_M 128, n the smallest power of two in [8, 256] at least M."""
-    n = 8
-    while n < m and n < 256:
+def default_sm90_dense_tactic(m: int, raw: bool = False) -> Tuple[int, int, int]:
+    """Untuned tactic: CTA_M 128, n the smallest power of two in [8, 256] at least M
+    ([16, 128] for the raw-code module, the n of its shapes)."""
+    n, n_max = (16, 128) if raw else (8, 256)
+    while n < m and n < n_max:
         n *= 2
     return (128, n, 0)
 
@@ -130,7 +127,7 @@ def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
 
 
 def _sf_bytes_needed(a_fmt: AFmt, rows: int, k: int) -> int:
-    if a_fmt in (AFmt.NVFP4_LINEAR_SF, AFmt.DENSE_CUTE_SM12X):
+    if a_fmt == AFmt.NVFP4_LINEAR_SF:
         return rows * (k // 16)
     block = 32 if a_fmt == AFmt.MXFP4_SWZ128X4 else 16
     return _pad(rows, 128) * _pad(-(-k // block), 4)
@@ -140,9 +137,9 @@ def sm90_dense_weight_view(
     entry: str, a_fmt: AFmt, codes: torch.Tensor, sf: torch.Tensor, rows: int, k: int
 ) -> Sm90WeightView:
     """The ``Sm90WeightView`` of a dense weight as an SM100+ entry point prepared it (a
-    description of the caller's bytes: no copy). ``codes`` holds ``rows * k / 2`` bytes
-    (uint8 ``[rows, k / 2]``, or the int32 ``[k / 16, 2 * rows]`` of ``DENSE_CUTE_SM12X``) and
-    ``sf`` the scale bytes of ``a_fmt``; a layout the format does not describe is rejected."""
+    description of the caller's bytes: no copy). ``codes`` holds the ``rows * k / 2`` bytes
+    of uint8 ``[rows, k / 2]`` and ``sf`` the scale bytes of ``a_fmt``; a layout the format
+    does not describe is rejected."""
     if a_fmt not in _DENSE_A_FMTS:
         raise ValueError(f"SM90 dense FP4 has no weight format {a_fmt!r}")
     block = 32 if a_fmt == AFmt.MXFP4_SWZ128X4 else 16
@@ -159,7 +156,7 @@ def sm90_dense_weight_view(
         )
     need = _sf_bytes_needed(a_fmt, rows, k)
     have = sf.numel() * sf.element_size()
-    exact = a_fmt in (AFmt.NVFP4_LINEAR_SF, AFmt.DENSE_CUTE_SM12X)
+    exact = a_fmt == AFmt.NVFP4_LINEAR_SF
     if (have != need) if exact else (have < need):
         raise ValueError(
             f"{entry}: the block scales hold {have} bytes, expected "
@@ -196,57 +193,6 @@ def _geometry(w: Sm90WeightView) -> List[int]:
     ]
 
 
-def _mxfp4_to_bf16(
-    codes: torch.Tensor, sf: torch.Tensor, m: int, k: int
-) -> torch.Tensor:
-    """Exact BF16 values of MXFP4 activations (``[m, k / 2]`` codes, 128x4-swizzled E8M0
-    scales). The SM90 prep kernel restores NVFP4 activations only (``XFmt`` has no MXFP4 yet),
-    so the MXFP4 ones are restored here, a correctness path outside the GEMM."""
-    from .gemm_bf16_fp4 import _unswizzle_sf_128x4
-
-    if k % 32:
-        raise ValueError(f"MXFP4 needs K % 32 == 0, got K = {k}")
-    need = _sf_bytes_needed(AFmt.MXFP4_SWZ128X4, m, k)
-    if sf.numel() * sf.element_size() < need:
-        raise ValueError(
-            f"the MXFP4 block scales hold {sf.numel() * sf.element_size()} bytes, expected {need}"
-        )
-    lut = torch.tensor(
-        [
-            0.0,
-            0.5,
-            1.0,
-            1.5,
-            2.0,
-            3.0,
-            4.0,
-            6.0,
-            -0.0,
-            -0.5,
-            -1.0,
-            -1.5,
-            -2.0,
-            -3.0,
-            -4.0,
-            -6.0,
-        ],
-        dtype=torch.float32,
-        device=codes.device,
-    )
-    c = codes.view(torch.uint8).reshape(m, k // 2)
-    values = torch.stack((lut[(c & 0xF).long()], lut[(c >> 4).long()]), dim=-1).reshape(
-        m, k
-    )
-    e8m0 = _unswizzle_sf_128x4(_flat_bytes(sf, need), m, k // 32)
-    scale = torch.exp2(e8m0.float() - 127.0)
-    scale = torch.where(e8m0 == 255, torch.full_like(scale, float("nan")), scale)
-    return (
-        (values.reshape(m, k // 32, 32) * scale.unsqueeze(-1))
-        .reshape(m, k)
-        .to(torch.bfloat16)
-    )
-
-
 def _alpha_args(
     alpha: Optional[torch.Tensor], m: int, device: torch.device
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -275,10 +221,38 @@ def _run(
     tactic: Tuple[int, int, int],
     a_layout: str,
     a_path: int,
+    raw: bool = False,
 ) -> None:
     m = a.shape[0]
     block_mx = w.a_fmt == AFmt.MXFP4_SWZ128X4
-    if a.dtype in (torch.bfloat16, torch.float16):
+    mx8 = raw and block_mx and a.dtype == torch.float8_e4m3fn
+    if raw and not (a.dtype == torch.uint8 or mx8):
+        raise ValueError(
+            "the raw-code path takes an NVFP4 activation for NVFP4 weights, and an MXFP4 "
+            "(uint8 codes) or MXFP8 (float8_e4m3fn) activation for MXFP4 weights, each "
+            "with block scales"
+        )
+    if mx8:  # e4m3 bytes [M, K] with UE8M0 scales per 32 (raw MXFP4-weight path)
+        if a_sf is None or a_layout != "128x4":
+            raise ValueError(
+                "an MXFP8 activation takes 128x4-swizzled UE8M0 block scales"
+            )
+        if not a.is_contiguous() or not a_sf.is_contiguous():
+            raise ValueError(
+                "MXFP8 activation bytes and block scales must be contiguous"
+            )
+        k = a.shape[1]
+        f16 = False
+        x_fmt, block = XFmt.MXFP8_SWZ128X4, 32
+        need = _pad(m, 128) * _pad(-(-k // block), 4)
+        if a_sf.numel() * a_sf.element_size() < need:
+            raise ValueError(
+                f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
+                f"bytes, expected at least {need} for the 128x4 layout"
+            )
+        x_sf = _flat_bytes(a_sf, need)
+        a = a.view(torch.uint8)
+    elif a.dtype in (torch.bfloat16, torch.float16):
         if a_sf is not None:
             raise ValueError("a 16-bit activation takes no scales")
         f16 = a.dtype == torch.float16
@@ -293,28 +267,27 @@ def _run(
         if not a.is_contiguous() or not a_sf.is_contiguous():
             raise ValueError("FP4 activation codes and block scales must be contiguous")
         k = a.shape[1] * 2
-        f16 = False
-        if block_mx:  # MXFP4 activations of an MXFP4 weight
+        # NVFP4 weights: the restored values (code x E4M3 scale, exact in FP16) enter the FP16
+        # tensor core; MXFP4 weights keep BF16 (E8M0 scales overflow FP16)
+        f16 = not block_mx
+        if block_mx:  # MXFP4 activations of an MXFP4 weight, restored by prep
             if a_layout != "128x4":
                 raise ValueError("MXFP4 scales are 128x4-swizzled")
-            a = _mxfp4_to_bf16(a, a_sf, m, k)
-            a_sf, x_fmt, x_sf = None, XFmt.BF16, None
+            x_fmt, block = XFmt.MXFP4_SWZ128X4, 32
         else:
             if a_layout not in _ACT_LAYOUTS:
                 raise ValueError(f"unknown activation scale layout {a_layout!r}")
-            x_fmt = _ACT_LAYOUTS[a_layout]
-            block, rows = 16, (_pad(m, 8) if a_layout == "8x4" else _pad(m, 128))
-            if a_layout == "linear":
-                rows = m
-            need = rows * (
-                _pad(-(-k // block), 4) if a_layout != "linear" else k // block
+            x_fmt, block = _ACT_LAYOUTS[a_layout], 16
+        if a_layout == "linear":
+            need = m * (k // block)
+        else:
+            need = _pad(m, 128) * _pad(-(-k // block), 4)
+        if a_sf.numel() * a_sf.element_size() < need:
+            raise ValueError(
+                f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
+                f"bytes, expected at least {need} for the {a_layout} layout"
             )
-            if a_sf.numel() * a_sf.element_size() < need:
-                raise ValueError(
-                    f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
-                    f"bytes, expected at least {need} for the {a_layout} layout"
-                )
-            x_sf = _flat_bytes(a_sf, need)
+        x_sf = _flat_bytes(a_sf, need)
     if f16 and block_mx:
         raise ValueError(
             "MXFP4 weights need the BF16 wgmma operand; use a BF16 activation"
@@ -324,7 +297,9 @@ def _run(
     if out.shape != (m, w.rows) or out.stride(-1) != 1:
         raise ValueError(f"out must be [{m}, {w.rows}] with contiguous rows")
     alpha_s, tok = _alpha_args(alpha, m, a.device)
-    module = get_fp4_dense_sm90_module(f16, w.a_fmt)
+    # raw: both operands enter the tensor core as FP4 codes placed into FP16 bits (NVFP4 weights)
+    # or as e4m3 bytes (MXFP4 weights, BF16 module type slot unused)
+    module = get_fp4_dense_sm90_module(f16, w.a_fmt, raw)
     cta_m, n, stages = tactic
     workspace = torch.empty(
         module.fp4_dense_sm90_workspace_bytes(m, k, int(x_fmt), n),
@@ -360,6 +335,7 @@ def sm90_fp4_dense(
     out: Optional[torch.Tensor] = None,
     a_layout: str = "128x4",
     a_path: int = 0,
+    raw: bool = False,
 ) -> torch.Tensor:
     """``out[M, N] = (a @ dequant(w)^T) * alpha`` on SM90 (wgmma, weights are the A operand).
 
@@ -367,8 +343,9 @@ def sm90_fp4_dense(
     ----------
     a: torch.Tensor
         BF16/FP16 activations ``[M, K]`` (W4A16: the GEMM reads them directly), or FP4
-        activations: uint8 codes ``[M, K / 2]`` (W4A4: restored to exact BF16 values by the
-        prep kernel; NVFP4 for NVFP4 weights, MXFP4 for MXFP4 weights).
+        activations: uint8 codes ``[M, K / 2]`` (W4A4: restored to exact values by the prep
+        kernel, FP16 for NVFP4 weights and BF16 for MXFP4 weights; NVFP4 for NVFP4 weights,
+        MXFP4 for MXFP4 weights).
     a_sf: Optional[torch.Tensor]
         Block scales of FP4 activations in ``a_layout``, None for 16-bit ``a``.
     w: Sm90WeightView
@@ -379,13 +356,20 @@ def sm90_fp4_dense(
     out_dtype: torch.dtype
         ``torch.bfloat16`` or ``torch.float16``.
     tactic: Union[int, Tuple[int, int, int]]
-        ``(cta_m, n, stages)`` of the D7 table, or -1 for ``default_sm90_dense_tactic``.
+        ``(cta_m, n, stages)`` of the tactic table, or -1 for ``default_sm90_dense_tactic``.
     out: Optional[torch.Tensor]
         Preallocated ``[M, N]`` output of ``out_dtype``.
     a_layout: str
-        ``"128x4"``, ``"8x4"`` or ``"linear"``: the NVFP4 activation scale layout.
+        ``"128x4"`` or ``"linear"``: the NVFP4 activation scale layout.
     a_path: int
-        0 or 1: the internal A path of the kernel (D1).
+        0 or 1: the internal A path of the kernel.
+    raw: bool
+        NVFP4 weights x NVFP4 ``a``: the FP4 codes of both operands enter the FP16 tensor core as
+        they are and the E4M3 block scales are applied to the FP32 partial of each k16 step (no
+        operand value is restored). MXFP4 weights x MXFP4 (uint8 codes) or MXFP8 (float8_e4m3fn)
+        ``a``: both operands enter the e4m3 tensor core (k32) as they are and the UE8M0 block
+        scales are applied to the FP32 partial of each k32 step. Its tactics are the shapes of
+        the module.
 
     Returns
     -------
@@ -405,8 +389,8 @@ def sm90_fp4_dense(
     elif out.dtype != out_dtype:
         raise TypeError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
     if tactic is None or tactic == -1:
-        tactic = default_sm90_dense_tactic(a.shape[0])
-    _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, a_path)
+        tactic = default_sm90_dense_tactic(a.shape[0], raw)
+    _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, a_path, raw)
     return out
 
 
@@ -431,28 +415,43 @@ class Sm90Fp4DenseRunner(TunableRunner):
         out_index: int,
         out_dtype_index: int,
         a_path: int = 0,
+        raw: bool = False,
     ):
         self.key = key
         self.unpack = unpack
         self.out_index, self.out_dtype_index = out_index, out_dtype_index
         self.a_path = a_path
+        self.raw = raw
 
     def __hash__(self) -> int:
+        if self.raw:
+            return hash((self.key, self.a_path, True))
         return hash((self.key, self.a_path))
 
     def get_cache_key_extras(self, inputs) -> tuple:
-        return (self.key, inputs[0].dtype, inputs[self.out_dtype_index])
+        extras = (self.key, inputs[0].dtype, inputs[self.out_dtype_index])
+        if self.raw:
+            return extras + ("raw",)
+        return extras
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile):
         a, _, w, _, _ = self.unpack(inputs)
-        return list(_module_tactics(a.dtype == torch.float16, w.a_fmt, self.a_path))
+        return list(
+            _module_tactics(
+                a.dtype == torch.float16
+                or (a.dtype == torch.uint8 and w.a_fmt != AFmt.MXFP4_SWZ128X4),
+                w.a_fmt,
+                self.a_path,
+                self.raw,
+            )
+        )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, a_sf, w, alpha, a_layout = self.unpack(inputs)
         if tactic is None or tactic == -1:
-            tactic = default_sm90_dense_tactic(a.shape[0])
+            tactic = default_sm90_dense_tactic(a.shape[0], self.raw)
         out = inputs[self.out_index]
-        _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, self.a_path)
+        _run(a, a_sf, w, alpha, out, tuple(tactic), a_layout, self.a_path, self.raw)
         return out
 
 
@@ -471,20 +470,13 @@ def _bf16_fp4_view(
     backend: str, b: torch.Tensor, b_descale: torch.Tensor
 ) -> Sm90WeightView:
     """The weight of an ``mm_bf16_fp4`` backend's prepared ``(b, b_descale)``."""
-    if backend in ("cudnn", "blackwell-native"):
+    if backend == "cudnn":
         a_fmt = AFmt.NVFP4_LINEAR_SF
-    elif backend == "blackwell-tiled":
-        a_fmt = AFmt.DENSE_CUTE_SM12X
-    elif backend == "cute-dsl-native":
-        a_fmt = AFmt.NVFP4_SWZ128X4
     elif backend == "cute-dsl":
-        a_fmt = AFmt.NVFP4_SWZ128X4 if b.dtype == torch.uint8 else AFmt.DENSE_CUTE_SM12X
+        a_fmt = AFmt.NVFP4_SWZ128X4
     else:
-        raise ValueError(f"unknown mm_bf16_fp4 backend {backend!r}")
-    if b.dtype == torch.int32:  # (K / 16, 2 N)
-        k, n = int(b.shape[0]) * 16, int(b.shape[1]) // 2
-    else:  # (N, K / 2)
-        n, k = int(b.shape[0]), int(b.shape[1]) * 2
+        raise ValueError(f"mm_bf16_fp4 backend {backend!r} does not run on SM90")
+    n, k = int(b.shape[0]), int(b.shape[1]) * 2  # (N, K / 2)
     return sm90_dense_weight_view(f"mm_bf16_fp4:{backend}", a_fmt, b, b_descale, n, k)
 
 
@@ -535,10 +527,7 @@ def _mm_fp4_view(
 ) -> Sm90WeightView:
     """The weight of ``mm_fp4``'s ``b`` (``[K / 2, N]``, the column-major view of a contiguous
     ``[N, K / 2]`` weight) and ``b_descale`` (the transposed view of the swizzled scales)."""
-    if backend == "trtllm":
-        a_fmt = AFmt.NVFP4_TRTLLM_SHUFFLED
-    else:
-        a_fmt = AFmt.NVFP4_SWZ128X4 if use_nvfp4 else AFmt.MXFP4_SWZ128X4
+    a_fmt = AFmt.NVFP4_SWZ128X4 if use_nvfp4 else AFmt.MXFP4_SWZ128X4
     codes = b.t()
     if not codes.is_contiguous():
         raise ValueError(
@@ -574,15 +563,16 @@ def sm90_mm_fp4(
     workspace_buffer: torch.Tensor,
     *,
     backends: List[str],
-    use_8x4_sf_layout: bool,
     tuning_config,
+    raw: bool = False,
 ) -> torch.Tensor:
     """``mm_fp4`` on SM90, after the requirement check of every name in ``backends``. All
-    names of one call compute the same product here (they differ by weight format only for
-    ``trtllm``), so a call is one candidate, the first name's. The operands are the
-    ``fp4_gemm`` inputs of ``mm_fp4`` (``tuning_config`` indexes them)."""
+    names of one call compute the same product on the same operands here, so a call is one
+    candidate, the first name's. The operands are the
+    ``fp4_gemm`` inputs of ``mm_fp4`` (``tuning_config`` indexes them). ``raw``: the
+    raw-code kernels (``sm90_fp4_dense``'s), a runner of its own cache keys; ``mm_fp4`` does
+    not pass it."""
     backend = backends[0]
-    a_layout = "8x4" if use_8x4_sf_layout else "128x4"
 
     def unpack(inputs):
         a_, b_, sfa_, sfb_, alpha_ = inputs[:5]
@@ -591,13 +581,11 @@ def sm90_mm_fp4(
             sfa_,
             _mm_fp4_view(backend, b_, sfb_, use_nvfp4),
             alpha_,
-            a_layout,
+            "128x4",
         )
 
     _mm_fp4_view(backend, b, b_descale, use_nvfp4)  # operand check before tuning
-    runner = Sm90Fp4DenseRunner(
-        ("mm_fp4", backend == "trtllm", use_nvfp4, a_layout), unpack, 6, 5
-    )
+    runner = Sm90Fp4DenseRunner(("mm_fp4", use_nvfp4), unpack, 6, 5, raw=raw)
     inputs = [
         a,
         b,

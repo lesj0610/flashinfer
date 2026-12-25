@@ -1515,8 +1515,8 @@ class CuteDslMoEWrapper:
     parameter or `autotune()` context.
 
     Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
-    SM100 and SM103. SM90 runs the SM90 path of :func:`cute_dsl_fused_moe`.
-    SM8x runs the SM80 path of :func:`cute_dsl_fused_moe`.
+    SM100 and SM103. SM90 runs the SM100 weights on its SM90 path
+    (``flashinfer.fused_moe.sm90``). SM8x runs the SM80 path of :func:`cute_dsl_fused_moe`.
 
     Attributes:
         num_experts: Total number of experts.
@@ -2363,9 +2363,9 @@ def cute_dsl_fused_moe(
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
     Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
-    SM100 and SM103. SM90 runs W4A4 with per-token activation scales and a 4over6
-    recipe on these same weights (``flashinfer.fused_moe.sm90``). This is the simple
-    functional API; for CUDA-graph support
+    SM100 and SM103. SM90 runs the SM100 weights on ``flashinfer.fused_moe.sm90``, W4A4
+    with per-token activation scales and a 4over6 recipe included, and rejects the packed
+    weights of ``prepare_sm80_*``. This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
     SM8x runs W4A4 and W4A16 on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on

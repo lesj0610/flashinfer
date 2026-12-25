@@ -55,9 +55,11 @@
 #include <cuda/functional>
 #include <type_traits>
 
+#include "dequant.cuh"
 #include "flashinfer/exception.h"
 #include "moe_layout.h"
 #include "params.cuh"
+#include "wgmma.cuh"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/quantization.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
@@ -81,7 +83,18 @@ constexpr int kScanThreads = 1024;
 constexpr int kTileThreads = 128;  // one B row per CTA iteration
 constexpr int kMaxTileCtas = 4096;
 
-enum class TileMode : int { kCopy = 0, kQuant = 1, kFp4 = 2 };
+// kFp4Raw: an NVFP4 input as raw FP16-embedded codes plus its E4M3 scale bytes (PrepArgs::raw).
+// kQ8Fp8 / kQ8Fp4: an MXFP8 / MXFP4 input as e4m3 bytes in the slot order of the k32 wgmma A
+// fragment plus its UE8M0 scale as bf16 bits and a per-tile flag (PrepArgs::raw, Cfg::kQ8).
+enum class TileMode : int {
+  kCopy = 0,
+  kQuant = 1,
+  kFp4 = 2,
+  kFp4Raw = 3,
+  kQ8Fp8 = 4,
+  kQ8Fp4 = 5,
+  kFp4Flat = 6
+};
 
 struct TileParams {
   int dense_tiles;       // dense: n-tiles of the B rows written (no tile list is read)
@@ -260,6 +273,7 @@ __global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int tot
   int* const run = smem;           // [E] next expanded row of each expert
   int* const warp_cnt = smem + E;  // [kSortWarps][E]
   int const* const bases = static_cast<int const*>(a.workspace) + int64_t(blockIdx.x) * E;
+  ptx::pdl_wait();  // launched with PDL: no global read before the producer's writes are visible
   for (int e = threadIdx.x; e < E; e += kSortThreads) run[e] = bases[e];
   int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   for (int round0 = blockIdx.x * kChunk; round0 < min(total, (blockIdx.x + 1) * kChunk);
@@ -287,14 +301,154 @@ __global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int tot
     }
     __syncthreads();
   }
+  ptx::pdl_launch_dependents();
+}
+
+// Routing of at most kChunk entries in one CTA: what prep_count, prep_scan and prep_scatter do for
+// a single chunk, with the histogram and the tile bases kept in shared memory instead of the
+// workspace and global read-backs. Every output is bit for bit the three kernels' (an entry's row
+// is its expert's first row plus the number of earlier entries of that expert, whatever the round
+// size), so a small call pays one launch for the routing instead of three.
+constexpr int kRouteWarps = kScanThreads / 32;
+constexpr int kRouteSmallMax = 2048;
+// An expert's rows (low 16 bits) and tiles (high 16 bits) are scanned together: the rows sum to at
+// most kRouteSmallMax, so they never carry into the tiles.
+static_assert(kRouteSmallMax < (1 << 16), "the packed row and tile counts have 16 bits each");
+using RouteScan = cub::BlockScan<int, kScanThreads>;
+// The kernel's static shared memory (scan temporaries) with slack for alignment: the 48 KB opt-in
+// has to cover it together with the dynamic part.
+constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 64;
+__global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
+  __shared__ typename RouteScan::TempStorage scan_tmp;
+  extern __shared__ int smem[];
+  using Scan = RouteScan;
+  int const E = a.num_local_experts, n = a.n;
+  int* const run = smem;               // [E] rows per expert, then the expert's first expanded row
+  int* const tile_base = smem + E;     // [E] first tile of each expert
+  int* const warp_cnt = smem + 2 * E;  // [kRouteWarps][E]
+  int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  for (int e = threadIdx.x; e < E; e += kScanThreads) run[e] = 0;
+  for (int i = threadIdx.x; i < kRouteWarps * E; i += kScanThreads) warp_cnt[i] = 0;  // round 0
+  ptx::pdl_wait();  // launched with PDL: topk_ids may come from the preceding kernel
+  int const e_first = threadIdx.x < total ? local_expert(a, threadIdx.x) : -1;  // round 0's entry
+  __syncthreads();
+  if (e_first >= 0) atomicAdd(&run[e_first], 1);
+  for (int i = threadIdx.x + kScanThreads; i < total; i += kScanThreads) {
+    int const e = local_expert(a, i);
+    if (e >= 0) atomicAdd(&run[e], 1);
+  }
+  __syncthreads();
+  // One block of experts (E <= kScanThreads): this thread's expert, the rows and tiles before it,
+  // and the totals, which every thread gets.
+  int const ei = threadIdx.x;
+  int const cnt = ei < E ? run[ei] : 0;
+  int ex, total_rt;
+  Scan(scan_tmp).ExclusiveSum(cnt | (((cnt + n - 1) / n) << 16), ex, total_rt);
+  if (ei < E) {
+    int const row0 = ex & 0xffff, tile0 = ex >> 16;
+    run[ei] = row0;
+    tile_base[ei] = tile0;
+    if (a.expert_offset) a.expert_offset[ei] = row0;
+    if (a.expert_tile_base) a.expert_tile_base[ei] = tile0;
+  }
+  __syncthreads();
+  int const num_tiles = total_rt >> 16;
+  if (threadIdx.x == 0) {
+    if (a.expert_offset) a.expert_offset[E] = total_rt & 0xffff;
+    if (a.expert_tile_base) a.expert_tile_base[E] = num_tiles;
+    if (a.num_tiles) *a.num_tiles = num_tiles;
+  }
+  for (int t = threadIdx.x; t < num_tiles && t < a.max_tiles; t += kScanThreads) {
+    int e = 0, hi = E - 1;
+    while (e < hi) {  // last expert with tile_base[e] <= t
+      int const mid = (e + hi + 1) / 2;
+      if (tile_base[mid] <= t) {
+        e = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (a.tile_expert) a.tile_expert[t] = e;
+    if (a.tile_n0) a.tile_n0[t] = run[e] + (t - tile_base[e]) * n;
+  }
+  // run[] stays the experts' first rows until the first round has read it: it is written only after
+  // the round's two barriers, and every thread has read it for the tiles above before the first.
+  for (int round0 = 0; round0 < total; round0 += kScanThreads) {
+    if (round0 > 0) {
+      for (int i = threadIdx.x; i < kRouteWarps * E; i += kScanThreads) warp_cnt[i] = 0;
+      __syncthreads();
+    }
+    int const flat = round0 + threadIdx.x;
+    int const e = round0 == 0 ? e_first : (flat < total ? local_expert(a, flat) : -1);
+    unsigned const peers = __match_any_sync(0xffffffffu, e);
+    int const rank = __popc(peers & ((1u << lane) - 1u));
+    if (e >= 0 && rank == 0) warp_cnt[warp * E + e] = __popc(peers);
+    __syncthreads();
+    int p = -1;
+    if (e >= 0) {
+      p = run[e] + rank;
+      for (int w = 0; w < warp; ++w) p += warp_cnt[w * E + e];
+      a.permuted_src[p] = flat;
+    }
+    if (flat < total) a.src_permuted[flat] = p;
+    if (round0 + kScanThreads >= total) break;  // the last round leaves nothing to carry on
+    __syncthreads();
+    for (int ee = threadIdx.x; ee < E; ee += kScanThreads) {
+      int s = 0;
+      for (int w = 0; w < kRouteWarps; ++w) s += warp_cnt[w * E + ee];
+      run[ee] += s;
+    }
+    __syncthreads();
+  }
+  if (a.zero_out != nullptr && a.x_flat == 0) {
+    uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+    int const cols_v = a.k >> 3;
+    if (a.zero_out_ld == a.k) {
+      uint4* const z = static_cast<uint4*>(a.zero_out);
+      int64_t const nvec = int64_t(a.tokens) * cols_v;
+      for (int64_t i = threadIdx.x; i < nvec; i += kScanThreads) z[i] = zero;
+    } else {
+      uint16_t* const z = static_cast<uint16_t*>(a.zero_out);
+      int64_t const nvec = int64_t(a.tokens) * cols_v;
+      for (int64_t i = threadIdx.x; i < nvec; i += kScanThreads) {
+        int64_t const tok = i / cols_v;
+        int const c = int(i - tok * cols_v) << 3;
+        *reinterpret_cast<uint4*>(z + tok * a.zero_out_ld + c) = zero;
+      }
+    }
+  }
+  ptx::pdl_launch_dependents();
 }
 
 // B tile store of 16 values (chunk j along the padded K): two 16-byte rows of the SW128 layout.
+template <bool kStream = false>
 __device__ __forceinline__ void store16(char* tiles, int t, int k_tiles, int n, int r, int j,
                                         uint4 lo, uint4 hi) {
   int const kt = j >> 3, kh = (j >> 2) & 1, c = (j & 3) * 16;
-  *reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c)) = lo;
-  *reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c + 8)) = hi;
+  uint4* const p0 = reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c));
+  uint4* const p1 = reinterpret_cast<uint4*>(tiles + b_tile_byte(t, k_tiles, kt, kh, n, r, c + 8));
+  if constexpr (kStream) {
+    __stcs(p0, lo);
+    __stcs(p1, hi);
+  } else {
+    *p0 = lo;
+    *p1 = hi;
+  }
+}
+
+// Two FP4 codes of one byte (low nibble first) as FP16 bit patterns, E2M1 * 2^-14: sign to bit 15,
+// the 3 magnitude bits to bits 11..9 (code 0.5 lands on the subnormal 2^-15). No value is
+// computed: the scale is applied to the FP32 partial of the GEMM (Cfg::kRaw).
+__device__ __forceinline__ uint32_t raw_pair(uint32_t b) {
+  return ((b & 8u) << 12) | ((b & 7u) << 9) | ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
+}
+
+__device__ __forceinline__ void raw16(uint64_t codes, uint4& lo, uint4& hi) {
+  uint32_t w[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) w[i] = raw_pair(uint32_t(codes >> (8 * i)) & 0xFFu);
+  lo = make_uint4(w[0], w[1], w[2], w[3]);
+  hi = make_uint4(w[4], w[5], w[6], w[7]);
 }
 
 __device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
@@ -313,13 +467,17 @@ __device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
 // BF16/FP16, so the B value is the exact dequantized value.
 __device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
                                           uint4& hi) {
+  if (f16) {
+    dequant16_f16_bytes(codes, sf, lo, hi);
+    return;
+  }
   float const s = tk::e4m3_to_fp32_sw(sf);
   uint32_t w[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float const x = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i))), s);
     float const y = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i + 4))), s);
-    w[i] = pack2(f16, x, y);
+    w[i] = pack2(false, x, y);
   }
   lo = make_uint4(w[0], w[1], w[2], w[3]);
   hi = make_uint4(w[4], w[5], w[6], w[7]);
@@ -379,10 +537,67 @@ __device__ __forceinline__ void token_scales(float row_amax, float gs_inv, float
   }
 }
 
+// One K32 block of an MXFP8 (32 e4m3 bytes) or MXFP4 (16 bytes, low nibble first) row as the two
+// 16-byte chunks of the Q8 tile: chunk h word q byte i holds K value 8q + 2i + h, the slot order
+// of the A fragment of wgmma m64nNk32 (slot 16h + 4q + i). MXFP8 bytes are copied unchanged
+// (NaN bytes too); an FP4 code becomes the e4m3 byte (s << 7) | ((m & 7) << 2) = E2M1 * 2^-6.
+__device__ __forceinline__ void q8_fp8_block(const uint8_t* src, uint4& c0, uint4& c1) {
+  uint32_t w[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    uint64_t const v = *reinterpret_cast<uint64_t const*>(src + 8 * i);
+    w[2 * i] = uint32_t(v);
+    w[2 * i + 1] = uint32_t(v >> 32);
+  }
+  c0 = make_uint4(__byte_perm(w[0], w[1], 0x6420), __byte_perm(w[2], w[3], 0x6420),
+                  __byte_perm(w[4], w[5], 0x6420), __byte_perm(w[6], w[7], 0x6420));
+  c1 = make_uint4(__byte_perm(w[0], w[1], 0x7531), __byte_perm(w[2], w[3], 0x7531),
+                  __byte_perm(w[4], w[5], 0x7531), __byte_perm(w[6], w[7], 0x7531));
+}
+
+__device__ __forceinline__ void q8_fp4_block(const uint8_t* src, uint4& c0, uint4& c1) {
+  uint64_t const v0 = *reinterpret_cast<uint64_t const*>(src);
+  uint64_t const v1 = *reinterpret_cast<uint64_t const*>(src + 8);
+  uint32_t const w0 = uint32_t(v0), w1 = uint32_t(v0 >> 32), w2 = uint32_t(v1),
+                 w3 = uint32_t(v1 >> 32);
+  c0 = make_uint4(dq_raw8_lo(w0), dq_raw8_lo(w1), dq_raw8_lo(w2), dq_raw8_lo(w3));
+  c1 = make_uint4(dq_raw8_hi(w0), dq_raw8_hi(w1), dq_raw8_hi(w2), dq_raw8_hi(w3));
+}
+
 // B rows of GEMM1, a CTA per row (grid-stride); rows past the expert's count and values past K
 // are written as 0.
 template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParams tp) {
+  ptx::pdl_wait();  // launched with PDL: reads the routing outputs and x
+  if constexpr (kMode == TileMode::kFp4Flat) {
+    int const k = a.k;
+    int const k16 = k / 16;
+    uint16_t* const out_x = static_cast<uint16_t*>(a.x_tiles);
+    for (int tok = blockIdx.x; tok < a.tokens; tok += gridDim.x) {
+      uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
+      uint16_t* const orow = out_x + int64_t(tok) * k;
+      for (int j = threadIdx.x; j < k16; j += kTileThreads) {
+        uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
+        int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
+                                   ? int64_t(tok) * a.x_sf_cols + j
+                                   : tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
+        uint4 lo, hi;
+        dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
+        uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
+        dst[0] = lo;
+        dst[1] = hi;
+        if (a.zero_out != nullptr) {
+          uint4* const z = reinterpret_cast<uint4*>(
+              static_cast<uint16_t*>(a.zero_out) + int64_t(tok) * a.zero_out_ld + j * 16);
+          uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+          z[0] = zero;
+          z[1] = zero;
+        }
+      }
+    }
+    ptx::pdl_launch_dependents();
+    return;
+  }
   bool const dense = a.topk_ids == nullptr;
   int const n = a.n, k = a.k;
   int const k_tiles = (k + 127) / 128;
@@ -400,9 +615,47 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
       p = a.tile_n0[t] + r;
       if (p < a.expert_offset[e + 1]) token = a.permuted_src[p] / a.top_k;
     }
+    if constexpr (kMode == TileMode::kQ8Fp8 || kMode == TileMode::kQ8Fp4) {
+      // One K32 block per thread, the loop uniform over the CTA (the flag is a shuffle over the 4
+      // blocks of a K tile). Padding and rows past the tokens keep code 0 and scale 1: never a
+      // scale byte 0 or 255, so the consumer's flag stays clear.
+      int const nb = k_tiles * 4;
+      uint8_t const* const xrow =
+          token < 0 ? nullptr : static_cast<uint8_t const*>(a.x) + int64_t(token) * a.x_ld;
+      for (int base = 0; base < nb; base += kTileThreads) {
+        int const kb = base + threadIdx.x;
+        uint4 c0 = zero, c1 = zero;
+        uint32_t ea = 127u;
+        if (kb < nb && token >= 0 && kb * 32 < k) {
+          if constexpr (kMode == TileMode::kQ8Fp8) {
+            q8_fp8_block(xrow + kb * 32, c0, c1);
+          } else {
+            q8_fp4_block(xrow + kb * 16, c0, c1);
+          }
+          ea = a.x_sf[tk::get_sf_out_offset_128x4(token, kb, a.x_sf_cols)];
+        }
+        uint32_t flag = (ea == 0u || ea == 255u) ? 1u : 0u;
+        flag |= __shfl_xor_sync(0xFFFFFFFFu, flag, 1);
+        flag |= __shfl_xor_sync(0xFFFFFFFFu, flag, 2);
+        if (kb < nb) {
+          int const kt = kb >> 2, step = kb & 3;
+          *reinterpret_cast<uint4*>(tiles + b_tile_byte8(t, k_tiles, kt, n, r, (2 * step) * 16)) =
+              c0;
+          *reinterpret_cast<uint4*>(tiles +
+                                    b_tile_byte8(t, k_tiles, kt, n, r, (2 * step + 1) * 16)) = c1;
+          *reinterpret_cast<uint16_t*>(a.x_sa_tiles + b_sa_byte8(t, k_tiles, kt, n, r, step)) =
+              uint16_t(ea << 7);
+          if (step == 0) a.x_sa_tiles[b_sa_flag8(t, k_tiles, kt, n, r)] = uint8_t(flag);
+        }
+      }
+      continue;
+    }
     if (token < 0) {  // uniform over the CTA
       for (int j = threadIdx.x; j < chunks; j += kTileThreads) {
-        store16(tiles, t, k_tiles, n, r, j, zero, zero);
+        store16<kMode == TileMode::kFp4>(tiles, t, k_tiles, n, r, j, zero, zero);
+        if constexpr (kMode == TileMode::kFp4Raw) {
+          a.x_sa_tiles[b_sa_byte(t, k_tiles, j >> 3, n, r, j & 7)] = 0;
+        }
       }
       continue;
     }
@@ -425,14 +678,30 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
             dequant16_mx(codes, a.x_sf[tk::get_sf_out_offset_128x4(token, j / 2, a.x_sf_cols)], lo,
                          hi);
           } else {
-            int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear ? int64_t(token) * a.x_sf_cols + j
-                                   : a.x_fmt == XFmt::kNvfp4Swz128x4
-                                       ? tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols)
-                                       : tk::get_sf_out_offset_8x4(token, j, a.x_sf_cols);
+            int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
+                                       ? int64_t(token) * a.x_sf_cols + j
+                                       : tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols);
             dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
           }
         }
+        store16<true>(tiles, t, k_tiles, n, r, j, lo, hi);
+      }
+    } else if constexpr (kMode == TileMode::kFp4Raw) {
+      // NVFP4 only (Linear or 128x4 swizzled scales); K padding keeps code 0 and scale 0.
+      uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(token) * a.x_ld;
+      int const k16 = k / 16;
+      for (int j = threadIdx.x; j < chunks; j += kTileThreads) {
+        uint4 lo = zero, hi = zero;
+        uint8_t sfb = 0;
+        if (j < k16) {
+          raw16(*reinterpret_cast<uint64_t const*>(xrow + j * 8), lo, hi);
+          int64_t const sf_off = a.x_fmt == XFmt::kNvfp4Linear
+                                     ? int64_t(token) * a.x_sf_cols + j
+                                     : tk::get_sf_out_offset_128x4(token, j, a.x_sf_cols);
+          sfb = a.x_sf[sf_off];
+        }
         store16(tiles, t, k_tiles, n, r, j, lo, hi);
+        a.x_sa_tiles[b_sa_byte(t, k_tiles, j >> 3, n, r, j & 7)] = sfb;
       }
     } else {
       using Vec = tk::PackedVec<TIn, 16>;
@@ -477,6 +746,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
       if (a.per_token) __syncthreads();  // reduce_tmp and row_amax_smem serve the next row
     }
   }
+  ptx::pdl_launch_dependents();
 }
 
 inline void check_launch(char const* what) {
@@ -539,8 +809,10 @@ inline void dispatch_recipe(uint8_t recipe, F&& f) {
 
 template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 inline void launch_tiles(const PrepArgs& a, const TileParams& tp, int grid, cudaStream_t stream) {
-  prep_tiles<kMode, TIn, Cfg4o6, kExact><<<grid, kTileThreads, 0, stream>>>(a, tp);
-  check_launch("tile");
+  cudaError_t const err = ptx::launch_kernel_pdl(prep_tiles<kMode, TIn, Cfg4o6, kExact>, dim3(grid),
+                                                 dim3(kTileThreads), 0, stream, true, a, tp);
+  FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: tile launch failed: ",
+                   cudaGetErrorString(err));
 }
 
 template <class TIn>
@@ -579,8 +851,12 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
   bool const dense = a.topk_ids == nullptr;
   int const n = a.n, E = a.num_local_experts;
   FLASHINFER_CHECK(a.tokens >= 0 && a.k > 0, "fp4_sm90 prep: tokens ", a.tokens, ", k ", a.k);
-  FLASHINFER_CHECK(n >= 8 && n <= 256 && (n & (n - 1)) == 0,
-                   "fp4_sm90 prep: n must be a power of two in [8, 256], got ", n);
+  FLASHINFER_CHECK(!a.tiles_only || (!dense && a.n2 == 0 && a.x_tiles != nullptr),
+                   "fp4_sm90 prep: tiles_only is an MoE call with x_tiles and no n2");
+  FLASHINFER_CHECK(n >= 8 && n <= 256 && (n % 8) == 0,
+                   "fp4_sm90 prep: n must be a multiple of 8 in [8, 256], got ", n);
+  FLASHINFER_CHECK((!a.raw && a.n2 == 0) || (n & (n - 1)) == 0,
+                   "fp4_sm90 prep: raw and cross-n require power-of-two n, got ", n);
   if (dense) {
     FLASHINFER_CHECK(a.top_k == 1 && E == 1 && a.local_expert_offset == 0,
                      "fp4_sm90 prep: dense takes top_k 1 and one expert");
@@ -618,9 +894,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
 
   // B tile source checks (before any launch: an error leaves no partial output).
   bool const mx_in = a.x_fmt == XFmt::kMxfp4Swz128x4;
-  bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 ||
-                      a.x_fmt == XFmt::kNvfp4Swz8x4 || mx_in;
+  bool const mx8_in = a.x_fmt == XFmt::kMxfp8Swz128x4;
+  bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 || mx_in;
   bool const f16_in = a.x_fmt == XFmt::kF16;
+  bool const q8 = a.raw && (mx_in || mx8_in);  // e4m3 B tiles for the k32 wgmma (Cfg::kQ8)
   TileParams tp{dense && a.num_tiles == nullptr ? a.max_tiles : int((total64 + n - 1) / n), 0.0f};
   if (a.x_tiles == nullptr) {
     FLASHINFER_CHECK(!a.quantize && !a.per_token,
@@ -629,7 +906,18 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     FLASHINFER_CHECK(a.x != nullptr && aligned(a.x_tiles, 16), "fp4_sm90 prep: x / x_tiles");
     FLASHINFER_CHECK(!a.per_token || a.tok_scale != nullptr,
                      "fp4_sm90 prep: per_token needs tok_scale");
-    if (fp4_in) {
+    if (q8) {
+      FLASHINFER_CHECK(!a.quantize && !a.per_token && !a.f16,
+                       "fp4_sm90 prep: an e4m3 raw input is neither quantized nor given a "
+                       "per-token scale, and B is not FP16");
+      FLASHINFER_CHECK(a.x_sf != nullptr && a.k % 32 == 0 && a.x_ld % 8 == 0 && aligned(a.x, 8) &&
+                           a.x_sf_cols >= a.k / 32 && n >= 16 && a.x_sa_tiles != nullptr &&
+                           aligned(a.x_sa_tiles, 16),
+                       "fp4_sm90 prep: an MXFP8/MXFP4 raw input needs x_sf, k % 32 == 0, 8-byte "
+                       "rows, k / 32 scale columns, n >= 16 and x_sa_tiles");
+    } else if (mx8_in) {
+      FLASHINFER_CHECK(false, "fp4_sm90 prep: an MXFP8 input is raw (e4m3 wgmma) only");
+    } else if (fp4_in) {
       FLASHINFER_CHECK(!a.quantize && !a.per_token,
                        "fp4_sm90 prep: an FP4 input is neither quantized again nor given a "
                        "per-token scale here");
@@ -642,6 +930,9 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
                   "columns");
       FLASHINFER_CHECK(!mx_in || !a.f16,
                        "fp4_sm90 prep: an MXFP4 input needs BF16 B (FP16 cannot hold 2^(e-127))");
+      FLASHINFER_CHECK(
+          !a.raw || (!mx_in && a.f16 && a.x_sa_tiles != nullptr && aligned(a.x_sa_tiles, 16)),
+          "fp4_sm90 prep: raw codes need an NVFP4 input, FP16 B and x_sa_tiles");
     } else {
       FLASHINFER_CHECK(a.x_fmt == XFmt::kBf16 || f16_in, "fp4_sm90 prep: x_fmt ", int(a.x_fmt));
       FLASHINFER_CHECK(a.x_ld % 8 == 0 && aligned(a.x, 16) && a.k % (a.quantize ? 16 : 8) == 0,
@@ -658,24 +949,41 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
       }
     }
   }
+  FLASHINFER_CHECK(!a.x_flat || (!dense && fp4_in && !mx_in && !a.raw && a.x_tiles != nullptr &&
+                                 !a.tiles_only),
+                   "fp4_sm90 prep: x_flat is an MoE NVFP4 non-raw call with x_tiles and no "
+                   "tiles_only");
   if (a.quantize) dispatch_recipe(a.recipe, [](auto) {});  // recipe check before any launch
 
-  if (!dense) {
+  if (a.tiles_only) {
+    // the schedule is given: no count / scan / scatter
+  } else if (!dense) {
     int const chunks = (total + kChunk - 1) / kChunk;
     FLASHINFER_CHECK(chunks == 0 || a.workspace != nullptr, "fp4_sm90 prep: workspace");
     size_t const count_smem = size_t(E) * sizeof(int);
     size_t const scatter_smem = size_t(E) * (1 + kSortWarps) * sizeof(int);
-    if (chunks > 0) {
-      set_smem(prep_count, count_smem);
-      prep_count<<<chunks, kSortThreads, count_smem, stream>>>(a, total);
-      check_launch("count");
-    }
-    prep_scan<<<1, kScanThreads, 0, stream>>>(a, total, chunks);
-    check_launch("scan");
-    if (chunks > 0) {
-      set_smem(prep_scatter, scatter_smem);
-      prep_scatter<<<chunks, kSortThreads, scatter_smem, stream>>>(a, total);
-      check_launch("scatter");
+    size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
+    if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
+      set_smem(prep_route_small, route_smem + kRouteStaticSmem);
+      cudaError_t const err = ptx::launch_kernel_pdl(
+          prep_route_small, dim3(1), dim3(kScanThreads), route_smem, stream, true, a, total);
+      FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: route launch failed: ",
+                       cudaGetErrorString(err));
+    } else {
+      if (chunks > 0) {
+        set_smem(prep_count, count_smem);
+        prep_count<<<chunks, kSortThreads, count_smem, stream>>>(a, total);
+        check_launch("count");
+      }
+      prep_scan<<<1, kScanThreads, 0, stream>>>(a, total, chunks);
+      check_launch("scan");
+      if (chunks > 0) {
+        set_smem(prep_scatter, scatter_smem);
+        cudaError_t const err = ptx::launch_kernel_pdl(
+            prep_scatter, dim3(chunks), dim3(kSortThreads), scatter_smem, stream, true, a, total);
+        FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: scatter launch failed: ",
+                         cudaGetErrorString(err));
+      }
     }
     if (cross) {
       prep_scan2<<<1, kScanThreads, 0, stream>>>(a);
@@ -694,7 +1002,19 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
   if (a.x_tiles == nullptr || (dense ? tp.dense_tiles : total) == 0) return;
   int64_t const rows = int64_t(dense ? tp.dense_tiles : a.max_tiles) * n;
   int const grid = int(std::min<int64_t>(rows, kMaxTileCtas));
-  if (fp4_in) {
+  if (q8) {
+    if (mx8_in) {
+      launch_tiles<TileMode::kQ8Fp8, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
+    } else {
+      launch_tiles<TileMode::kQ8Fp4, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
+    }
+  } else if (fp4_in && a.raw) {
+    launch_tiles<TileMode::kFp4Raw, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
+  } else if (a.x_flat) {
+    int const flat_grid = int(std::min<int64_t>(a.tokens, kMaxTileCtas));
+    launch_tiles<TileMode::kFp4Flat, __nv_bfloat16, std::false_type, false>(a, tp, flat_grid,
+                                                                            stream);
+  } else if (fp4_in) {
     launch_tiles<TileMode::kFp4, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
   } else if (!a.quantize) {
     launch_tiles<TileMode::kCopy, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);

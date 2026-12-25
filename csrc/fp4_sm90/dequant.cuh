@@ -21,11 +21,10 @@
 //   j2 -> a[1] (row g + 8, k 2q, 2q+1)      j3 -> a[3] (row g + 8, k 2q+8, 2q+9)
 // Scale pair: low byte = scale of row g, high byte = scale of row g + 8.
 //
-// Scale contract (T1 reference, plan F2 / G7 / G8):
+// Scale contract (FlashInfer reference):
 //   E4M3   0x00-0x7E as float8_e4m3fn, 0x7F NaN; 0x80-0xFF signed like the FI reference
 //          (0x80 = -0.0, 0xFF NaN). The sign never leaks into the exponent.
 //   UE8M0  1-254 = 2^(e-127), 0 = 2^-127, 255 = NaN. Exact for every e (no exponent-field add).
-//   S0E5M3 FP16 with bits (byte << 7): unsigned, E5M3 incl. subnormals, 0xF8 inf, 0xF9-0xFF NaN.
 // The result is value * 2^-fold with fold = dq_fold_log2<...>() (power-of-two shift, exact); the
 // epilogue multiplies the FP32 accumulators by 2^fold (EpiCfg::kAccScale, mainloop.cuh).
 //
@@ -80,10 +79,8 @@ constexpr uint32_t kBf16x2_2p126 = 0x7E807E80u;
 constexpr uint32_t kBf16x2_2p116 = 0x79807980u;
 constexpr uint32_t kBf16x2_2p115 = 0x79007900u;
 constexpr uint32_t kBf16x2_2p112 = 0x77807780u;
-constexpr uint32_t kBf16x2_2p111 = 0x77007700u;
 constexpr uint32_t kF16x2_2p14 = 0x74007400u;
 constexpr uint32_t kF16x2_2p7 = 0x58005800u;
-constexpr uint32_t kF16x2_2pm6 = 0x24002400u;
 constexpr uint32_t kF32_2p126 = 0x7E800000u;
 
 // Nibbles at bits 15:12 and 31:28 -> E2M1 * 2^-126 (BF16) / E2M1 * 2^-14 (FP16) pair.
@@ -128,6 +125,35 @@ __device__ __forceinline__ void apply_pair(uint32_t w8, uint32_t s, uint32_t uni
   }
 }
 
+// Byte-SIMD FP16 nibble placement directly from packed row bytes p = [B0, B1, B2, B3]
+// (B0/B2 = row g, B1/B3 = row g + 8; low nibble = lo half, high nibble = hi half), bypassing
+// w8_from_bytes and word-wise place2<true>.
+template <bool kUnit>
+__device__ __forceinline__ void apply_pair_f16_bytes(uint32_t p, uint32_t s, uint32_t unit,
+                                                     uint32_t (&a)[4]) {
+  const uint32_t s0 = ptx::prmt(s, 0u, 0x1010u);  // row g
+  const uint32_t s1 = ptx::prmt(s, 0u, 0x3232u);  // row g + 8
+  const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+  const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+  // prmt(a, b, 0x5140u) bytes LSB->MSB: [a0, b0, a1, b1] = [lo0, hi0, lo1, hi1]
+  const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);  // [lo0, hi0, lo1, hi1]
+  const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);  // [lo2, hi2, lo3, hi3]
+  uint32_t v0 = ptx::prmt(p01, 0u, 0x1404u);            // [0, lo0, 0, hi0] -> a[0] (s0, row g)
+  uint32_t v1 = ptx::prmt(p01, 0u, 0x3424u);            // [0, lo1, 0, hi1] -> a[1] (s1, row g+8)
+  uint32_t v2 = ptx::prmt(p23, 0u, 0x1404u);            // [0, lo2, 0, hi2] -> a[2] (s0, row g)
+  uint32_t v3 = ptx::prmt(p23, 0u, 0x3424u);            // [0, lo3, 0, hi3] -> a[3] (s1, row g+8)
+  if constexpr (kUnit) {
+    v0 = mul_f16x2(v0, unit);
+    v1 = mul_f16x2(v1, unit);
+    v2 = mul_f16x2(v2, unit);
+    v3 = mul_f16x2(v3, unit);
+  }
+  a[0] = mul_f16x2(v0, s0);
+  a[1] = mul_f16x2(v1, s1);
+  a[2] = mul_f16x2(v2, s0);
+  a[3] = mul_f16x2(v3, s1);
+}
+
 // E4M3 pair -> BF16 pair of scale * 2^-112 with the scale's sign; NaN halves become 0xFFFF.
 // FP16 bits >> 3 re-bias the exponent by 112 for every finite E4M3 (incl. subnormals); the mask
 // drops the sign (and the other half's bits) that the shift moves into bits 12-15.
@@ -157,12 +183,52 @@ __device__ __forceinline__ float place_f32(uint32_t n) {
   return __uint_as_float(((n & 8u) << 28) | ((n & 7u) << 22));
 }
 
+// FP16 -> FP32 of one 16-bit half (exact).
+__device__ __forceinline__ float f16_to_f32(uint32_t h) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(uint16_t(h)));
+  return f;
+}
+
+// Four E4M3 bytes -> four FP32 values (exact; sign and NaN kept). A scale byte is metadata: the
+// decode widens the scale to the FP32 domain of the post-MMA accumulation, it restores no operand.
+__device__ __forceinline__ void e4m3x4_to_f32(uint32_t w, float (&f)[4]) {
+  const uint32_t lo = cvt_e4m3x2_f16x2(w & 0xFFFFu);
+  const uint32_t hi = cvt_e4m3x2_f16x2(w >> 16);
+  f[0] = f16_to_f32(lo);
+  f[1] = f16_to_f32(lo >> 16);
+  f[2] = f16_to_f32(hi);
+  f[3] = f16_to_f32(hi >> 16);
+}
+
 }  // namespace dq
+
+// Raw-code A operand of one k16 step (Cfg::kRaw): the nibbles are placed into FP16 as they are
+// (E2M1 * 2^-14, exact, e = 0 lands on the subnormal); no scale is applied. The scales are applied
+// to the FP32 partial of the step instead. Register order as apply_pair.
+__device__ __forceinline__ void dq_raw(uint32_t w8, uint32_t (&a)[4]) {
+  a[0] = dq::place2<true>(w8 << 12);
+  a[2] = dq::place2<true>(w8 << 8);
+  a[1] = dq::place2<true>(w8 << 4);
+  a[3] = dq::place2<true>(w8);
+}
+
+// Raw e4m3 A operand of one k32 step (Cfg::kQ8): the FP4 codes embedded into e4m3 as they are,
+// (s << 7) | ((nib & 7) << 2) = E2M1 * 2^-6 (exact for all 16 codes), no conversion instruction
+// and no scale. w is the 4-byte word q of a 16-byte weight chunk: byte i holds the K values
+// 8 q + 2 i (low nibble) and 8 q + 2 i + 1 (high nibble); the low nibbles become the bytes of
+// the a0 / a1 registers (slots 4 q + i), the high nibbles those of a2 / a3 (slots 16 + 4 q + i).
+__device__ __forceinline__ uint32_t dq_raw8_lo(uint32_t w) {
+  return ((w << 2) & 0x1C1C1C1Cu) | ((w << 4) & 0x80808080u);
+}
+__device__ __forceinline__ uint32_t dq_raw8_hi(uint32_t w) {
+  return ((w >> 2) & 0x1C1C1C1Cu) | (w & 0x80808080u);
+}
 
 // log2 of the factor the GEMM applies to its accumulators for each dequantization variant.
 template <SfKind K, bool F16, int DQ>
 __host__ __device__ constexpr int dq_fold_log2() {
-  return K == SfKind::kE4M3 ? (DQ == 0 ? 7 : 0) : K == SfKind::kUE8M0 ? 0 : (F16 ? 6 : 15);
+  return K == SfKind::kE4M3 ? (DQ == 0 ? 7 : 0) : 0;
 }
 
 // NVFP4 (E4M3 scale per 16 values).
@@ -192,6 +258,17 @@ __device__ __forceinline__ void dq_nvfp4(uint32_t w8, uint16_t sf2, uint32_t (&a
   }
 }
 
+template <int DQ>
+__device__ __forceinline__ void dq_nvfp4_bytes(uint32_t p, uint16_t sf2, uint32_t (&a)[4]) {
+  static_assert(DQ == 0 || DQ == 1, "DQ is 0 (fold7) or 1 (exact)");
+  const uint32_t z = dq::cvt_e4m3x2_f16x2(sf2);
+  if constexpr (DQ == 0) {
+    dq::apply_pair_f16_bytes<false>(p, dq::mul_f16x2(z, dq::kF16x2_2p7), 0u, a);
+  } else {
+    dq::apply_pair_f16_bytes<true>(p, z, dq::kF16x2_2p14, a);
+  }
+}
+
 // MXFP4 (UE8M0 scale per 32 values), exact (fold 0).
 //   BF16: a = (place * 2^126) * 2^(e-127); the first product is E2M1 exactly, the second rounds
 //         once (overflow to inf exactly when the FP32 product overflows BF16).
@@ -216,41 +293,59 @@ __device__ __forceinline__ void dq_mxfp4(uint32_t w8, uint16_t e8x2, uint32_t (&
   }
 }
 
-// S0E5M3 (dense cute-dsl SM12x prep, scale per 16 values).
-//   BF16 (fold 15): s = scale * 2^111 (61440 * 2^111 < BF16 max); byte << 4 is the BF16 of
-//         scale * 2^-112 for every finite byte (subnormals included); 0xF8 -> inf, 0xF9+ -> NaN.
-//   FP16 (fold 6): a = E2M1 * (scale * 2^-6); scale * 2^-6 is exact (>= 2^-23) and
-//         6 * 61440 * 2^-6 < FP16 max; products are multiples of 2^-24.
-template <bool F16>
-__device__ __forceinline__ void dq_s0e5m3(uint32_t w8, uint16_t sf2, uint32_t (&a)[4]) {
-  const uint32_t x = dq::spread2(sf2);
-  if constexpr (F16) {
-    dq::apply_pair<true, true>(w8, dq::mul_f16x2(x << 7, dq::kF16x2_2pm6), dq::kF16x2_2p14, a);
-  } else {
-    uint32_t s = dq::mul_bf16x2(dq::mul_bf16x2(x << 4, dq::kBf16x2_2p112), dq::kBf16x2_2p111);
-    const uint32_t special = ptx::prmt((x + 0x00080008u) << 7, 0u, 0xBB99u);  // byte >= 0xF8
-    const uint32_t inf_nan = 0x7F807F80u | ((x << 4) & 0x00700070u);
-    s = (s & ~special) | (inf_nan & special);
-    dq::apply_pair<false, false>(w8, s, 0u, a);
-  }
-}
-
 // One k16 step for weight format AF: `sf2` is the scale pair of the step (UE8M0: of its 32-block).
 template <AFmt AF, bool F16, int DQ = 0>
 __device__ __forceinline__ void dq_step(uint32_t w8, uint32_t sf2, uint32_t (&a)[4]) {
   constexpr SfKind kKind = sf_kind(AF);
   if constexpr (kKind == SfKind::kE4M3) {
     dq_nvfp4<DQ, F16>(w8, uint16_t(sf2), a);
-  } else if constexpr (kKind == SfKind::kUE8M0) {
-    dq_mxfp4<F16>(w8, uint16_t(sf2), a);
   } else {
-    dq_s0e5m3<F16>(w8, uint16_t(sf2), a);
+    dq_mxfp4<F16>(w8, uint16_t(sf2), a);
   }
 }
 
 template <AFmt AF, bool F16, int DQ = 0>
 __host__ __device__ constexpr int dq_fold_log2_fmt() {
   return dq_fold_log2<sf_kind(AF), F16, (sf_kind(AF) == SfKind::kE4M3 ? DQ : 0)>();
+}
+
+// Byte-SIMD FP16 dequantization of 8 FP4 values (packed in `p`, shared pre-converted f16x2 scale `s`).
+__device__ __forceinline__ void dequant8_f16_bytes(uint32_t p, uint32_t s, uint4& out) {
+  const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+  const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+  const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);  // [lo0, hi0, lo1, hi1]
+  const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);  // [lo2, hi2, lo3, hi3]
+  const uint32_t v0 = dq::mul_f16x2(ptx::prmt(p01, 0u, 0x1404u), dq::kF16x2_2p14);
+  const uint32_t v1 = dq::mul_f16x2(ptx::prmt(p01, 0u, 0x3424u), dq::kF16x2_2p14);
+  const uint32_t v2 = dq::mul_f16x2(ptx::prmt(p23, 0u, 0x1404u), dq::kF16x2_2p14);
+  const uint32_t v3 = dq::mul_f16x2(ptx::prmt(p23, 0u, 0x3424u), dq::kF16x2_2p14);
+  out = {dq::mul_f16x2(v0, s), dq::mul_f16x2(v1, s), dq::mul_f16x2(v2, s), dq::mul_f16x2(v3, s)};
+}
+
+// Fold-7 variant for b_gather_fp4: `s_p7` = E4M3 scale * 2^7, output = E2M1 * scale * 2^-7
+// (single mul.rn.f16x2 per pair). Exact for all finite (E2M1, E4M3) pairs; caller folds 2^7 into
+// the epilogue accumulator scale.
+__device__ __forceinline__ void dequant8_f16_bytes_fold7(uint32_t p, uint32_t s_p7, uint4& out) {
+  const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
+  const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
+  const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);
+  const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);
+  out = {
+      dq::mul_f16x2(ptx::prmt(p01, 0u, 0x1404u), s_p7),
+      dq::mul_f16x2(ptx::prmt(p01, 0u, 0x3424u), s_p7),
+      dq::mul_f16x2(ptx::prmt(p23, 0u, 0x1404u), s_p7),
+      dq::mul_f16x2(ptx::prmt(p23, 0u, 0x3424u), s_p7),
+  };
+}
+
+// Byte-SIMD FP16 dequantization of 16 FP4 values (shared E4M3 scale byte): exact match to
+// e4m3_to_fp32_sw * e2m1_to_fp32_sw -> __floats2half2_rn across all 4096 (sf, nibble) pairs.
+__device__ __forceinline__ void dequant16_f16_bytes(uint64_t codes, uint8_t sf, uint4& lo,
+                                                    uint4& hi) {
+  const uint32_t sf2 = uint32_t(sf) | (uint32_t(sf) << 8);
+  const uint32_t s = dq::cvt_e4m3x2_f16x2(sf2);
+  dequant8_f16_bytes(uint32_t(codes), s, lo);
+  dequant8_f16_bytes(uint32_t(codes >> 32), s, hi);
 }
 
 }  // namespace fp4_sm90

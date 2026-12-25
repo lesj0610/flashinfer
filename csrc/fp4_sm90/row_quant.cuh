@@ -249,8 +249,8 @@ inline void launch_fp4_sm90_row_quant(const RowQuantArgs& a, cudaStream_t stream
   if (a.rows == 0) return;
   FLASHINFER_CHECK(a.rows > 0 && a.cols > 0 && a.cols % 16 == 0,
                    "row_quant: cols must be a positive multiple of 16, got ", a.cols);
-  FLASHINFER_CHECK(a.n >= 8 && a.n <= 256 && (a.n & (a.n - 1)) == 0,
-                   "row_quant: n must be a power of two in [8, 256], got ", a.n);
+  FLASHINFER_CHECK(a.n >= 8 && a.n <= 256 && (a.n % 8) == 0,
+                   "row_quant: n must be a multiple of 8 in [8, 256], got ", a.n);
   FLASHINFER_CHECK(a.in != nullptr && a.out_tiles != nullptr && a.tok_scale != nullptr,
                    "row_quant: in, out_tiles and tok_scale are required");
   FLASHINFER_CHECK(a.in_ld >= a.cols && a.in_ld % 8 == 0 &&
@@ -351,8 +351,8 @@ inline void launch_fp4_sm90_row_copy(const RowQuantArgs& a, cudaStream_t stream)
   if (a.rows == 0) return;
   FLASHINFER_CHECK(a.rows > 0 && a.cols > 0 && a.cols % 8 == 0,
                    "row_copy: cols must be a positive multiple of 8, got ", a.cols);
-  FLASHINFER_CHECK(a.n >= 8 && a.n <= 256 && (a.n & (a.n - 1)) == 0,
-                   "row_copy: n must be a power of two in [8, 256], got ", a.n);
+  FLASHINFER_CHECK(a.n >= 8 && a.n <= 256 && (a.n % 8) == 0,
+                   "row_copy: n must be a multiple of 8 in [8, 256], got ", a.n);
   FLASHINFER_CHECK(a.in_f16 == 0 && a.out_f16 == 0, "row_copy: BF16 rows only");
   FLASHINFER_CHECK(a.in != nullptr && a.out_tiles != nullptr,
                    "row_copy: in and out_tiles are required");

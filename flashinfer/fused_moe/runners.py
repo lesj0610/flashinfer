@@ -122,6 +122,19 @@ from .utils import (
 )
 
 
+#: The W4A8 activations of ``flashinfer.fused_moe.sm90`` (``sm90.driver._W4A8_ACTIVATIONS``): the
+#: ones that read no per-expert parameter.
+_SM90_W4A8_ACTIVATIONS: tuple[type[ActivationConfig], ...] = (
+    SwiGLU,
+    GeGLU,
+    GeGLUTanh,
+    GELU,
+    ReLU,
+    SiLU,
+    ReLU2,
+    Identity,
+)
+
 _CUTLASS_SEMANTIC_ACTIVATIONS: tuple[type[ActivationConfig], ...] = (
     SwiGLU,
     SwiGLUStep,
@@ -614,16 +627,20 @@ def _check_sm90_fp4_moe(
     any_params: bool = False,
     shared_experts: bool = False,
     w4a16: bool = False,
+    w4a8: bool = False,
+    weight_fmt: QuantFormat = QuantFormat.NVFP4,
 ) -> None:
-    """Reject on SM90 what ``flashinfer.fused_moe.sm90`` does not run yet: anything but NVFP4 x
-    NVFP4 (NVFP4 x BF16 with ``w4a16``), ``per_token`` (None: per token or per tensor), with
-    ``activations`` (None: the runner's own) at their default parameters, or at any with
-    ``any_params``, and with fused shared experts only when ``shared_experts``."""
+    """Reject on SM90 what ``flashinfer.fused_moe.sm90`` does not run yet: anything but
+    ``weight_fmt`` x NVFP4 (x BF16 with ``w4a16``), ``per_token`` (None: per token or per
+    tensor), with ``activations`` (None: the runner's own) at their default parameters, or at
+    any with ``any_params``, and with fused shared experts only when ``shared_experts``."""
     config = runner.config
     quant, activation = config.quant, config.activation
-    act_fmt = QuantFormat.BF16 if w4a16 else QuantFormat.NVFP4
+    act_fmt = (
+        QuantFormat.BF16 if w4a16 else QuantFormat.MXFP8 if w4a8 else QuantFormat.NVFP4
+    )
     if (
-        quant.pair != (QuantFormat.NVFP4, act_fmt)
+        quant.pair != (weight_fmt, act_fmt)
         or (per_token is not None and bool(quant.per_token_scale) != per_token)
         or (
             activations is not None
@@ -648,7 +665,8 @@ def _check_sm90_fp4_moe(
             else "per-tensor"
         )
         raise NotImplementedError(
-            f"SM90 FP4 MoE: {type(runner).__name__} outside NVFP4 x {act_fmt.name} {mode} "
+            f"SM90 FP4 MoE: {type(runner).__name__} outside {weight_fmt.name} x "
+            f"{act_fmt.name} {mode} "
             f"with {names} is not implemented on SM90 yet."
         )
 
@@ -3378,6 +3396,84 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
             inputs[9],
         ]
 
+    # SM90 runs flashinfer.fused_moe.sm90 (W4A8 on e4m3 wgmma) on the same inputs; no CUTLASS module.
+    def _check_support(self) -> None:
+        super()._check_support()
+        if self._device_arch == 90:
+            _check_sm90_fp4_moe(
+                self,
+                None,
+                _SM90_W4A8_ACTIVATIONS,
+                w4a8=True,
+                weight_fmt=QuantFormat.MXFP4,
+            )
+
+    def _build(self) -> None:
+        if self._device_arch != 90:
+            super()._build()
+            return
+        self._activation_params = _cutlass_activation_params(
+            self.config.activation, self.config.routing.num_experts, self.device
+        )
+        self._config_activation_params = dict(self._activation_params)
+
+    def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
+        if self._device_arch != 90:  # SM90 allocates its own workspace per call
+            super()._ensure_workspace(num_tokens, hidden_size)
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], _profile: Any) -> List[Any]:
+        self._require_built()
+        if self._device_arch != 90:
+            return super().get_valid_tactics(inputs, _profile)
+        self._validate_input_count(inputs)
+        return [-1]  # the raw GEMMs take their tactics from the autotuner's cache
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if self._device_arch != 90:
+            return super().forward(inputs, tactic, do_preparation, **kwargs)
+        from .sm90.driver import cutlass_mxfp4_mxfp8_sm90_moe
+
+        self._validate_input_count(inputs)
+        if do_preparation:
+            return inputs[0]
+        # _pack_weight_inputs checks the scales by element count, so a flat 1-D pack passes;
+        # SM90 takes each expert's scale bytes from the leading axis.
+        num_experts = self.config.routing.num_experts
+        w1_sf, a1_scale, w2_sf, a2_scale = self._quant_scales(inputs)
+        cutlass_mxfp4_mxfp8_sm90_moe(
+            dict(
+                self._activation_params,
+                input=inputs[1],
+                token_selected_experts=inputs[2],
+                token_final_scales=inputs[3],
+                fc1_expert_weights=inputs[4],
+                fc2_expert_weights=inputs[5],
+                quant_scales=[
+                    w1_sf.reshape(num_experts, -1),
+                    a1_scale,
+                    w2_sf.reshape(num_experts, -1),
+                    a2_scale,
+                ],
+                input_sf=self._input_sf(inputs).view(
+                    torch.uint8
+                ),  # E4M3-typed or uint8
+                swizzled_input_sf=self._swizzled_act_sf,
+                use_mxfp8_act_scaling=True,
+                output=inputs[0],
+                output_dtype=torch.bfloat16,
+                activation_type=self.config.activation.type,
+                tune_max_num_tokens=self.config.execution.tune_max_num_tokens,
+            )
+        )
+        return inputs[0]
+
 
 class CutlassMxfp8Runner(_CutlassRunnerBase):
     """Unified adapter for CUTLASS MXFP8 x MXFP8 fused MoE.
@@ -5623,9 +5719,9 @@ class CuteDslRunner(MoERunner):
                 "4over6 variant."
             )
         if getattr(self, "_sm90", False):
-            # flashinfer.fused_moe.sm90 runs W4A4, per token or per tensor, with ReLU2 and
-            # SwiGLU at any alpha, beta and limit (its SM100 scalars), and W4A16 (per tensor
-            # alphas) with SM100's activations: SwiGLU, GeGLU-tanh, ReLU2 and SiTU.
+            # flashinfer.fused_moe.sm90 runs W4A4, per token or per tensor, with GeGLU-tanh,
+            # ReLU2 and SwiGLU at any alpha, beta and limit (its SM100 scalars), and W4A16
+            # (per tensor alphas) with SM100's activations: SwiGLU, GeGLU-tanh, ReLU2 and SiTU.
             if self.config.quant.pair == (QuantFormat.NVFP4, QuantFormat.BF16):
                 _check_sm90_fp4_moe(
                     self,
@@ -5635,7 +5731,9 @@ class CuteDslRunner(MoERunner):
                     w4a16=True,
                 )
             else:
-                _check_sm90_fp4_moe(self, None, (SwiGLU, ReLU2), any_params=True)
+                _check_sm90_fp4_moe(
+                    self, None, (SwiGLU, GeGLUTanh, ReLU2), any_params=True
+                )
         self._assert_rubin_cute_dsl_available()
 
     def _assert_rubin_cute_dsl_available(self) -> None:
@@ -5815,7 +5913,7 @@ class CuteDslRunner(MoERunner):
         local = experts.local_num_experts or routing.num_experts
         if (
             tactic is None or tactic == -1
-        ):  # untuned: D7 default rather than a nested autotune
+        ):  # untuned: the default tactic rather than a nested autotune
             tactic = default_sm90_fp4_tactic(x.shape[0], routing.top_k, local)
         return cute_dsl_fused_moe(
             x, x_sf, ids, weights, w1, w1_sf, w1_alpha, fc2_in, w2, w2_sf, w2_alpha,
@@ -6602,6 +6700,22 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
                     f"{type(self).__name__} does not support SiTU on SM107 with "
                     "the currently pinned Rubin BMM artifact."
                 )
+            if compute_capability == (9, 0) and pair == (
+                QuantFormat.MXFP4,
+                QuantFormat.BF16,
+            ):
+                # trtllm_fp4_sm90_moe's MxE2m1 x BF16: SM100's SwiGLU at any parameters, with
+                # fused shared experts
+                _check_sm90_fp4_moe(
+                    self,
+                    False,
+                    (SwiGLU,),
+                    any_params=True,
+                    shared_experts=True,
+                    w4a16=True,
+                    weight_fmt=QuantFormat.MXFP4,
+                )
+                return
             if compute_capability == (9, 0):
                 # flashinfer.fused_moe.sm90 runs NVFP4 x NVFP4 with the activations of
                 # trtllm_fp4_sm90_moe (per token: SwiGLU, SwiGLUStep and ReLU2) at any
@@ -6722,13 +6836,16 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
         if self._sm90:
             from .sm90.driver import sm90_fp4_valid_tactics
 
+            # MxE2m1 x BF16 runs in the W4A16 module, on the token-wise recipe's schedule
+            w4a16 = self.config.quant.pair == (QuantFormat.MXFP4, QuantFormat.BF16)
             return sm90_fp4_valid_tactics(
                 "trtllm",
                 resolve_nvfp4_4over6(self.config.quant.nvfp4_4over6)
                 if self._per_token
                 else None,
-                _sm90_epilogue_activation(self.config.activation),
-                self._per_token,
+                _sm90_epilogue_activation(self.config.activation, w4a16),
+                self._per_token or w4a16,
+                w4a16=w4a16,
             )
         # The inner runner reads num_tokens from inputs + its own instance key;
         # no launch kwargs are needed for tactic enumeration.
@@ -6818,7 +6935,7 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
             ids, weights = m.topk_ids >> 16, m.expert_weights
         else:
             ids, weights = m.topk_ids, m.expert_weights
-        if tactic == -1:  # untuned: D7 default rather than a nested autotune
+        if tactic == -1:  # untuned: the default tactic rather than a nested autotune
             tactic = default_sm90_fp4_tactic(
                 m.hidden_states.shape[0], top_k, self._num_local_experts
             )

@@ -26,7 +26,7 @@ namespace fp4_sm90 {
 namespace moe_layout {
 
 constexpr size_t kAlign = 256;
-constexpr int kPrepChunk = 4096;  // routing entries per prep sort CTA
+constexpr int kPrepChunk = 1024;  // routing entries per prep sort CTA
 // Bytes a query adds so that a 128 B aligned buffer holds the scratch from a kAlign boundary.
 constexpr size_t kQueryLead = 128;
 constexpr int kMinN = 8, kMaxN = 256;  // n: powers of two in [kMinN, kMaxN]
@@ -38,9 +38,10 @@ inline int max_tiles_of(int rows, int n, int num_local_experts) {
   return bound < rows ? bound : rows;
 }
 
-// B tile bytes of one GEMM: max_tiles n-tiles x ceil(K / 128) K tiles x n rows x 256 B.
-inline size_t b_tiles_bytes(int max_tiles, int k, int n) {
-  return size_t(max_tiles) * size_t((k + 127) / 128) * size_t(n) * 256;
+// B tile bytes of one GEMM: max_tiles n-tiles x ceil(K / 128) K tiles x n rows x 256 B (FP16 / BF16
+// B), or x 128 B for the e4m3 B of the k32 wgmma (Cfg::kQ8; b_tile_byte8).
+inline size_t b_tiles_bytes(int max_tiles, int k, int n, bool q8 = false) {
+  return size_t(max_tiles) * size_t((k + 127) / 128) * size_t(n) * (q8 ? 128 : 256);
 }
 
 // Bytes of the prep workspace of a routed prep: int32 per (sort chunk, local expert).
@@ -55,7 +56,8 @@ inline size_t prep_workspace_bytes(int tokens, int top_k, int num_local_experts)
 struct Layout {
   size_t expert_offset, expert_tile_base, permuted_src, tile_expert, tile_n0, num_tiles;
   size_t tok1, tok2, x_tiles, act, x2_tiles, prep;
-  size_t expert_tile_base2, tile_expert2, tile_n02, num_tiles2, total;
+  size_t expert_tile_base2, tile_expert2, tile_n02, num_tiles2;
+  size_t total;
 };
 
 // n1 / n2: the n of GEMM1 / GEMM2. x_tiles are n1 tiles, act and x2_tiles (GEMM2's B tiles) n2
@@ -103,6 +105,49 @@ inline Layout make_layout(int64_t tokens_, int64_t top_k_, int64_t num_local_exp
   l.tile_expert2 = take(cross ? size_t(max_tiles2) * 4 : 0);
   l.tile_n02 = take(cross ? size_t(max_tiles2) * 4 : 0);
   l.num_tiles2 = take(cross ? 4 : 0);
+  l.total = at;
+  return l;
+}
+
+// Raw-code boundary (Cfg::kRaw): one routed GEMM of a call that takes pre-quantized NVFP4
+// activations, so G1 (k = hidden) and G2 (k = intermediate) each have their own layout. Beside the
+// B tiles, the E4M3 activation scales sit in compact tiles of n * 8 bytes per (n-tile, K tile).
+// An e4m3 (Cfg::kQ8) tile keeps four u16 scales and a flag per row and K tile instead (b_sa_byte8).
+inline size_t sa_tiles_bytes(int max_tiles, int k, int n, bool q8 = false) {
+  return size_t(max_tiles) * size_t((k + 127) / 128) * size_t(n) * (q8 ? 9 : 8);
+}
+
+struct LayoutRaw {
+  size_t expert_offset, expert_tile_base, permuted_src, tile_expert, tile_n0, num_tiles;
+  size_t tok, x_tiles, sa_tiles, prep, total;
+};
+
+// tok: FP32 per expanded row (the gathered per-row scale of the activations), when with_tok.
+inline LayoutRaw make_layout_raw(int64_t tokens_, int64_t top_k_, int64_t num_local_experts_,
+                                 int64_t k_, int64_t n_, bool with_tok, bool q8 = false) {
+  const int tokens = static_cast<int>(tokens_), top_k = static_cast<int>(top_k_);
+  const int num_local_experts = static_cast<int>(num_local_experts_);
+  const int k = static_cast<int>(k_), n = static_cast<int>(n_);
+  const int max_tiles = max_tiles_of(tokens * top_k, n, num_local_experts);
+  const size_t rows = size_t(tokens) * top_k;
+  const size_t experts = size_t(num_local_experts) + 1;
+  LayoutRaw l{};
+  size_t at = 0;
+  auto take = [&at](size_t bytes) {
+    const size_t off = at;
+    at += align_up(bytes);
+    return off;
+  };
+  l.expert_offset = take(experts * 4);
+  l.expert_tile_base = take(experts * 4);
+  l.permuted_src = take(rows * 4);
+  l.tile_expert = take(size_t(max_tiles) * 4);
+  l.tile_n0 = take(size_t(max_tiles) * 4);
+  l.num_tiles = take(4);
+  l.tok = take(with_tok ? rows * 4 : 0);
+  l.x_tiles = take(b_tiles_bytes(max_tiles, k, n, q8));
+  l.sa_tiles = take(sa_tiles_bytes(max_tiles, k, n, q8));
+  l.prep = take(prep_workspace_bytes(tokens, top_k, num_local_experts));
   l.total = at;
   return l;
 }

@@ -124,12 +124,13 @@ def test_cutlass_bf16_config_architectures_and_registration():
     assert CutlassHummingConfig.supported(90)
     for arch in (100, 103, 107, 110, 120, 121):
         assert CutlassNvfp4Config.supported(arch)
+    for arch in (90, 100, 103, 107, 110, 120, 121):
         assert CutlassMxfp8Mxfp4Config.supported(arch)
     for arch in (100, 103, 107):
         assert CutlassMxfp8Config.supported(arch)
-    # SM90 runs the 4over6 tuples (flashinfer.fused_moe.sm90); the runner rejects the rest.
+    # SM90 runs the 4over6 tuples and the MXFP4 x MXFP8 one (flashinfer.fused_moe.sm90); the
+    # runners reject the rest.
     assert CutlassNvfp4Config.supported(90)
-    assert not CutlassMxfp8Mxfp4Config.supported(90)
     assert not CutlassW4A16Config.supported(100)
     assert not CutlassFp8BlockConfig.supported(100)
     assert not CutlassMxfp8Config.supported(90)

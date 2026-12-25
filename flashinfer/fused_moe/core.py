@@ -1629,9 +1629,9 @@ def cutlass_fused_moe(
             - gemm2 weights block scales
             - gemm2 dequant scale
 
-        On SM90 NVFP4 x NVFP4 per-tensor 4over6 runs on these SM100 weights
-        (``flashinfer.fused_moe.sm90``). FP4 on SM8x runs on packed weights passed as the block
-        scales, which hold the codes too, so
+        On SM90 NVFP4 x NVFP4 per-tensor 4over6 and MXFP4 x MXFP8 (W4A8, e4m3 wgmma) run on these
+        SM100 weights (``flashinfer.fused_moe.sm90``); the packed weights below raise there. FP4
+        on SM8x runs on packed weights passed as the block scales, which hold the codes too, so
         the weight tensors give only shapes. NVFP4's weights block scales are the packed weights of
         :func:`prepare_sm80_nvfp4_weights`; the input is BF16, quantized as it is routed, or NVFP4
         with ``input_sf``. Without the two activation global scales the activations stay BF16
@@ -1793,7 +1793,7 @@ def cutlass_fused_moe(
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
         the runner's combined tactic list; ``-1`` keeps the default tactic for that GEMM.
-        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject it.
+        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) and SM90's MXFP4 x MXFP8 path reject it.
 
     workspace_buffer : Optional[torch.Tensor]
         Pre-allocated scratch buffer reused across calls to eliminate per-call workspace
@@ -1817,7 +1817,8 @@ def cutlass_fused_moe(
         their own buffer. A buffer sized for the maximum token count is valid for all
         smaller counts on the same call.
 
-        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject a workspace buffer.
+        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) and SM90's MXFP4 x MXFP8 path reject a
+        workspace buffer.
 
     backend : str
         ``"cutlass"`` preserves the existing backend. ``"cake"`` selects the
@@ -2024,18 +2025,30 @@ def cutlass_fused_moe(
         )
 
     if major == 9:
-        # SM90 runs the SM100 tuples on the native weights (sm90.driver); MXFP4 is not yet.
-        if is_nvfp4:
-            from .sm90.driver import cutlass_fp4_sm90_moe
-
-            return [cutlass_fp4_sm90_moe(locals(), resolve_nvfp4_4over6(nvfp4_4over6))]
-        if (
-            input.dtype == torch.float8_e4m3fn
-            and not use_packed_weights
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver): NVFP4, and MXFP4 with
+        # MXFP8 activations (W4A8, SM90's e4m3 wgmma). uint8 MXFP4 weights (W4A16, Humming
+        # FP8 x MXFP4) stay on the CUTLASS SM90 kernels below.
+        mxfp4 = (
+            not use_packed_weights
+            and input.dtype == torch.float8_e4m3fn
             and fc1_expert_weights.dtype == torch.int64
-        ):
+        )
+        if is_nvfp4 or mxfp4:
+            from .w4a16_moe_sm80 import _reject_packed_on_sm90
+
+            _reject_packed_on_sm90(*(quant_scales or ()))
+            if is_nvfp4:
+                from .sm90.driver import cutlass_fp4_sm90_moe
+
+                recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+                return [cutlass_fp4_sm90_moe(locals(), recipe)]
+            if input.dtype == torch.float8_e4m3fn and use_mxfp8_act_scaling:
+                from .sm90.driver import cutlass_mxfp4_mxfp8_sm90_moe
+
+                return [cutlass_mxfp4_mxfp8_sm90_moe(locals())]
             raise NotImplementedError(
-                "cutlass_fused_moe MXFP4 is not implemented on SM90 yet."
+                "cutlass_fused_moe MXFP4 weights on SM90 take MXFP8 activations (e4m3 input "
+                "with input_sf and use_mxfp8_act_scaling)."
             )
     if major == 8:
         from .w4a16_moe_sm80 import _cutlass_fused_moe_sm80
@@ -2118,8 +2131,8 @@ def cutlass_fused_moe_workspace_size(
     Allocate the returned number of bytes once at model-load time (as a 1-D
     ``torch.uint8`` tensor) and pass the buffer as ``workspace_buffer=`` on
     every :func:`cutlass_fused_moe` call to eliminate the per-call
-    multi-GiB scratch allocation. The SM80 W4A16 kernels on SM8x take no
-    workspace buffer.
+    multi-GiB scratch allocation. The SM80 W4A16 kernels on SM8x and SM90's MXFP4 x MXFP8 path
+    take no workspace buffer.
 
     Parameters
     ----------

@@ -48,23 +48,19 @@ enum class AFmt : uint8_t {
   // cutlass_fused_moe; CuTe DSL MoE (its "MMA layout" SF is a view of these same bytes);
   // dense cutlass / cudnn / cute-dsl SM10x (`mm_fp4`, `mm_bf16_fp4` cute-dsl SM10x prep).
   kNvfp4Swz128x4 = 1,
-  // codes [N, K/2], E4M3 SF linear [N, K/16] (dense `mm_bf16_fp4` cudnn, blackwell-native).
+  // codes [N, K/2], E4M3 SF linear [N, K/16] (dense `mm_bf16_fp4` cudnn).
   kNvfp4LinearSf = 2,
-  // MXFP4 (E8M0 SF, 32 values) with the TRTLLM row permutation. Not a 4over6 layout (M6).
+  // MXFP4 (E8M0 SF, 32 values) with the TRTLLM row permutation. Not a 4over6 layout.
   kMxfp4TrtllmShuffled = 3,
-  // MXFP4 (E8M0 SF, 32 values) codes in row order, SF 128x4-swizzled (dense cudnn / cute-dsl /
-  // cutedsl_low_latency / b12x MXFP4).
+  // MXFP4 (E8M0 SF, 32 values) codes in row order, SF 128x4-swizzled (dense `mm_fp4` cudnn /
+  // cute-dsl MXFP4).
   kMxfp4Swz128x4 = 4,
-  // Dense cute-dsl SM12x prep (also blackwell-tiled): int32 codes (K/16, 2N) and
-  // S0E5M3 SF (K/16, N). See flashinfer/gemm/gemm_bf16_fp4_cute_dsl.py `_prepare_cute_dsl_sm12x`.
-  kDenseCuteSm12x = 5,
 };
 
-enum class SfKind : uint8_t { kE4M3 = 0, kUE8M0 = 1, kS0E5M3 = 2 };
+enum class SfKind : uint8_t { kE4M3 = 0, kUE8M0 = 1 };
 
 __host__ __device__ constexpr SfKind sf_kind(AFmt f) {
   return (f == AFmt::kMxfp4TrtllmShuffled || f == AFmt::kMxfp4Swz128x4) ? SfKind::kUE8M0
-         : f == AFmt::kDenseCuteSm12x                                   ? SfKind::kS0E5M3
                                                                         : SfKind::kE4M3;
 }
 
@@ -99,8 +95,10 @@ enum class XFmt : uint8_t {
   kF16 = 1,
   kNvfp4Linear = 2,    // codes [T, K/2], E4M3 SF linear [T, K/16]
   kNvfp4Swz128x4 = 3,  // codes [T, K/2], E4M3 SF 128x4-swizzled
-  kNvfp4Swz8x4 = 4,    // codes [T, K/2], E4M3 SF 8x4-swizzled
-  kMxfp4Swz128x4 = 5,  // codes [T, K/2], UE8M0 SF (32 values) 128x4-swizzled
+  kMxfp4Swz128x4 = 4,  // codes [T, K/2], UE8M0 SF (32 values) 128x4-swizzled
+  // MXFP8 (E4M3 values, UE8M0 SF per 32) for the raw MXFP4 weight path only (Cfg::kQ8): codes
+  // [T, K] bytes, UE8M0 SF 128x4-swizzled. Not a dequantized-value format.
+  kMxfp8Swz128x4 = 5,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -142,8 +140,8 @@ __host__ __device__ constexpr bool epi_gemm2(int epi) { return (epi >> 7) & 1; }
 // Runtime arguments.
 // ---------------------------------------------------------------------------------------------
 struct ASrc {
-  const uint8_t* codes;         // FP4 codes (int32-packed for kDenseCuteSm12x, same bytes)
-  const uint8_t* sf;            // scale bytes (E4M3 / UE8M0 / S0E5M3)
+  const uint8_t* codes;         // FP4 codes
+  const uint8_t* sf;            // scale bytes (E4M3 / UE8M0)
   int64_t codes_expert_stride;  // bytes; 0 for dense
   int64_t sf_expert_stride;     // bytes; 0 for dense. 128x4: pad128(rows_phys) * pad4(sf_cols)
   int rows;                     // logical rows M (gated: 2 * half_rows)
@@ -158,11 +156,26 @@ struct ASrc {
 };
 
 struct BSrc {
-  const void* x;  // BF16/FP16 activations: [tokens, k] (tiled == 0) or B tiles
+  const void* x;  // BF16/FP16 activations: [tokens, k] (tiled == 0), B tiles (tiled == 1),
+                  // NVFP4 packed codes [tokens, k / 2] (tiled == 2, on-the-fly MoE gather), or
+                  // flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k (tiled == 3)
   int tokens;     // expanded rows (MoE: tokens * top_k after routing) or dense M
   int k;
-  int64_t x_ld;   // elements between rows of x (tiled == 0)
-  uint8_t tiled;  // 1: x is written by prep / row_quant in expert order as SW128 tiles
+  int64_t x_ld;   // elements between rows of x (tiled == 0 or 3), or bytes between rows (tiled == 2)
+  uint8_t tiled;  // 0: row-major, 1: SW128 B tiles, 2: on-the-fly NVFP4 MoE gather (sa = x_sf),
+                  // 3: flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k
+  // Cfg::kQ8: log2 correction of the e4m3 embeddings, 6 (MXFP8 activations: weights are
+  // E2M1 * 2^-6) or 12 (MXFP4 activations: both operands are E2M1 * 2^-6).
+  uint8_t q8_c;
+  uint8_t x_sf_swz;   // tiled == 2: 0 = XFmt::kNvfp4Linear, 1 = XFmt::kNvfp4Swz128x4
+  int32_t x_sf_cols;  // tiled == 2: scale columns per row (>= k / 16)
+  // Cfg::kRaw: x holds raw FP16-embedded FP4 codes and sa the compact E4M3 scale tiles of prep
+  // (b_sa_byte layout), one (kN * 8)-byte block per (n-tile, K tile). Cfg::kQ8: x holds e4m3
+  // bytes (b_tile_byte8 layout) and sa the u16 scale + flag blocks of b_sa_byte8, (kN * 9) bytes
+  // per (n-tile, K tile). tiled == 2: NVFP4 activation block scales (x_sf). Null otherwise.
+  const uint8_t* sa;
+  const int32_t* permuted_src;  // tiled == 2 or 3: [tokens] expanded row -> token * top_k + slot
+  int32_t top_k;                // tiled == 2 or 3: top_k divisor for permuted_src -> token index
 };
 
 struct EpiArgs {
@@ -185,17 +198,28 @@ struct EpiArgs {
   // rows of lora_ld values by token * top_k + slot (lora_row[output row]), [up; gate] lora_half
   // apart, added to the activation's inputs; null = none. act_out: the activation (before the
   // quantization) as rows of act_out_ld values by output row; null = none.
-  const void* lora;
-  const int32_t* lora_row;
-  int64_t lora_ld;
-  int64_t lora_half;
-  void* act_out;
-  int64_t act_out_ld;
+  // Overlaid with GEMM2 fused-finalize reduction fields (out_tiled == 2) so EpiArgs stays 136 B.
+  union {
+    struct {
+      const void* lora;
+      const int32_t* lora_row;
+      int64_t lora_ld;
+      int64_t lora_half;
+      void* act_out;
+      int64_t act_out_ld;
+    };
+    struct {
+      const void* fin_weights;  // [tokens, top_k] routing weights (null = 1)
+      const int32_t* fin_perm;  // [rows] expanded row -> token * top_k + slot (permuted_src)
+      int32_t fin_top_k;
+      uint8_t fin_w_dtype;  // 0 fp32, 1 bf16, 2 fp16
+    };
+  };
   uint8_t act;            // flashinfer.tllm_enums.ActivationType value
   uint8_t fq;             // Fq (same as epi_fq(Cfg::kEpi); kept for runtime checks)
   uint8_t recipe;         // kRecipe* bits (same as epi_recipe(Cfg::kEpi))
   uint8_t out_f16;        // 1: FP16 output, 0: BF16 output
-  uint8_t out_tiled;      // 1: write GEMM2 input tiles (expert order, SW128); 0: row-major
+  uint8_t out_tiled;      // 1: GEMM2 input tiles (SW128); 0: row-major; 2: fused BF16x8 reduce
   uint8_t bias_f16;       // 1: FP16 bias, 0: BF16 bias
   uint8_t bias_trtllm;    // 1: TRT-LLM's FP32 bias on the weight's rows, accumulator units
   uint8_t fq_per_expert;  // 1: fq_global is [E_local] (TRT-LLM's per-expert scalars)
@@ -235,6 +259,40 @@ __host__ __device__ constexpr int64_t b_tile_byte(int t, int k_tiles, int kt, in
          (c % 8) * 2;
 }
 
+// B tile layout of the Q8 path (Cfg::kQ8): one stage is a K tile of 128 e4m3 bytes per row, kN *
+// 128 contiguous bytes, one wgmma K-major 128B-swizzle atom row per token r; k32 step s of the tile
+// is bytes [32 s, 32 s + 32) of the row (descriptor offset 32 s). Slot c of a step holds the K
+// index 8 q + 2 i + h of the step for c = 16 h + 4 q + i (the permutation the weight registers
+// use).
+__host__ __device__ constexpr int64_t b_tile_byte8(int t, int k_tiles, int kt, int n, int r,
+                                                   int c) {
+  return (int64_t(t) * k_tiles + kt) * n * 128 + r * 128 + (((c / 16) ^ (r % 8)) * 16) + (c % 16);
+}
+
+// Compact activation scale blocks of the Q8 path, (kN * 9) bytes per (n-tile t, K tile kt): four
+// k32 steps of kN u16 (the bf16 bit pattern e_a << 7 of 2^(e_a - 127)), then kN flag bytes (1: an
+// activation scale byte of the token's four steps is 0 or 255). The token-slot order of a step is
+// that of b_sa_byte: pos(r) = ((r >> 1) & 3) * (n / 4) + (r >> 3) * 2 + (r & 1).
+__host__ __device__ constexpr int b_sa_pos8(int n, int r) {
+  return ((r >> 1) & 3) * (n / 4) + (r >> 3) * 2 + (r & 1);
+}
+__host__ __device__ constexpr int64_t b_sa_byte8(int t, int k_tiles, int kt, int n, int r,
+                                                 int step) {
+  return (int64_t(t) * k_tiles + kt) * n * 9 + (step * n + b_sa_pos8(n, r)) * 2;
+}
+__host__ __device__ constexpr int64_t b_sa_flag8(int t, int k_tiles, int kt, int n, int r) {
+  return (int64_t(t) * k_tiles + kt) * n * 9 + n * 8 + b_sa_pos8(n, r);
+}
+
+// Compact activation scale tiles of the raw FP16 path, one block of n * 8 bytes per (n-tile t,
+// K tile kt): the E4M3 scale of token row r (column r of the wgmma tile), k16 step kb of the K
+// tile sits at kb * n + q * (n / 4) + i * 2 + j with r = 8 i + 2 q + j (q = lane % 4 of the
+// accumulator fragment). A thread of quad lane q reads its n / 4 bytes of step kb contiguously.
+__host__ __device__ constexpr int64_t b_sa_byte(int t, int k_tiles, int kt, int n, int r, int kb) {
+  return (int64_t(t) * k_tiles + kt) * n * 8 + kb * n + ((r >> 1) & 3) * (n / 4) + (r >> 3) * 2 +
+         (r & 1);
+}
+
 // GEMM1 of a MoE call whose GEMMs differ in n (Cfg::kCrossN): the epilogue writes GEMM2's B tiles,
 // n2 = 1 << n2_shift rows each, directly. Output row p of expert e is row off = p -
 // expert_offset[e] of the expert: row off % n2 of n2-tile expert_tile_base2[e] + off / n2.
@@ -251,7 +309,13 @@ struct GemmArgs {
   // Last, so that no other member and no later kernel parameter (the tensor maps) moves.
   CrossN cross;
 };
+// W4A16 modules carry EpiArgs::w4a16_c / w4a16_flags (24 bytes more), so their tensor maps start at
+// the next 64-byte boundary.
+#if defined(FP4_SM90_W4A16)
+static_assert(sizeof(GemmArgs) <= 384, "GemmArgs must keep the offset of the kernels' tensor maps");
+#else
 static_assert(sizeof(GemmArgs) <= 320, "GemmArgs must keep the offset of the kernels' tensor maps");
+#endif
 
 // Routing sort, tile list, activation quantization / dequantization (K1 prep.cuh).
 // Dense: topk_ids == null, top_k == 1, one expert.
@@ -274,7 +338,15 @@ struct PrepArgs {
   uint8_t per_token;      // 1: per-token global scale (written to tok_scale)
   uint8_t recipe;         // kRecipe* bits
   uint8_t f16;            // B element type FP16 (else BF16)
-  int n;                  // kN of the GEMMs (n-tile size)
+  // 1: an NVFP4 x is written as raw FP16-embedded codes (E2M1 * 2^-14, no scale applied) with its
+  // E4M3 scales in x_sa_tiles (b_sa_byte layout) instead of dequantized values (Cfg::kRaw).
+  uint8_t raw;
+  uint8_t* x_sa_tiles;
+  // 1 (MoE only): the routing schedule in expert_offset / permuted_src / tile_* is already built
+  // by an earlier call; build the B tiles from it and run no routing launch. x rows are then
+  // indexed by permuted_src as is (pass top_k 1, tokens = expanded rows).
+  uint8_t tiles_only;
+  int n;  // kN of the GEMMs (n-tile size)
   int max_tiles;
   uint8_t x_global_per_expert;  // 1: x_global per local expert (per tensor, MoE only)
   // outputs
@@ -301,6 +373,13 @@ struct PrepArgs {
   // Null: none (per token, row_quant writes those tiles whole).
   void* act_tiles;
   int act_k;
+  // 1: dequantize NVFP4 input once into flat [tokens, k] FP16/BF16 rows in x_tiles (L2-warm)
+  // for GEMM1's b_gather_moe (BSrc::tiled == 3).
+  uint8_t x_flat;
+  // Non-null: zero [tokens, k] BF16 output buffer (row stride zero_out_ld elements) inside
+  // prep_route_small or prep_tiles<kFp4Flat> for GEMM2 fused BF16x8 finalize reduction.
+  void* zero_out;
+  int64_t zero_out_ld;
 };
 
 // Token-wise quantization of the GEMM2 input after the GEMM1 epilogue (K3 row_quant.cuh).
@@ -331,7 +410,7 @@ struct RowQuantArgs {
   int fq_cols;
 };
 
-// Ordered top-k sum (D6): out[token] = sum_{slot = 0..top_k-1} w[token, slot] * y[row(token,
+// Ordered top-k sum: out[token] = sum_{slot = 0..top_k-1} w[token, slot] * y[row(token,
 // slot)].
 struct FinalizeArgs {
   const void* y;  // GEMM2 output [expanded rows, hidden]
@@ -353,9 +432,9 @@ struct FinalizeArgs {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Compile-time configuration. D7: CTA_M in {128, 256}, N in {8, ..., 256},
+// Compile-time configuration: CTA_M in {128, 256}, N in {8, ..., 256},
 // accumulators per consumer thread (CTA_M / 128) * N / 2 <= 128, STAGES >= 2.
-// APath selects the internal A path compared at the first build (D1): kN1 consumers fragment
+// APath selects the internal A path compared at the first build: kN1 consumers fragment
 // the native stage directly, kN2 the producer re-stages it into the 64-row x K128 block layout.
 // F16 is the wgmma operand type (FP16 instead of BF16); the output dtype is EpiArgs::out_f16.
 // Named barriers 1 and 2 are reserved for the epilogue of consumer warp groups 0 and 1.
@@ -364,8 +443,18 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 
 // CROSS_N_: GEMM1 writes GEMM2's B tiles of another n (CrossN); a separate instance, so that a
 // call whose GEMMs share n runs the kernels without it.
+// WIDE_: the weight scale row terms do not fit the 32-bit unit table (a_sf_wide); their own
+// instance again (WideCfg), chosen by the launch, so that no other kernel carries the wide decode.
+// RAW_: the raw-code path (NVFP4 weights x NVFP4 activations). The wgmma operands are the FP4 codes
+// embedded into FP16 as they are (E2M1 * 2^-14, no scale applied, F16_ true); every k16 step is an
+// independent partial P (scale-d 0) that the FP32 accumulators take as acc += P * sw * sa, with sw
+// the weight scale of the row and sa the activation scale of the token.
+// With MXFP4 weights (UE8M0 SF) RAW_ is the Q8 path (kQ8, F16_ false): MXFP8 or MXFP4 activations,
+// e4m3 wgmma m64nNk32 on codes embedded as they are (E2M1 * 2^-6, MXFP8 activation bytes
+// unchanged), every k32 step an independent partial P, acc += P * 2^(e_w + e_a + c - 254).
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
-          bool CROSS_N_ = false>
+          bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false, bool K256_ = false,
+          bool TWO_CTA_ = false>
 struct Cfg {
   static constexpr int kCtaM = CTA_M_;
   static constexpr int kN = N_;
@@ -375,23 +464,59 @@ struct Cfg {
   static constexpr int kEpi = EPI_;
   static constexpr APath kAPath = AP_;
   static constexpr bool kCrossN = CROSS_N_;
+  static constexpr bool kRaw = RAW_;
+  static constexpr bool kWide = WIDE_;
+  static constexpr bool kK256 = K256_;
+  // 2 CTAs per SM: the same warp-specialized kernel within half of the shared memory and of the
+  // register file (grid 2 * num_sms).
+  static constexpr bool kTwoCta = TWO_CTA_;
+  static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
 
-  static constexpr int kTileK = 128;  // 8 x k16 per stage
+  static constexpr int kTileK = kK256 ? 256 : 128;
   static constexpr int kConsumerWarpGroups = 2;
   static constexpr int kThreads = 128 * (1 + kConsumerWarpGroups);  // 384
+  static constexpr int kMinBlocks = kTwoCta ? 2 : 1;
+  // Dynamic shared memory of one CTA. 2 CTAs: 2 * (kSmemBudget + 1024 reserved) = 228 KiB.
+  static constexpr int kSmemBudget = kTwoCta ? (kSmemLimit + 1024) / 2 - 1024 : kSmemLimit;
   static constexpr int kM64PerWarpGroup = kCtaM / 128;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
-  static constexpr int kProducerRegs = 40;
-  static constexpr int kConsumerRegs = 232;
+  // Register split of the 168 x 384 launch allocation. Tiles with N <= 32 and at most 32
+  // accumulators (plus CTA_M == 512 with N <= 32, whose 8-entry ASfRows table needs >48 producer
+  // regs and whose single-buffered consumer fits in 200 regs) use 56 / 200; all others keep
+  // 40 / 232 unchanged (128x64 stays 40 / 232). 2 CTAs: 48 / 96 of the 80 x 384 launch allocation
+  // of one CTA. setmaxnreg.inc draws from the pool of its own CTA only and blocks until it fits.
+  static constexpr int kProducerRegs =
+      kTwoCta ? 48 : (kK256 ? 80 : ((kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 56 : 40));
+  static constexpr int kConsumerRegs =
+      kTwoCta ? 96 : ((kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 200 : 232);
 
-  static_assert(kCtaM == 128 || kCtaM == 256, "CTA_M must be 128 or 256");
-  static_assert(kN >= 8 && kN <= 256 && (kN & (kN - 1)) == 0,
-                "N must be a power of two in [8, 256]");
-  static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128 (D7)");
+  static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
+  static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0,
+                "N must be a multiple of 8 in [8, 256]");
+  static_assert(!kK256 || (!kTwoCta && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
+                           (kCtaM == 128 || kCtaM == 256) && kN <= 32),
+                "kK256 is kN1 FP16 small-N (CTA_M in {128, 256}, N <= 32)");
+  static_assert(!kTwoCta || (kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
+                             kCtaM == 256 && kN <= 24),
+                "kTwoCta is kN1 FP16 with CTA_M == 256 and N <= 24");
+  static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,
+                "kRaw, kQ8 and kCrossN require power-of-two N");
+  static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
   static_assert(kStages >= 2, "at least two stages");
-  static_assert(kProducerRegs * 128 + kConsumerRegs * 256 <= 65536, "register file");
+  static_assert(!kRaw || ((kQ8 ? !kF16 : kF16) && !kCrossN && kN >= 16 && kAccPerThread <= 64),
+                "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
+                "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
+                "again)");
+  static_assert(kTwoCta ? kProducerRegs * 128 + kConsumerRegs * 256 <= 80 * 384
+                        : (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
+                           kConsumerRegs >= 168),
+                "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
+
+template <class C>
+using WideCfg = Cfg<C::kCtaM, C::kN, C::kStages, C::kAFmt, C::kF16, C::kEpi, C::kAPath, C::kCrossN,
+                    C::kRaw, true, C::kK256, C::kTwoCta>;
 
 }  // namespace fp4_sm90
 }  // namespace flashinfer
