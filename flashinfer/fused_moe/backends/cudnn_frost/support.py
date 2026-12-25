@@ -4,8 +4,8 @@
 # Every dtype packages sources for these exact targets; no other architecture
 # runs them.
 SUPPORTED_ARCHS = ("sm_107a", "sm_120a")
-# SM8x runs the SM8x CUTLASS runners instead of these kernels.
-SM8X_ARCH_NUMBERS = (80, 86, 87, 89)
+# SM8x and SM90 run the CUTLASS runners instead of these kernels.
+SM8X_ARCH_NUMBERS = (80, 86, 87, 89, 90)
 SUPPORTED_ARCH_NUMBERS = (107, 120) + SM8X_ARCH_NUMBERS
 
 

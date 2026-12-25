@@ -78,10 +78,16 @@ constexpr int kActFixed = FP4_SM90_ACT;
 #else
 constexpr int kActFixed = -1;
 #endif
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
 constexpr bool kW4a16 = true;
 #else
 constexpr bool kW4a16 = false;
+#endif
+// W4A16's generic module: TRT-LLM's FP32 bias in output units, as the SM8x kernels add it.
+#if defined(FP4_SM90_W4A16_GENERIC)
+constexpr bool kBiasOut = true;
+#else
+constexpr bool kBiasOut = false;
 #endif
 
 // kRecipe* bits -> the quantizer's compile-time recipe (std::false_type: standard NVFP4).
@@ -238,12 +244,16 @@ __device__ __forceinline__ float act_gated(int act_rt, float g, float u, ActQ q)
       const float a = g > 0.f ? __powf(g, q.x / (sqrtf(g) + 1.f)) * s : g * s;
       return fminf(a, q.z) * fmaxf(fminf(u, q.z), -q.z);
     }
-    case int(Act::Situ):
+    case int(Act::Situ): {
       if (q.z != __int_as_float(0x7f800000)) {
         g = fminf(g, q.z);
         u = fmaxf(fminf(u, q.z), -q.z);
       }
-      return (tanh_sg(g * (1.f / q.x)) * sigm(g) * q.x) * (tanh_sg(u * (1.f / q.y)) * q.y);
+      // y inf (no linear scale): the linear branch is u
+      const float lin =
+          q.y == __int_as_float(0x7f800000) ? u : tanh_sg(u * (1.f / q.y)) * q.y;
+      return (tanh_sg(g * (1.f / q.x)) * sigm(g) * q.x) * lin;
+    }
     default:  // not a gated activation: the host rejects it
       return __int_as_float(0x7fffffff);
   }
@@ -275,7 +285,7 @@ __device__ __forceinline__ float act_plain(int act_rt, float g, ActQ q, bool pt)
   }
 }
 
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
 // W4A16 (BF16 activations x NVFP4 weights) epilogue arithmetic: the PTX operation order of the
 // split-kernel reference (tests/moe_ep/test_helpers/w4a16_reference.py, _activation_kernel), each
 // operation an explicit-rounding asm so that neither -use_fast_math's FTZ products nor FMA
@@ -593,6 +603,9 @@ struct Epilogue {
     // b_gather_fp4 (tiled == 2) emits fold7 B values (scaled by 2^-7), so fold 2^7 into acc_scale.
     const float acc_scale = (!kGemm2 && args.b.tiled == 2) ? (kAccScale * 128.f) : kAccScale;
     const float a = alpha * acc_scale;
+    // alpha1 [E, 2]: the linear (up) half's own alpha (host: gated, no per-token scales)
+    const float alpha_up = kGated && ep.alpha_up != nullptr ? ep.alpha_up[expert] : alpha;
+    const float a_up = alpha_up * acc_scale;
     const bool pt = ep.tok_scale != nullptr;
     const int act = ep.act;
     const epi::ActQ q = kGemm2 ? epi::ActQ{1.f, 0.f, 0.f}
@@ -620,7 +633,7 @@ struct Epilogue {
     // Bias of [mi][0] gate, [mi][1] up (gated) or [mi][half] for columns + 8 half (plain). BF16
     // or FP16 (ep.bias_f16): the logical rows, gated [up; gate] halves. TRT-LLM's
     // (ep.bias_trtllm): FP32 on the weight's rows (w3/w1 interleave, shuffle) in accumulator
-    // units, so x alpha.
+    // units, so x alpha (W4A16's generic module, epi::kBiasOut: output units).
     float bb[kM64][2];
 #pragma unroll
     for (int mi = 0; mi < kM64; ++mi)
@@ -631,7 +644,8 @@ struct Epilogue {
           bb[mi][h] = 0.f;
         } else if (ep.bias_trtllm) {
           const int q = kGated ? 2 * c + (h == 0 ? 1 : 0) : c;
-          bb[mi][h] = static_cast<const float*>(bias)[bias0 + trtllm_perm(q)] * alpha;
+          bb[mi][h] = static_cast<const float*>(bias)[bias0 + trtllm_perm(q)] *
+                      (epi::kBiasOut ? 1.f : kGated && h == 1 ? alpha_up : alpha);
         } else {
           const int64_t o = bias0 + (kGated && h == 0 ? int64_t(ncols) + c : int64_t(c));
           bb[mi][h] = ep.bias_f16
@@ -642,7 +656,7 @@ struct Epilogue {
 
     // TRT-LLM's MxE2m1 x BF16 SwiGLU as its kernels: always parameterized and clamped, alpha x,
     // beta y and limit z per expert (null: 1, 0, FLT_MAX), alpha log2(e) on the device, negated.
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
     float mx_c[4] = {0.f, 0.f, 0.f, 0.f};
     if constexpr (kMxW4 && kGated) {
       mx_c[0] = epi::w4::neg(epi::w4::mul(q.x, epi::w4::imm(epi::w4::kLog2e)));
@@ -651,24 +665,25 @@ struct Epilogue {
     }
 #endif
 
-    // Value before the activation (rs: alpha x s of the row, per token).
-    auto pre = [&](float v, float rs) {
-#if defined(FP4_SM90_W4A16)
+    // Value before the activation (rs: alpha x s of the row, per token; up: the linear half).
+    auto pre = [&](float v, float rs, bool up = false) {
+#if defined(FP4_SM90_W4A16_REF)
       // (acc x 2^fold) x alpha, two explicit mul.rn: the reference's result.mul_(alpha). The
       // fused finalize's GEMM2 (tok_scale: routing weights) takes acc x (alpha x weight) (rs).
       if constexpr (kAccScale != 1.f) v = epi::w4::mul(v, kAccScale);
-      return epi::w4::mul(v, pt ? rs : alpha);
+      return epi::w4::mul(v, pt ? rs : up ? alpha_up : alpha);
 #else
       if constexpr (kGemm2) {
         return pt ? epi::mul_ftz(v * acc_scale, rs) : v * a;
       } else {
         if (pt) return epi::round_x<T>(epi::mul_ftz(v * acc_scale, rs));
-        return kFqNvfp4 ? epi::round_x<T>(v * a) : v * a;
+        const float s = up ? a_up : a;
+        return kFqNvfp4 ? epi::round_x<T>(v * s) : v * s;
       }
 #endif
     };
     auto add_bias = [&](float x, float b) {
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
       if constexpr (!kMxW4) return x;  // the host rejects a bias on NVFP4 weights
       return bias != nullptr ? epi::w4::add(x, b) : x;
 #else
@@ -677,7 +692,7 @@ struct Epilogue {
     };
     // (n-tile row r, output column c)
     auto gated_value = [&](float gv, float uv, float rs, int mi, int r, int c) {
-      float g = add_bias(pre(gv, rs), bb[mi][0]), u = add_bias(pre(uv, rs), bb[mi][1]);
+      float g = add_bias(pre(gv, rs), bb[mi][0]), u = add_bias(pre(uv, rs, true), bb[mi][1]);
       // The [up; gate] row of the output row's (token, slot), in output units as the
       // reference and the SM8x path add it.
       if (lora != nullptr) {
@@ -685,7 +700,7 @@ struct Epilogue {
         u += epi::to_f<__nv_bfloat16>(d[0]);
         g += epi::to_f<__nv_bfloat16>(d[ep.lora_half]);
       }
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
       if constexpr (kMxW4)
         return epi::w4::act_gated<epi::kActFixed>(g, u, mx_c, kW4a16SwigluParams);
       return epi::w4::act_gated<epi::kActFixed>(g, u, ep.w4a16_c, ep.w4a16_flags);
@@ -696,7 +711,7 @@ struct Epilogue {
     auto plain_value = [&](float v, float rs, int mi, int h) {
       const float x = add_bias(pre(v, rs), bb[mi][h]);
       if constexpr (kGemm2) return x;
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
       return epi::w4::act_plain<epi::kActFixed>(x);
 #else
       return epi::act_plain<epi::kActFixed>(act, x, q, pt);
@@ -830,7 +845,7 @@ struct Epilogue {
         for (int h = 0; h < 2; ++h) {
           const int r = 8 * j + lc + h;
           const bool pv = n0 + r < p_end;
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
           const float rs = pt && pv ? epi::w4::mul(alpha, ep.tok_scale[n0 + r]) : 0.f;
 #else
           const float rs = pt && pv ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;

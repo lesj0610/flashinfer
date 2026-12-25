@@ -130,7 +130,7 @@ def test_cutlass_bf16_config_architectures_and_registration():
     assert CutlassNvfp4Config.supported(90)
     assert not CutlassW4A16Config.supported(100)
     assert not CutlassFp8BlockConfig.supported(100)
-    assert not CutlassMxfp8Config.supported(90)
+    assert CutlassMxfp8Config.supported(90)
     assert not CutlassMxfp8Config.supported(110)
     assert not CutlassW4A8Config.supported(100)
     assert not CutlassHummingConfig.supported(100)
@@ -2901,7 +2901,7 @@ def _is_cutlass_mxfp8_runtime_supported() -> bool:
         return is_sm100a_supported(device)
     if arch == 107:
         return is_sm100f_supported(device)
-    return arch in (80, 86, 87, 89)
+    return arch in (80, 86, 87, 89, 90)
 
 
 cutlass_mxfp8_mxfp4_required = pytest.mark.skipif(

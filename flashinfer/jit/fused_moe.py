@@ -364,6 +364,8 @@ def gen_fp4_moe_sm90_module(
     act: Optional[int] = None,
     *,
     w4a16: bool = False,
+    generic: bool = False,
+    fp16: bool = False,
     raw: bool = False,
     q8: bool = False,
     f32_out: bool = False,
@@ -375,11 +377,14 @@ def gen_fp4_moe_sm90_module(
     (``csrc/fp4_moe_sm90.cu``), sm_90a only. A module per NVFP4 ``recipe`` (an
     ``NVFP44Over6Config`` or None), ``exact`` (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH),
     ``act`` (an ``ActivationType``). The NVFP4 x NVFP4 module always runs the FP16 wgmma
-    (FP4 codes scaled to FP16 exactly, name suffix ``_f16``); only ``w4a16`` is BF16.
+    (FP4 codes scaled to FP16 exactly, name suffix ``_f16``); ``w4a16`` is BF16 but for ``fp16``.
     ``w4a16`` builds the BF16-activation x NVFP4-weight module (``fp4_moe_sm90_run_w4a16``
     instead of ``fp4_moe_sm90_run``; BF16 wgmma operands; SwiGLU, SiTU, GeGLU-tanh and ReLU2,
     no recipe or exact variant, not ahead of time); its SwiGLU module also takes TRT-LLM's MXFP4
-    weights.
+    weights. ``generic`` (with ``w4a16``) builds the CUTLASS / TRT-LLM W4A16 module instead
+    (``fp4_sm90::FP4_SM90_W4A16_GENERIC``): every activation with the NVFP4 x NVFP4 module's
+    epilogue, per-expert parameters and finalize, BF16 activations and rows or with ``fp16``
+    FP16 ones (name ``_w4a16g``, ``_f16``).
     ``raw`` builds the raw-code module (``fp4_moe_sm90_run_raw_g1`` / ``_g2``, FP16 wgmma
     operands, no recipe, exact or w4a16 variant, not ahead of time): two independent routed
     GEMMs of pre-quantized NVFP4 activations whose FP4 codes enter the tensor core as they are
@@ -412,6 +417,8 @@ def gen_fp4_moe_sm90_module(
         raise ValueError(
             "the SM90 MXFP8-weight MoE module is a q8 module (w_e5m2: fp8w)"
         )
+    if (generic and not w4a16) or (fp16 and not generic):
+        raise ValueError("generic is a W4A16 module's option, fp16 a generic one's")
     if raw:
         if recipe is not None or exact or w4a16:
             raise ValueError(
@@ -425,6 +432,11 @@ def gen_fp4_moe_sm90_module(
         name += "_e5" if e5m2 else ""
         name += "_fp8w" if fp8w else ""
         name += "_we5" if w_e5m2 else ""
+    elif generic:
+        if recipe is not None or exact:
+            raise ValueError("the SM90 W4A16 module takes no recipe or exact variant")
+        f16 = fp16  # the activations' own wgmma
+        name = f"fp4_moe_sm90_w4a16g_act{int(act_type)}" + ("_f16" if f16 else "")
     elif w4a16:
         w4a16_acts = (
             ActivationType.Swiglu,
@@ -445,7 +457,7 @@ def gen_fp4_moe_sm90_module(
         name = f"fp4_moe_sm90_{nvfp4_4over6_cache_key(recipe)}_act{int(act_type)}"
         name += ("_exact" if exact else "") + "_f16"
     # trtllm_fp4_block_scale_moe's MxE2m1 x BF16 (TRT-LLM MXFP4 weights) runs SwiGLU only
-    mxfp4 = w4a16 and act_type == ActivationType.Swiglu
+    mxfp4 = w4a16 and not generic and act_type == ActivationType.Swiglu
     defines = [
         "ENABLE_BF16",
         "ENABLE_FP8",
@@ -460,6 +472,8 @@ def gen_fp4_moe_sm90_module(
     ]
     if w4a16:
         defines.append("FP4_SM90_W4A16=1")
+    if generic:
+        defines.append("FP4_SM90_W4A16_GENERIC")
     if mxfp4:
         defines.append("FP4_SM90_MXFP4=1")
     if raw:

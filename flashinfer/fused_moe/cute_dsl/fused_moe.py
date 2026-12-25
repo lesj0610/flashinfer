@@ -2145,6 +2145,9 @@ class CuteDslMoEWrapper:
         if cuda and torch.cuda.get_device_capability(self.device)[0] == 9:
             from ..sm90.driver import SM90_FP4_TACTICS
 
+            # W4A8 and pre-FC2 routing take only the default on SM90
+            if self.quant_mode == "w4a8" or self.routing_weights_before_fc2:
+                return [-1]
             return list(SM90_FP4_TACTICS)
         if (
             cuda and torch.cuda.get_device_capability(self.device)[0] == 8

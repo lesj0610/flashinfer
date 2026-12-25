@@ -824,20 +824,41 @@ def _reject_packed_on_sm90(*tensors) -> None:
         )
 
 
-def _sm90_native_cute_dsl_scales(
-    w1_weight_sf, w2_weight_sf, hidden: int, intermediate_size: int, gated: bool
-) -> bool:
-    """``_sm90_native_weights`` for the CuTe DSL entry, whose SM100 scales may also be flat uint8
-    bytes ``[E, padded scale bytes]`` (``sm90/weights.py``): dtype alone does not tell them from
-    the packed weights. Those hold the codes with the scales, the per-expert bytes of
-    ``_w4a16_sm80_geometry``, always more than the scales alone."""
+def _reject_packed_sizes_on_sm90(
+    w1_scale, w2_scale, hidden: int, intermediate_size: int, gated: bool
+) -> None:
+    """``_reject_packed_on_sm90`` for the TRT-LLM and CuTe DSL entries, whose SM100 scales may
+    also be 2-D uint8 (MXFP4's E8M0 bytes, ``[E, padded scale bytes]``): dtype alone does not
+    tell them from the packed weights. Those hold the codes with the scales, the per-expert bytes
+    of ``_w4a16_sm80_geometry``, always more than the scales alone."""
     sizes = (
         _w4a16_sm80_geometry(intermediate_size * (2 if gated else 1), hidden, gated)[3],
         _w4a16_sm80_geometry(hidden, intermediate_size, False)[3],
     )
-    return not any(
-        sf.dim() == 2 and sf.dtype == torch.uint8 and sf.shape[1] == size
-        for sf, size in zip((w1_weight_sf, w2_weight_sf), sizes, strict=True)
+    scales = (w1_scale, w2_scale)
+    if any(
+        isinstance(sf, torch.Tensor) and sf.dim() == 2 and sf.shape[1] == size
+        for sf, size in zip(scales, sizes, strict=True)
+    ):
+        _reject_packed_on_sm90(*scales)
+
+
+def _reject_packed_trtllm_on_sm90(a) -> None:
+    """``_reject_packed_sizes_on_sm90`` on the TRT-LLM arguments ``a``; with valid sizes the
+    packed weights are sized by those, as ``_trtllm_fp4_sm80_moe`` reads them."""
+    x = a["hidden_states"]
+    hidden = a.get("valid_hidden_size")
+    if hidden is None:  # NVFP4 codes hold two values a byte
+        hidden = x.shape[1] * (2 if x.dtype == torch.uint8 else 1)
+    inter = a.get("valid_intermediate_size")
+    if inter is None:
+        inter = a["intermediate_size"]
+    _reject_packed_sizes_on_sm90(
+        a["gemm1_weights_scale"],
+        a["gemm2_weights_scale"],
+        hidden,
+        inter,
+        ActivationType(a["activation_type"]).is_gated,
     )
 
 
@@ -1054,7 +1075,7 @@ def _trtllm_fp4_block_scale_sm80(a):
     # weights of prepare_sm80_* are rejected there.
     sm90 = get_compute_capability(hidden_states.device)[0] == 9
     if sm90:
-        _reject_packed_on_sm90(a["gemm1_weights_scale"], a["gemm2_weights_scale"])
+        _reject_packed_trtllm_on_sm90(a)
     # The SM80 kernels look each slot's expert up as they route, unless the ids are replayed,
     # local to an EP rank (fewer local experts than routed) or returned unfinalized.
     gather = (
@@ -1107,7 +1128,7 @@ def _trtllm_fp4_block_scale_routed_sm80(a):
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
     if get_compute_capability(hidden_states.device)[0] == 9:
         # SM90 runs the SM100 tuples on the native weights (sm90.driver).
-        _reject_packed_on_sm90(a["gemm1_weights_scale"], a["gemm2_weights_scale"])
+        _reject_packed_trtllm_on_sm90(a)
         from .sm90.driver import trtllm_fp4_sm90_moe
 
         return trtllm_fp4_sm90_moe(a, ids, weights)
@@ -1173,10 +1194,14 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
     w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
     sm90 = get_compute_capability(x.device)[0] == 9
-    if sm90 and not _sm90_native_cute_dsl_scales(
-        w1_weight_sf, w2_weight_sf, w2_weight.shape[1], w2_weight.shape[2] * 2, gated
-    ):
-        _reject_packed_on_sm90(w1_weight_sf, w2_weight_sf)
+    if sm90:
+        _reject_packed_sizes_on_sm90(
+            w1_weight_sf,
+            w2_weight_sf,
+            w2_weight.shape[1],
+            w2_weight.shape[2] * 2,
+            gated,
+        )
     if sm90:  # SM90's W4A16 has SM100's ClampedRelu2 rejection, at SM100's place
         _check_clamped_relu2_supported(activation, quant_mode, x.device)
     validate_pre_fc2_routing(

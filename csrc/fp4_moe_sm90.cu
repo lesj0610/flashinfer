@@ -35,12 +35,14 @@
     !defined(FP4_SM90_F16)
 #error "fp4_moe_sm90.cu is built by gen_fp4_moe_sm90_module (module defines missing)"
 #endif
-#if defined(FP4_SM90_W4A16) && \
-    (FP4_SM90_RECIPE != 0 || FP4_SM90_F16 != 0 || FLASHINFER_FP4_SM90_EXACT != 0)
-#error "a W4A16 module is the plain BF16 module (no recipe, FP16 or exact variant)"
+#if defined(FP4_SM90_W4A16) && (FP4_SM90_RECIPE != 0 || FLASHINFER_FP4_SM90_EXACT != 0)
+#error "a W4A16 module has no recipe or exact variant"
 #endif
-#if defined(FP4_SM90_MXFP4) && !defined(FP4_SM90_W4A16)
-#error "FP4_SM90_MXFP4 (TRT-LLM MXFP4 weights) is a W4A16 module's"
+#if defined(FP4_SM90_W4A16_REF) && FP4_SM90_F16 != 0
+#error "the reference W4A16 module is the BF16 one"
+#endif
+#if defined(FP4_SM90_MXFP4) && !defined(FP4_SM90_W4A16_REF)
+#error "FP4_SM90_MXFP4 (TRT-LLM MXFP4 weights) is a reference W4A16 module's"
 #endif
 #if defined(FP4_SM90_Q8) && !defined(FP4_SM90_RAW)
 #error "FP4_SM90_Q8 (MXFP4 weights on the e4m3 wgmma) is a raw-code module"
@@ -69,9 +71,14 @@ constexpr int kModuleAct = FP4_SM90_ACT;
 constexpr bool kModuleGated = FP4_SM90_GATED != 0;
 constexpr bool kModuleF16 = FP4_SM90_F16 != 0;
 #if defined(FP4_SM90_W4A16)
-constexpr bool kModuleW4a16 = true;  // BF16 activations x NVFP4 weights (fp4_moe_sm90_run_w4a16)
+constexpr bool kModuleW4a16 = true;  // 16-bit activations x NVFP4 weights (run_w4a16)
 #else
 constexpr bool kModuleW4a16 = false;
+#endif
+#if defined(FP4_SM90_W4A16_REF)
+constexpr bool kModuleW4a16Ref = true;
+#else
+constexpr bool kModuleW4a16Ref = false;
 #endif
 #if defined(FP4_SM90_MXFP4)
 // W4A16 also takes TRT-LLM's MXFP4 weights (trtllm_fp4_block_scale_moe's MxE2m1 x BF16)
@@ -141,7 +148,7 @@ struct VariantOf {
   static constexpr bool kMx = V == kG1TokenMxTrtllm || V == kG2MxTrtllm;
   static constexpr bool kQ8 = V >= kG1Q8Trtllm;  // the Q8 module's variants
   static constexpr AFmt kA =
-      kQ8 ? (kModuleFp8W                              ? AFmt::kMxfp8Swz128x4
+      kQ8 ? (kModuleFp8W ? (V == kG1Q8Trtllm ? AFmt::kMxfp8TrtllmShuffled : AFmt::kMxfp8Swz128x4)
              : (V == kG1Q8Trtllm || V == kG2Q8Trtllm) ? AFmt::kMxfp4TrtllmShuffled
                                                       : AFmt::kMxfp4Swz128x4)
           : (kMx ? AFmt::kMxfp4TrtllmShuffled
@@ -158,7 +165,7 @@ struct VariantOf {
   // The Q8 module runs the Q8 variants only, the NVFP4 raw module its four.
   static constexpr bool kBuilt =
       !(V == kG1TensorTrtllm && kModuleRecipe != 0) && (!kMx || kModuleMxfp4) &&
-      (kModuleQ8 ? (kQ8 && (!kModuleFp8W || V == kG1Q8Swz))
+      (kModuleQ8 ? (kQ8 && (!kModuleFp8W || V == kG1Q8Swz || V == kG1Q8Trtllm))
                  : (!kQ8 && (!kModuleRaw || V == kG1TokenTrtllm || V == kG1TokenSwz ||
                              V == kG2Trtllm || V == kG2Swz)));
   static constexpr int kEpi =
@@ -480,7 +487,9 @@ void stages_of(int variant, APath ap, int* out) {
 int gemm1_variant(bool per_token, AFmt w1_fmt) {
   if (kModuleQ8) {  // token-wise rows only
     if (!per_token) return -1;
-    return w1_fmt == AFmt::kMxfp4TrtllmShuffled ? kG1Q8Trtllm : kG1Q8Swz;
+    return w1_fmt == AFmt::kMxfp4TrtllmShuffled || w1_fmt == AFmt::kMxfp8TrtllmShuffled
+               ? kG1Q8Trtllm
+               : kG1Q8Swz;
   }
   if (w1_fmt == AFmt::kMxfp4TrtllmShuffled) return per_token ? kG1TokenMxTrtllm : -1;
   if (w1_fmt == AFmt::kNvfp4TrtllmShuffled) return per_token ? kG1TokenTrtllm : kG1TensorTrtllm;
@@ -555,8 +564,8 @@ ASrc weight_of(TensorView codes, TensorView sf, const Array<int64_t>& geom, cons
   a.sf_expert_stride = geom[9];
   a.num_experts = static_cast<int>(geom[10]);
   if (kModuleFp8W) {
-    TVM_FFI_ICHECK(a.fmt == AFmt::kMxfp8Swz128x4)
-        << name << ": the SM90 raw MXFP8-weight GEMM takes 128x4 MXFP8 weights";
+    TVM_FFI_ICHECK(a.fmt == AFmt::kMxfp8Swz128x4 || a.fmt == AFmt::kMxfp8TrtllmShuffled)
+        << name << ": the SM90 raw MXFP8-weight GEMM takes TRTLLM-shuffled or 128x4 MXFP8 weights";
     return a;
   }
   if (kModuleQ8) {
@@ -567,7 +576,7 @@ ASrc weight_of(TensorView codes, TensorView sf, const Array<int64_t>& geom, cons
   TVM_FFI_ICHECK(a.fmt == AFmt::kNvfp4TrtllmShuffled || a.fmt == AFmt::kNvfp4Swz128x4 ||
                  (kModuleMxfp4 && a.fmt == AFmt::kMxfp4TrtllmShuffled))
       << name << ": the SM90 FP4 MoE takes NVFP4 TRTLLM-shuffled or 128x4 weights"
-      << (kModuleW4a16 ? " (the W4A16 SwiGLU module also TRTLLM-shuffled MXFP4)" : "");
+      << (kModuleW4a16Ref ? " (the W4A16 SwiGLU module also TRTLLM-shuffled MXFP4)" : "");
   return a;
 }
 
@@ -703,7 +712,10 @@ void fp4_moe_sm90_run(
     TensorView w1_codes, TensorView w1_sf, Array<int64_t> w1_geom, TensorView w2_codes,
     TensorView w2_sf, Array<int64_t> w2_geom,
     // epilogues (alpha null: 1, TRT-LLM's MXFP4 x BF16 only, whose kernels apply no scale)
-    Optional<TensorView> alpha1, Optional<TensorView> alpha2, Optional<TensorView> act_x,
+    Optional<TensorView> alpha1, Optional<TensorView> alpha2,
+    // gated GEMM1 with alpha1 [E, 2]: FP32 [num_local_experts] of the linear (up) half, alpha1
+    // the gate's
+    Optional<TensorView> alpha1_up, Optional<TensorView> act_x,
     Optional<TensorView> act_y, Optional<TensorView> act_z, int64_t act, bool per_token,
     Optional<TensorView> fq_global, Optional<TensorView> bias1, Optional<TensorView> bias2,
     // per token: FP32 [num_local_experts] factor of GEMM1's 16-bit rows (null = 1)
@@ -742,13 +754,15 @@ void fp4_moe_sm90_run(
   CHECK_CONTIGUOUS(x);
   CHECK_INPUT_AND_TYPE(topk_ids, dl_int32);
   CHECK_DIM(2, topk_ids);
-  for (const Optional<TensorView>* p : {&alpha1, &alpha2}) {
+  for (const Optional<TensorView>* p : {&alpha1, &alpha2, &alpha1_up}) {
     if (!p->has_value()) continue;
     CHECK_INPUT_AND_TYPE(p->value(), dl_float32);
     CHECK_DEVICE(p->value(), x);
     TVM_FFI_ICHECK_EQ(p->value().numel(), num_local_experts)
         << "alpha1 and alpha2 must be [num_local_experts]";
   }
+  TVM_FFI_ICHECK(!alpha1_up.has_value() || (kModuleGated && !per_token && alpha1.has_value()))
+      << "alpha1 [E, 2] takes a gated activation without per-token scales";
   CHECK_INPUT_AND_TYPE(workspace, dl_uint8);
   CHECK_INPUT_AND_TYPE(src_permuted, dl_int32);
   CHECK_INPUT(y);
@@ -769,20 +783,32 @@ void fp4_moe_sm90_run(
       << "cta_m1 and cta_m2 must be 128, 256, or 512";
   TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
 #if defined(FP4_SM90_W4A16)
-  // W4A16: BF16 activations (no quantization, no token scales, no scale chain) x NVFP4 weights.
-  // GEMM1's BF16 rows are copied (row_copy) into GEMM2's B tiles; the epilogue arithmetic is the
-  // split-kernel reference's, with its constants in w4a16_c.
+  // W4A16: 16-bit activations (no quantization, no token scales, no scale chain) x NVFP4 weights.
+  // GEMM1's rows are copied (row_copy) into GEMM2's B tiles.
   TVM_FFI_ICHECK(per_token) << "W4A16 is token-wise (per_token must be true)";
-  TVM_FFI_ICHECK_EQ(quantize, 0) << "W4A16 takes BF16 activations as they are (quantize must be 0)";
-  TVM_FFI_ICHECK(x_fmt == int64_t(XFmt::kBf16) && x.dtype() == dl_bfloat16)
-      << "W4A16 takes a BF16 x (x_fmt BF16)";
-  TVM_FFI_ICHECK(y.dtype() == dl_bfloat16) << "W4A16 y must be BF16";
+  TVM_FFI_ICHECK_EQ(quantize, 0) << "W4A16 takes 16-bit activations as they are (quantize must be 0)";
+  TVM_FFI_ICHECK(x_fmt == int64_t(kModuleF16 ? XFmt::kF16 : XFmt::kBf16) &&
+                 x.dtype() == (kModuleF16 ? dl_float16 : dl_bfloat16))
+      << "this W4A16 module takes a " << (kModuleF16 ? "FP16" : "BF16") << " x";
+  TVM_FFI_ICHECK(y.dtype() == x.dtype()) << "W4A16 y must have x's dtype";
   TVM_FFI_ICHECK(!x_sf.has_value() && !x_global.has_value() && !token_scale.has_value())
       << "W4A16 takes no x_sf, x_global or token_scale";
   TVM_FFI_ICHECK(!out_scale1.has_value() && !fq_global.has_value())
       << "W4A16 takes no out_scale1 or fq_global";
   TVM_FFI_ICHECK(!fc2_codes.has_value() && !fc2_sf.has_value() && !fc2_tok.has_value())
       << "W4A16 takes no fc2_input_out";
+  TVM_FFI_ICHECK(loc_sm_count == 0) << "W4A16 takes no localized launch";
+  float w4a16_c[4] = {0.f, 0.f, 0.f, 0.f};
+  uint8_t w4a16_f = 0;
+#endif
+#if defined(FP4_SM90_W4A16) && !defined(FP4_SM90_W4A16_REF)
+  // The generic module's epilogue: biases, act_x / act_y / act_z and LoRA as the FP4 modules'
+  TVM_FFI_ICHECK(w4a16_flags == 0 && !w4a16_consts.has_value())
+      << "w4a16_flags / w4a16_consts are the reference module's";
+#endif
+#if defined(FP4_SM90_W4A16_REF)
+  // The reference module (cute_dsl): the split-kernel reference's epilogue arithmetic with its
+  // constants in w4a16_c.
 #if !defined(FP4_SM90_MXFP4)  // else after the weights' formats, below
   TVM_FFI_ICHECK(!bias1.has_value() && !bias2.has_value()) << "W4A16 takes no biases";
   TVM_FFI_ICHECK(!act_x.has_value() && !act_y.has_value() && !act_z.has_value())
@@ -790,9 +816,6 @@ void fp4_moe_sm90_run(
   TVM_FFI_ICHECK(!lora.has_value() && !act_out.has_value())
       << "W4A16 takes no gemm1_lora_delta / activation output";
 #endif
-  TVM_FFI_ICHECK(loc_sm_count == 0) << "W4A16 takes no localized launch";
-  float w4a16_c[4] = {0.f, 0.f, 0.f, 0.f};
-  uint8_t w4a16_f = 0;
   {
     constexpr bool kSwiglu = kModuleAct == int(epi::Act::Swiglu),
                    kSitu = kModuleAct == int(epi::Act::Situ);
@@ -939,7 +962,8 @@ void fp4_moe_sm90_run(
     TVM_FFI_ICHECK(kModuleGated) << "gemm1_lora_delta needs a gated activation";
     const TensorView d = lora.value(), o = act_out.value();
     CHECK_INPUT_AND_TYPE(d, dl_bfloat16);
-    CHECK_INPUT_AND_TYPE(o, kModuleF16 && !per_token ? dl_float16 : dl_bfloat16);
+    // GEMM1's output dtype: FP4 per-token rows are BF16 (row_quant reads them), W4A16's are x's
+    CHECK_INPUT_AND_TYPE(o, kModuleF16 && (!per_token || kModuleW4a16) ? dl_float16 : dl_bfloat16);
     for (const TensorView& t : {d, o}) {
       CHECK_DEVICE(t, x);
     }
@@ -1173,7 +1197,7 @@ void fp4_moe_sm90_run(
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
       (size_t(tokens) * size_t(hidden) * 2 <= size_t(2) * 1024 * 1024);
   const bool g2_fused_fin =
-      tokens <= 4 && !kModuleW4a16 && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
+      tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
       out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
       out.value().size(1) == hidden && (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&
       (out.value().stride(0) % 8) == 0 &&
@@ -1199,7 +1223,11 @@ void fp4_moe_sm90_run(
       zero_done_in_prep = true;
     }
   }
-  prep.tok_scale = nullptr;
+  // 16-bit activations quantized per token in prep: the scales are written to the caller's
+  // token_scale [tokens], which GEMM1's gather below reads by token
+  prep.per_token = static_cast<uint8_t>(per_token && quantize);
+  prep.tok_scale =
+      prep.per_token ? static_cast<float*>(token_scale.value().data_ptr()) : nullptr;
   prep.workspace = at(l.prep);
   if (n1 != n2) {
     prep.expert_tile_base2 = reinterpret_cast<int32_t*>(at(l.expert_tile_base2));
@@ -1311,6 +1339,7 @@ void fp4_moe_sm90_run(
     return t.has_value() ? t.value().data_ptr() : nullptr;
   };
   g1.epi.alpha = static_cast<const float*>(ptr(alpha1));
+  g1.epi.alpha_up = static_cast<const float*>(ptr(alpha1_up));
   g1.epi.tok_scale = tok1;
   g1.epi.act_x = static_cast<const float*>(ptr(act_x));
   g1.epi.act_y = static_cast<const float*>(ptr(act_y));
@@ -1340,7 +1369,7 @@ void fp4_moe_sm90_run(
 #endif
   g1.epi.fq = static_cast<uint8_t>(per_token ? Fq::kNone : Fq::kNvfp4);
   g1.epi.recipe = per_token ? 0 : kModuleRecipe;
-  g1.epi.out_f16 = per_token ? 0 : kModuleF16;
+  g1.epi.out_f16 = per_token && !kModuleW4a16 ? 0 : kModuleF16;
   g1.epi.out_tiled = per_token ? 0 : 1;
   g1.sched = sched;
   if (cross) {
@@ -1360,7 +1389,7 @@ void fp4_moe_sm90_run(
     rq.in_ld = rows1_ld;
     rq.rows = rows;
     rq.cols = inter;
-    rq.in_f16 = 0;
+    rq.in_f16 = kModuleW4a16 && kModuleF16;  // row_copy keeps GEMM1's row dtype
     rq.recipe = kModuleRecipe;
     rq.out_f16 = kModuleF16;
     rq.n = static_cast<int>(n2);
@@ -1509,6 +1538,30 @@ const float* raw_alpha(const TensorView& alpha, const TensorView& like, int64_t 
   return static_cast<const float*>(alpha.data_ptr());
 }
 
+// Optional per-expert activation parameter of the raw GEMM1, FP32 [num_local_experts].
+const float* raw_param(const Optional<TensorView>& p, const TensorView& like, int64_t experts,
+                       const char* name) {
+  return p.has_value() ? raw_alpha(p.value(), like, experts, name) : nullptr;
+}
+
+// Optional per-expert bias [num_local_experts, rows] on the weight's rows: BF16 / FP16 in output
+// units (cutlass_fused_moe's), FP32 TRT-LLM's (shuffled rows, accumulator units).
+void set_raw_bias(EpiArgs& epi, const Optional<TensorView>& bias, const TensorView& like,
+                  int64_t experts, int64_t rows) {
+  if (!bias.has_value()) return;
+  const TensorView& b = bias.value();
+  CHECK_CUDA(b);
+  CHECK_CONTIGUOUS(b);
+  CHECK_DEVICE(b, like);
+  TVM_FFI_ICHECK(b.dtype() == dl_float32 || b.dtype() == dl_bfloat16 || b.dtype() == dl_float16)
+      << "bias must be FP32, BF16 or FP16";
+  TVM_FFI_ICHECK(b.ndim() == 2 && b.size(0) == experts && b.size(1) == rows)
+      << "bias must be [" << experts << ", " << rows << "]";
+  epi.bias = b.data_ptr();
+  epi.bias_trtllm = b.dtype() == dl_float32;
+  epi.bias_f16 = b.dtype() == dl_float16;
+}
+
 Sched raw_sched(const PrepArgs& prep) {
   Sched s{};
   s.tile_expert = prep.tile_expert;
@@ -1557,7 +1610,10 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
                              Array<int64_t> w1_geom, TensorView alpha1, int64_t act,
                              TensorView workspace, TensorView src_permuted, TensorView rows_out,
                              int64_t cta_m, int64_t n, int64_t stages, int64_t a_path,
-                             bool lead_unrouted, Optional<TensorView> x_sf_row_off) {
+                             bool lead_unrouted, Optional<TensorView> x_sf_row_off,
+                             Optional<TensorView> act_x, Optional<TensorView> act_y,
+                             Optional<TensorView> act_z, Optional<TensorView> bias,
+                             Optional<TensorView> alpha1_up) {
   CHECK_CUDA(x);
   CHECK_CONTIGUOUS(x);
   CHECK_CUDA(x_sf);
@@ -1582,6 +1638,9 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   TVM_FFI_ICHECK_EQ(act, kModuleAct) << "activation " << act << " is not this module's";
   TVM_FFI_ICHECK(a_path == 0 || a_path == 1) << "a_path must be 0 (n1) or 1 (n2)";
   const float* const alpha = raw_alpha(alpha1, x, num_local_experts, "alpha1");
+  TVM_FFI_ICHECK(!alpha1_up.has_value() || kModuleGated)
+      << "alpha1 [E, 2] takes a gated activation";
+  const float* const alpha_up = raw_param(alpha1_up, x, num_local_experts, "alpha1_up");
   const int tokens = static_cast<int>(topk_ids.size(0));
   const int top_k = static_cast<int>(topk_ids.size(1));
   const int rows = tokens * top_k;
@@ -1671,12 +1730,17 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   // log2 of the e4m3 embeddings (see BSrc::q8_c)
   if (kModuleQ8) g1.b.q8_c = (mx8_x ? 0 : 6) + (kModuleFp8W ? 0 : 6);
   g1.epi.alpha = alpha;
+  g1.epi.alpha_up = alpha_up;
   g1.epi.out = rows_out.data_ptr();
   g1.epi.out_ld = rows_out.stride(0);
   g1.epi.act = static_cast<uint8_t>(act);
   g1.epi.fq = static_cast<uint8_t>(Fq::kNone);
   g1.epi.out_f16 = rows_out.dtype() == dl_float16;
   g1.epi.out_tiled = 0;
+  g1.epi.act_x = raw_param(act_x, x, num_local_experts, "act_x");
+  g1.epi.act_y = raw_param(act_y, x, num_local_experts, "act_y");
+  g1.epi.act_z = raw_param(act_z, x, num_local_experts, "act_z");
+  set_raw_bias(g1.epi, bias, x, num_local_experts, a1.rows);
   g1.sched = raw_sched(prep);
   TVM_FFI_ICHECK_GE(dispatch_gemm(v1, ap, false, g1, static_cast<int>(cta_m), static_cast<int>(n),
                                   num_sms, stream),
@@ -1696,7 +1760,7 @@ void fp4_moe_sm90_run_raw_g2(TensorView fc2_codes, TensorView fc2_sf, Optional<T
                              Array<int64_t> w2_geom, TensorView alpha2, TensorView workspace,
                              TensorView src_permuted, TensorView y, Optional<TensorView> out,
                              int64_t cta_m, int64_t n, int64_t stages, int64_t a_path,
-                             bool keep_unrouted, int64_t x_fmt) {
+                             bool keep_unrouted, int64_t x_fmt, Optional<TensorView> bias) {
 #if defined(FP4_SM90_OUT_F32) || defined(FP4_SM90_Q8_E5M2) || defined(FP4_SM90_Q8_FP8W)
   TVM_FFI_ICHECK(false)
       << "the FP32-output, e5m2-activation and MXFP8-weight modules run GEMM1 only";
@@ -1852,6 +1916,7 @@ void fp4_moe_sm90_run_raw_g2(TensorView fc2_codes, TensorView fc2_sf, Optional<T
   g2.epi.fq = static_cast<uint8_t>(Fq::kNone);
   g2.epi.out_f16 = y.dtype() == dl_float16;
   g2.epi.out_tiled = 0;
+  set_raw_bias(g2.epi, bias, fc2_codes, num_local_experts, a2.rows);
   g2.sched = raw_sched(route);
   TVM_FFI_ICHECK_GE(dispatch_gemm(v2, ap, false, g2, static_cast<int>(cta_m), static_cast<int>(n),
                                   num_sms, stream),

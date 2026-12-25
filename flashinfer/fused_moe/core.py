@@ -2026,8 +2026,8 @@ def cutlass_fused_moe(
 
     if major == 9:
         # SM90 runs the SM100 tuples on the native weights (sm90.driver): NVFP4, and MXFP4 with
-        # MXFP8 activations (W4A8, SM90's e4m3 wgmma). uint8 MXFP4 weights (W4A16, Humming
-        # FP8 x MXFP4) stay on the CUTLASS SM90 kernels below.
+        # MXFP8 or FP8 per tensor activations (SM90's e4m3 wgmma). uint8 MXFP4 weights
+        # (W4A16, Humming FP8 x MXFP4) stay on the CUTLASS SM90 kernels below.
         mxfp4 = (
             not use_packed_weights
             and input.dtype == torch.float8_e4m3fn
@@ -2042,13 +2042,15 @@ def cutlass_fused_moe(
 
                 recipe = resolve_nvfp4_4over6(nvfp4_4over6)
                 return [cutlass_fp4_sm90_moe(locals(), recipe)]
-            if input.dtype == torch.float8_e4m3fn and use_mxfp8_act_scaling:
-                from .sm90.driver import cutlass_mxfp4_mxfp8_sm90_moe
+            if input.dtype == torch.float8_e4m3fn and (
+                use_mxfp8_act_scaling or input_sf is None
+            ):
+                from .sm90.driver import cutlass_mxfp4_fp8_sm90_moe
 
-                return [cutlass_mxfp4_mxfp8_sm90_moe(locals())]
+                return [cutlass_mxfp4_fp8_sm90_moe(locals())]
             raise NotImplementedError(
                 "cutlass_fused_moe MXFP4 weights on SM90 take MXFP8 activations (e4m3 input "
-                "with input_sf and use_mxfp8_act_scaling)."
+                "with input_sf and use_mxfp8_act_scaling) or FP8 per tensor ones."
             )
     if major == 8:
         from .w4a16_moe_sm80 import _cutlass_fused_moe_sm80
@@ -7621,15 +7623,15 @@ def _trtllm_fp4_nvfp4_4over6_code(
     if nvfp4_4over6 is _UNSET:
         return NVFP4_4OVER6_CODE_FROM_ENV
     resolved = resolve_nvfp4_4over6(nvfp4_4over6)
-    # On SM8x the SM80 W4A16 kernels also quantize BF16 hidden states per token.
+    # SM8x and SM90 also quantize BF16 hidden states per token (on NVFP4 weights).
     quantized = hidden_states.dtype == torch.uint8 or (
         hidden_states.dtype == torch.bfloat16
-        and get_compute_capability(hidden_states.device)[0] == 8
+        and get_compute_capability(hidden_states.device)[0] in (8, 9)
     )
     if resolved is not None and (per_token_scale is None or not quantized):
         raise ValueError(
             "nvfp4_4over6 requires per_token_scale with NVFP4 (uint8) "
-            "hidden_states (on SM8x also BF16); no other path has a 4over6 "
+            "hidden_states (on SM8x and SM90 also BF16); no other path has a 4over6 "
             "requantization. Pass None to turn 4over6 off, or omit it to read the "
             "environment."
         )

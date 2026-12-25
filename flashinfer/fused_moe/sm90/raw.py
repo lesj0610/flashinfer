@@ -52,6 +52,7 @@ from .driver import _bytes, _device_fp32, _geometry, default_sm90_fp4_tactic
 from .spec import SM90_TACTIC, AFmt, Sm90WeightView, XFmt
 
 _MXFP4_WEIGHTS = (AFmt.MXFP4_TRTLLM_SHUFFLED, AFmt.MXFP4_SWZ128X4)
+_MXFP8_WEIGHTS = (AFmt.MXFP8_SWZ128X4, AFmt.MXFP8_TRTLLM_SHUFFLED)
 _Q8_X_FMTS = (XFmt.MXFP4_SWZ128X4, XFmt.MXFP8_SWZ128X4)
 _NVFP4_X_FMTS = (XFmt.NVFP4_LINEAR, XFmt.NVFP4_SWZ128X4)
 
@@ -83,7 +84,7 @@ def get_fp4_moe_sm90_raw_module(
 def _fp8_weight(w: Sm90WeightView) -> Tuple[bool, bool]:
     """``(fp8w, w_e5m2)`` of ``get_fp4_moe_sm90_raw_module``: MXFP8 weights (their codes the
     FP8 bytes), e5m2 ones by the codes' dtype."""
-    return AFmt(w.a_fmt) == AFmt.MXFP8_SWZ128X4, w.codes.dtype == torch.float8_e5m2
+    return AFmt(w.a_fmt) in _MXFP8_WEIGHTS, w.codes.dtype == torch.float8_e5m2
 
 
 def _is_q8(w1: Sm90WeightView, w2: Sm90WeightView) -> bool:
@@ -161,7 +162,7 @@ def _stage_tactics(
     flat = [
         int(v)
         for v in get_fp4_moe_sm90_raw_module(
-            act, q8, f32_out, e5m2, a_fmt == AFmt.MXFP8_SWZ128X4, w_e5m2
+            act, q8, f32_out, e5m2, a_fmt in _MXFP8_WEIGHTS, w_e5m2
         ).fp4_moe_sm90_tactics(True, a_fmt, a_fmt, a_path, stage)
     ]
     return tuple((flat[i], flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3))
@@ -446,6 +447,9 @@ def sm90_fp4_moe_raw_g1(
     tune_max_num_tokens: int = 8192,
     lead_unrouted: bool = False,
     x_sf_row_off: Optional[torch.Tensor] = None,
+    act_params: Tuple[Optional[torch.Tensor], ...] = (None, None, None),
+    bias: Optional[torch.Tensor] = None,
+    alpha_up: Optional[torch.Tensor] = None,
 ) -> None:
     """GEMM1 + activation of pre-quantized ``x`` into ``rows_out`` ([T * top_k, I] FP16/BF16 or
     FP32, expert-sorted expanded rows) and ``src_permuted`` (int32 [T * top_k]). NVFP4 weights take NVFP4
@@ -457,7 +461,11 @@ def sm90_fp4_moe_raw_g1(
     docstring); ``workspace`` None: allocated for the tactic. ``lead_unrouted``: the unrouted
     entries' rows come first, so with ``top_k`` 1, expert-sorted ids and only leading ones
     unrouted, row ``t`` of ``rows_out`` is token ``t``'s. ``x_sf_row_off`` (int32 [E], MXFP4
-    weights): token ``t`` of expert ``e`` reads scale row ``t + x_sf_row_off[e]`` of ``x_sf``."""
+    weights): token ``t`` of expert ``e`` reads scale row ``t + x_sf_row_off[e]`` of ``x_sf``.
+    ``act_params``: the activation's per-expert parameters, FP32 [num_local_experts] (None: its
+    default). ``bias``: per expert on ``w1``'s rows, BF16 / FP16 in output units or TRT-LLM's
+    FP32 on the shuffled rows in accumulator units. ``alpha_up`` (gated): the linear half's alpha,
+    ``alpha1`` then the gate's; FP32 [num_local_experts]."""
     fp8w, w_e5m2 = _fp8_weight(w1)
     q8 = fp8w or AFmt(w1.a_fmt) in _MXFP4_WEIGHTS
     x_fmts = (XFmt.MXFP8_SWZ128X4,) if fp8w else _Q8_X_FMTS if q8 else _NVFP4_X_FMTS
@@ -514,6 +522,9 @@ def sm90_fp4_moe_raw_g1(
         int(a_path),
         bool(lead_unrouted),
         x_sf_row_off,
+        *(None if p is None else _device_fp32(p, "act_params") for p in act_params),
+        bias,
+        None if alpha_up is None else _device_fp32(alpha_up, "alpha_up"),
     )
 
 
@@ -537,6 +548,7 @@ def sm90_fp4_moe_raw_g2(
     keep_unrouted: bool = False,
     x_fmt: XFmt = XFmt.NVFP4_LINEAR,
     tune_max_num_tokens: int = 8192,
+    bias: Optional[torch.Tensor] = None,
 ) -> None:
     """GEMM2 of GEMM2-input codes ``[T, top_k, I/2]`` + linear E4M3 scales ``[T, top_k, I/16]`` +
     optional FP32 row scales ``[T, top_k]`` (the ``fc2_input_out`` format) into ``y``
@@ -599,4 +611,5 @@ def sm90_fp4_moe_raw_g2(
         int(a_path),
         keep_unrouted,
         int(x_fmt),
+        bias,
     )

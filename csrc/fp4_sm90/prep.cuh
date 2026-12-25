@@ -21,7 +21,8 @@
 // (quantized here with the recipe, or given as FP4) the exact dequantized value code * E4M3 SF.
 // An MXFP4 input gives code * 2^(e-127) in BF16 (exact; inf past the BF16 range).
 // The global scale stays out of the tiles (the epilogue alpha holds it), the per-token scale goes
-// to tok_scale. Quantization calls the FI quantizer (cvt_warp_fp16_to_fp4) and gives the bits of
+// to tok_scale [tokens] (MoE: the same value written by each of a token's expanded rows; a token
+// without a routed row is not written). Quantization calls the FI quantizer (cvt_warp_fp16_to_fp4) and gives the bits of
 // fp4_quantize / nvfp4_quantize(per_token_activation=True) of the same recipe.
 //
 // x_global:
@@ -760,7 +761,7 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
         float pts;
         token_scales<Cfg4o6, kExact>(row_amax, a.x_global ? *a.x_global : tp.gs_inv_default, enc,
                                      pts);
-        if (threadIdx.x == 0) a.tok_scale[p] = pts;
+        if (threadIdx.x == 0) a.tok_scale[token] = pts;
       } else {
         enc = a.x_global ? a.x_global[a.x_global_per_expert ? e : 0] : 1.0f;
       }

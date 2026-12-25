@@ -203,21 +203,37 @@ def default_sm90_fp4_tactic(
 
 def _operand_key(w4a16) -> str:
     """The module's wgmma operand type in a tuned-config key: persisted entries of the earlier
-    boolean key (BF16 NVFP4 x NVFP4 modules) do not match."""
-    return "bf16" if w4a16 is not None else "f16"
+    boolean key (BF16 NVFP4 x NVFP4 modules) do not match. The generic W4A16 module's dtype is
+    in the key with the input's and output's."""
+    if w4a16 is None:
+        return "f16"
+    return "w4a16" if w4a16.generic else "bf16"
 
 
-def _lora_act_dtype(per_token: bool, w4a16) -> torch.dtype:
+def _lora_act_dtype(per_token: bool, variant) -> torch.dtype:
     """The gemm1_lora_delta activation output's dtype, as the module checks it (csrc
-    ``kModuleF16 && !per_token``): FP16 from the FP16 module's per-tensor run, BF16 otherwise."""
-    return torch.bfloat16 if per_token or w4a16 is not None else torch.float16
+    ``kModuleF16 && (!per_token || kModuleW4a16)``): FP16 from the FP16 module's per-tensor run
+    and the FP16 W4A16 module, BF16 otherwise. ``variant``: ``get_fp4_moe_sm90_module``'s
+    ``w4a16``."""
+    if variant:
+        return torch.float16 if variant == "f16" else torch.bfloat16
+    return torch.bfloat16 if per_token else torch.float16
 
 
 @functools.cache
 def get_fp4_moe_sm90_module(recipe=None, exact=False, act=None, *, w4a16=False):
-    # NVFP4 x NVFP4: FP4 codes scaled to FP16 exactly, the FP16 wgmma; W4A16: the BF16 wgmma.
-    # ``w4a16`` is keyword-only: the fourth positional argument used to be ``f16``.
-    return gen_fp4_moe_sm90_module(recipe, exact, act, w4a16=w4a16).build_and_load()
+    # NVFP4 x NVFP4: FP4 codes scaled to FP16 exactly, the FP16 wgmma. ``w4a16``: False, True
+    # (the split-kernel reference's BF16 module) or "bf16" / "f16" (the generic W4A16 module of
+    # that dtype). Keyword-only: the fourth positional argument used to be ``f16``.
+    generic = isinstance(w4a16, str)
+    return gen_fp4_moe_sm90_module(
+        recipe,
+        exact,
+        act,
+        w4a16=bool(w4a16),
+        generic=generic,
+        fp16=w4a16 == "f16",
+    ).build_and_load()
 
 
 @functools.cache
@@ -261,6 +277,7 @@ _ENTRY_ACTIVATIONS = {
         ActivationType.Swiglu,
         ActivationType.GegluTanh,
         ActivationType.Relu2,
+        ActivationType.ClampedRelu2,
     ),
 }
 _TRTLLM_PER_TOKEN_ACTIVATIONS = (
@@ -287,22 +304,32 @@ def sm90_fp4_moe_supports(
     activation_type: int,
     w4a16: bool = False,
     w4a8: bool = False,
+    nvfp4_weights: bool = False,
 ) -> bool:
     """Whether SM90 runs this NVFP4 x NVFP4 tuple of ``entry`` (``"trtllm"``, ``"cutlass"`` or
     ``"cute_dsl"``): per-tensor activation scales for CUTLASS, either for TRT-LLM and CuTe DSL,
     and an activation the entry runs on SM90. With ``w4a16`` the NVFP4 x BF16 tuple (no
-    activation scales) of CuTe DSL, or TRT-LLM's MxE2m1 x BF16 (its MXFP4 weights, SwiGLU).
-    With ``w4a8`` the MXFP4 x MXFP8 tuple of CUTLASS (``cutlass_mxfp4_mxfp8_sm90_moe``), at the
-    activations without parameters. The entry points reject the rest on SM90 with
-    ``NotImplementedError``."""
+    activation scales) of CuTe DSL, or TRT-LLM's: on its MXFP4 weights (MxE2m1 x BF16, SwiGLU)
+    or, with ``nvfp4_weights``, on NVFP4 ones (per tensor). With ``w4a8`` the MXFP4 x MXFP8 /
+    FP8 per tensor tuples of CUTLASS (``cutlass_mxfp4_fp8_sm90_moe``, at
+    ``SM90_FP4_ACTIVATIONS``), TRT-LLM (at its activations but SwigluStep, which as on SM100
+    takes NVFP4 only) or CuTe DSL (MXFP8 only, at its activations). The entry points reject the
+    rest on SM90 with ``NotImplementedError``."""
     if w4a8:
+        act = ActivationType(activation_type)
+        acts = SM90_FP4_ACTIVATIONS if entry == "cutlass" else _ENTRY_ACTIVATIONS[entry]
         return (
-            entry == "cutlass"
-            and not per_token
-            and ActivationType(activation_type) in _W4A8_ACTIVATIONS
+            not per_token
+            and act in acts
+            and (entry != "trtllm" or act != ActivationType.SwigluStep)
         )
     if w4a16:
         if entry == "trtllm":
+            if nvfp4_weights:
+                return (
+                    not per_token
+                    and ActivationType(activation_type) in _ENTRY_ACTIVATIONS[entry]
+                )
             return ActivationType(activation_type) == ActivationType.Swiglu
         return (
             entry == "cute_dsl"
@@ -456,8 +483,10 @@ W4A16_FLAG_FUSED_FINALIZE = 4
 
 @dataclass(frozen=True)
 class Sm90W4A16:
-    """The W4A16 mode (BF16 ``x`` x NVFP4 weights, no activation scales) of ``sm90_fp4_moe``:
-    GEMM1's activation parameters as four FP32 constants (SM100's, computed on the host in
+    """The W4A16 mode (16-bit ``x`` x NVFP4 weights, no activation scales) of ``sm90_fp4_moe``.
+    ``generic`` (CUTLASS and TRT-LLM): BF16 or FP16 ``x`` and output of one dtype, any
+    activation, parameters, biases and LoRA as the NVFP4 x NVFP4 run; no constants or flags.
+    Else (CuTe DSL, and TRT-LLM's MXFP4 weights) BF16 and GEMM1's activation parameters as four FP32 constants (SM100's, computed on the host in
     double) and their ``flags``. ``consts`` is None where the module reads none (default
     SwiGLU, GeGLU-tanh and ReLU2):
 
@@ -467,6 +496,7 @@ class Sm90W4A16:
 
     consts: Optional[Tuple[float, float, float, float]] = None
     flags: int = 0
+    generic: bool = False
 
 
 @functools.cache
@@ -523,7 +553,10 @@ class Sm90Fp4MoeRunner(TunableRunner):
             a_path,
         )
         self.per_token = epi1.fq == Fq.NONE
-        self.module_key = (recipe, exact, int(epi1.act), w4a16 is not None)
+        variant = w4a16 is not None
+        if variant and w4a16.generic:
+            variant = "f16" if epi2.out_dtype == torch.float16 else "bf16"
+        self.module_key = (recipe, exact, int(epi1.act), variant)
         self.key = (
             nvfp4_4over6_cache_key(recipe),
             exact,
@@ -758,7 +791,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             act_out = (torch.zeros if width > inter else torch.empty)(
                 tokens * top_k,
                 width,
-                dtype=_lora_act_dtype(self.per_token, self.w4a16),
+                dtype=_lora_act_dtype(self.per_token, key_w4a16),
                 device=x.device,
             )
         if self.w4a16 is None:
@@ -786,6 +819,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             _geometry(self.w2),
             self.epi1.alpha,
             self.epi2.alpha,
+            self.epi1.alpha_up,
             *self.epi1.act_params,
             int(self.epi1.act),
             self.per_token,
@@ -932,17 +966,18 @@ def sm90_fp4_moe(
         the scratch, ``src_permuted`` and ``y`` from offset 0 on 256 B boundaries, a tensor that
         does not fit allocated. Exclusive with ``workspace_buffer``.
     w4a16 : Optional[Sm90W4A16]
-        The W4A16 mode: BF16 ``x`` goes to GEMM1 as it is (no quantization, ``x_sf``,
-        ``token_scale``, ``x_global`` or biases), ``epi1`` is token-wise (``Fq.NONE``) without
-        ``fq_global`` or ``out_scale``, its activation one of ``_W4A16_ACTIVATIONS`` with the
-        parameters in ``w4a16`` (not ``epi1.act_params``), and GEMM2's input is not quantized.
+        The W4A16 mode: 16-bit ``x`` goes to GEMM1 as it is (no quantization, ``x_sf``,
+        ``token_scale`` or ``x_global``), ``epi1`` is token-wise (``Fq.NONE``) without
+        ``fq_global`` or ``out_scale``, and GEMM2's input is not quantized. ``generic``: BF16 or
+        FP16 ``x`` and output; else BF16, without biases, the activation one of
+        ``_W4A16_ACTIVATIONS`` with the parameters in ``w4a16`` (not ``epi1.act_params``).
 
     Returns
     -------
     List[torch.Tensor]
         See ``do_finalize``; with ``gemm1_lora_delta`` ``[out, src_permuted, activation]`` or
         ``[y, topk_weights, src_permuted, activation]``, the activation FP16 from the per-tensor
-        NVFP4 x NVFP4 run (the FP16 module) and BF16 otherwise.
+        NVFP4 x NVFP4 run (the FP16 module) and the FP16 W4A16 one, BF16 otherwise.
     """
     if workspace_buffer is not None and trtllm_workspace is not None:
         raise ValueError("SM90 FP4 MoE: one workspace buffer, not two.")
@@ -956,7 +991,8 @@ def sm90_fp4_moe(
     # scales (alphas None: 1, as its kernels read none)
     mx = w1.a_fmt == AFmt.MXFP4_TRTLLM_SHUFFLED
     if (
-        act not in SM90_FP4_ACTIVATIONS
+        act == ActivationType.InvalidType
+        or (act == ActivationType.ClampedRelu2 and epi1.act_params[2] is None)
         or epi1.fq not in (Fq.NONE, Fq.NVFP4)
         or epi2.fq != Fq.NONE
         or not epi2.gemm2
@@ -970,35 +1006,78 @@ def sm90_fp4_moe(
                 {w1.a_fmt, w2.a_fmt} - {AFmt.NVFP4_TRTLLM_SHUFFLED, AFmt.NVFP4_SWZ128X4}
             )
         )
-        or (mx and (w4a16 is None or act != ActivationType.Swiglu))
+        or (mx and (w4a16 is None or w4a16.generic or act != ActivationType.Swiglu))
         or w2.pair != Pair.NONE
     ):
         raise _not_on_sm90(
             f"activation {act.name}, epilogues {epi1.fq.name}/{epi2.fq.name} or weights "
             f"{w1.a_fmt.name}/{w2.a_fmt.name} (NVFP4, or TRT-LLM's MXFP4 in W4A16 SwiGLU)"
         )
-    if w4a16 is not None and (
-        act not in _W4A16_ACTIVATIONS
-        or not per_token
-        or x.dtype != torch.bfloat16
-        or x_sf is not None
-        or token_scale is not None
-        or x_global is not None
-        or localized is not None
-        or fc2_input_out is not None
-        or (mx and (w4a16.flags != 0 or w4a16.consts is not None))
+    generic = w4a16 is not None and w4a16.generic
+    if generic and (
+        not per_token
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or x.dtype != epi2.out_dtype
+        or w4a16.flags != 0
+        or w4a16.consts is not None
         or any(
             v is not None
-            for v in (epi1.fq_global, epi1.out_scale)
-            + (() if mx else (epi1.bias, epi2.bias, *epi1.act_params, gemm1_lora_delta))
+            for v in (
+                x_sf,
+                token_scale,
+                x_global,
+                localized,
+                fc2_input_out,
+                epi1.fq_global,
+                epi1.out_scale,
+            )
+        )
+    ):
+        raise _not_on_sm90(
+            f"W4A16 outside one BF16 or FP16 input and output dtype without activation "
+            f"scales and localization, with {act.name}"
+        )
+    if (
+        not generic
+        and w4a16 is not None
+        and (
+            act not in _W4A16_ACTIVATIONS
+            or not per_token
+            or x.dtype != torch.bfloat16
+            or x_sf is not None
+            or token_scale is not None
+            or x_global is not None
+            or localized is not None
+            or fc2_input_out is not None
+            or (mx and (w4a16.flags != 0 or w4a16.consts is not None))
+            or any(
+                v is not None
+                for v in (epi1.fq_global, epi1.out_scale)
+                + (
+                    ()
+                    if mx
+                    else (epi1.bias, epi2.bias, *epi1.act_params, gemm1_lora_delta)
+                )
+            )
         )
     ):
         raise _not_on_sm90(
             f"W4A16 outside BF16 activations without scales, biases and localization, with "
             f"{act.name}"
         )
-    if per_token and w4a16 is None and (token_scale is None or x.dtype != torch.uint8):
-        raise _not_on_sm90("the token-wise recipe without NVFP4 per-token activations")
+    if (
+        per_token
+        and w4a16 is None
+        and (
+            token_scale is None
+            # 16-bit x: prep writes token_scale, quantizing under the inverse global scale
+            or (x.dtype != torch.uint8 and (x_global is None or x_global.numel() != 1))
+        )
+    ):
+        raise _not_on_sm90(
+            "the token-wise recipe without per-token activation scales (16-bit input: and "
+            "one global scale)"
+        )
     if fc2_input_out is not None and not per_token:
         raise _not_on_sm90("fc2_input_out without the token-wise recipe")
     if gemm1_lora_delta is not None and not w1.gated:
@@ -1030,10 +1109,13 @@ def sm90_fp4_moe(
     os1 = epi1.out_scale
     if os1 is not None:
         os1 = os1.float().reshape(-1)[:num_local].contiguous()
+    up = epi1.alpha_up
+    if up is not None:
+        up = up.float().reshape(-1)[:num_local].contiguous()
     runner = Sm90Fp4MoeRunner(
         w1,
         w2,
-        replace(epi1, alpha=alpha[0], out_scale=os1),
+        replace(epi1, alpha=alpha[0], alpha_up=up, out_scale=os1),
         replace(epi2, alpha=alpha[1]),
         num_experts=routing.num_experts,
         local_expert_offset=routing.local_expert_offset,
@@ -1093,6 +1175,18 @@ def _per_expert(t: torch.Tensor, experts: int) -> torch.Tensor:
         )
     t = t.float().reshape(-1)
     return t.expand(experts) if t.numel() == 1 else t[:experts]
+
+
+def _split_alpha1(
+    t: torch.Tensor, experts: int, gated: bool
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """cutlass_fused_moe's alpha1 as (gate or only alpha, the linear half's or None): [E, 2] is
+    linear then gate, one per half of w1's rows, as on SM8x."""
+    if t.shape != (experts, 2):
+        return t, None
+    if not gated:
+        raise ValueError("alpha1 [E, 2] takes a gated activation.")
+    return t[:, 1], t[:, 0]
 
 
 def _check_per_expert_param(
@@ -1207,17 +1301,148 @@ class _CarveAllocator:
 # ---------------------------------------------------------------------------------------
 
 
+def _mxfp4_fp8_sm90_moe(
+    act: ActivationType,
+    x: torch.Tensor,
+    x_sf: Optional[torch.Tensor],
+    w1: Sm90WeightView,
+    w2: Sm90WeightView,
+    alpha1: torch.Tensor,
+    alpha2: torch.Tensor,
+    q2: Optional[torch.Tensor],
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    n_global: int,
+    offset: int,
+    *,
+    alpha_up: Optional[torch.Tensor] = None,
+    act_params: Tuple[Optional[torch.Tensor], ...],
+    biases: Tuple[Optional[torch.Tensor], Optional[torch.Tensor]],
+    out: Optional[torch.Tensor],
+    y_dtype: torch.dtype,
+    keep_unrouted: bool,
+    tune: int,
+    x_fmt: XFmt = XFmt.MXFP8_SWZ128X4,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """MXFP4 weights x e4m3 activations on SM90's e4m3 wgmma, ``x`` [tokens, K] MXFP8 with its
+    128x4-swizzled UE8M0 ``x_sf`` or, with ``x_sf`` None, FP8 per tensor; with ``x_fmt``
+    ``MXFP4_SWZ128X4`` MXFP4 codes [tokens, K / 2] uint8 with theirs, and GEMM1's output is
+    quantized to MXFP4 (``mxfp4_quantize``). Three launches: GEMM1 +
+    activation (``sm90_fp4_moe_raw_g1``), its 16-bit rows in flat (token, slot) order quantized
+    to GEMM2's input, GEMM2 and the ordered top-k sum (``sm90_fp4_moe_raw_g2``). GEMM2's input is
+    the SM90 build of ``mxfp8_quantize``'s CUDA kernel (the public function does not offer it
+    here; SM100 quantizes in its GEMM1 epilogue), with ``q2`` (FP32 per local expert) FP8 per
+    tensor instead: ``clamp(row * q2, -448, 448)`` under unit scales. Returns the expanded rows
+    (expert-sorted) and ``src_permuted``."""
+    from ...quantization.fp4_quantization import mxfp4_quantize
+    from ...quantization.fp8_quantization import get_mxfp8_quantization_sm100_module
+    from . import raw
+
+    tokens, top_k = ids.shape
+    gated = act.is_gated
+    inter = w1.rows // 2 if gated else w1.rows
+
+    def unit_sf(rows: int, k: int) -> torch.Tensor:
+        # UE8M0 127 is 2^0, in whatever order the 128x4 layout reads it
+        n = ((rows + 127) & -128) * ((k // 32 + 3) & -4)
+        return torch.full((n,), 127, dtype=torch.uint8, device=x.device)
+
+    src = torch.empty(tokens * top_k, dtype=torch.int32, device=x.device)
+    rows = torch.empty(tokens * top_k, inter, dtype=y_dtype, device=x.device)
+    raw.sm90_fp4_moe_raw_g1(
+        int(act),
+        x.view(torch.uint8),
+        unit_sf(tokens, w1.k) if x_sf is None else x_sf,
+        x_fmt,
+        ids,
+        n_global,
+        offset,
+        w1,
+        alpha1,
+        None,
+        src,
+        rows,
+        -1,
+        0,
+        tune,
+        act_params=act_params,
+        bias=biases[0],
+        alpha_up=alpha_up,
+    )
+    # expanded (expert-sorted) rows back to flat (token, slot) order; a flat row of no local
+    # expert (src -1) reads row 0 and is never read by GEMM2
+    flat = rows.index_select(0, src.clamp(min=0))
+    mx4 = x_fmt == XFmt.MXFP4_SWZ128X4
+    if mx4:
+        with torch.cuda.device(x.device):
+            codes, sf = mxfp4_quantize(flat, sfLayout=SfLayout.layout_128x4)
+    elif q2 is None:
+        codes, sf = get_mxfp8_quantization_sm100_module("90").mxfp8_quantize_sm100(
+            flat, SfLayout.layout_128x4, 32
+        )
+    else:
+        e = (ids - offset).reshape(-1).clamp(0, q2.numel() - 1)
+        codes = flat.float().mul_(q2.index_select(0, e)[:, None]).clamp_(-448.0, 448.0)
+        codes = codes.to(torch.float8_e4m3fn)
+        sf = unit_sf(tokens * top_k, inter)
+    y = torch.empty(tokens * top_k, w2.rows, dtype=y_dtype, device=x.device)
+    raw.sm90_fp4_moe_raw_g2(
+        int(ActivationType.Identity),
+        codes.view(torch.uint8).view(tokens, top_k, inter // 2 if mx4 else inter),
+        sf,
+        None,
+        ids,
+        weights,
+        n_global,
+        offset,
+        w2,
+        alpha2,
+        None,
+        src,
+        y,
+        out,
+        -1,
+        0,
+        keep_unrouted,
+        x_fmt,
+        tune,
+        bias=biases[1],
+    )
+    return y, src
+
+
 def trtllm_fp4_sm90_moe(
     a: Dict[str, Any], ids: torch.Tensor, weights: torch.Tensor
 ) -> List[torch.Tensor]:
     """``trtllm_fp4_block_scale_moe`` / ``_routed_moe`` (their arguments ``a``; ``tactic`` an SM90
     tactic or -1) on SM90 with the global expert ``ids`` and BF16 ``weights``: NVFP4 x NVFP4,
-    per token or per tensor, and MxE2m1 x BF16 (TRT-LLM's MXFP4 weights, SwiGLU)."""
+    per token or per tensor; on NVFP4 weights, as on SM8x, BF16 activations quantized in prep
+    under ``hidden_states_scale`` FP32 [1] (per token ``per_token_scale`` receives the scales)
+    or without it W4A16; and on MXFP4 weights (TRT-LLM's MxE2m1) BF16 (SwiGLU) or e4m3
+    activations, MXFP8 (``hidden_states_scale`` their linear UE8M0 bytes) or, as on SM8x, FP8
+    per tensor without it."""
     x, x_scale, pt = a["hidden_states"], a["hidden_states_scale"], a["per_token_scale"]
     act = ActivationType(a["activation_type"])
-    # BF16 activations: SM100 runs them on MxE2m1 weights only, whose kernels read neither
-    # hidden_states_scale nor the output scalars (accepted, not read)
-    w16 = x.dtype == torch.bfloat16
+    # BF16 activations. On MxE2m1 weights SM100's, whose kernels read neither
+    # hidden_states_scale nor the output scalars (accepted, not read); on NVFP4 weights SM8x's:
+    # NVFP4 x NVFP4 quantized in prep under hidden_states_scale, W4A16 without it
+    bf16, codes = x.dtype == torch.bfloat16, x.dtype == torch.uint8
+    w1_raw = a["gemm1_weights"]
+    e2m1_w = (
+        x.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and w1_raw.dtype == torch.uint8
+        and deduce_trtllm_gen_tensor_dtype(w1_raw, a["gemm1_weights_scale"])
+        == DtypeTrtllmGen.E2m1
+    )
+    nvfp4_w = bf16 and e2m1_w
+    # e4m3 activations on MXFP4 weights: SM100's MXFP8, or FP8 per tensor without scales
+    fp8 = x.dtype == torch.float8_e4m3fn and not e2m1_w
+    mx8 = fp8 and x_scale is not None
+    mx16, q16, nv16 = (
+        bf16 and not nvfp4_w,
+        nvfp4_w and x_scale is not None,
+        nvfp4_w and x_scale is None,
+    )
     s1, s_gate, s2 = (
         a[f"output{i}_scalar"] for i in ("1_scale", "1_scale_gate", "2_scale")
     )
@@ -1284,45 +1509,49 @@ def trtllm_fp4_sm90_moe(
         )
         if a.get(n) is not None and n not in params + ignored + biases + lora_ok
     ]
-    if w16:  # SM100's launcher checks, in its order
+    if mx16 or fp8:  # SM100's launcher checks, in its order
         if act == ActivationType.SwigluStep:
             raise RuntimeError("FP4 SwigluStep requires NVFP4 activations and weights.")
-        if a["gemm1_weights"].dtype == torch.uint8 and (
-            deduce_trtllm_gen_tensor_dtype(a["gemm1_weights"], a["gemm1_weights_scale"])
-            != DtypeTrtllmGen.MxE2m1
-        ):
-            raise RuntimeError(
-                "Only MxE2m1 weights are supported by block scale MoE with Bfloat16, E4m3 "
-                "or MxE4m3 activation"
-            )
         if pt is not None:
             raise RuntimeError(
                 "NvFP4 MoE: currently only support NvFP4 x NvFP4 when using per-token "
                 "scaling."
             )
     if (
-        (
-            not w16
-            and (
-                x.dtype != torch.uint8
-                or x_scale is None
-                or None in (s1, s_gate, s2)
-                or (s_gate.dim() > 1 and not a.get("_nfse"))  # SM100's check below
-            )
-        )
+        not (codes or bf16 or fp8)
+        or (codes and x_scale is None)
+        or (q16 and (x_scale.dtype, x_scale.numel()) != (torch.float32, 1))
+        # the alphas, and but W4A16 the GEMM2 input scale (SM100's dim check below)
+        or (not mx16 and None in ((s_gate, s2) if nv16 or mx8 else (s1, s_gate, s2)))
+        or (not mx16 and s_gate.dim() > 1 and not a.get("_nfse"))
         or not sm90_fp4_moe_supports(
-            "trtllm", per_token=pt is not None, activation_type=int(act), w4a16=w16
+            "trtllm",
+            per_token=pt is not None,
+            activation_type=int(act),
+            w4a16=mx16 or nv16,
+            w4a8=fp8,
+            nvfp4_weights=nv16,
         )
         or unsupported
-        or a["gemm1_weights"].dtype != torch.uint8
+        or w1_raw.dtype != torch.uint8
     ):
         raise _not_on_sm90(
-            "TRT-LLM FP4 MoE outside NVFP4 x NVFP4 and MxE2m1 x BF16 (SwiGLU) or with "
-            f"{act.name}{' per token' if pt is not None else ''} (set: {unsupported})"
+            "TRT-LLM FP4 MoE outside NVFP4 x NVFP4, NVFP4 x BF16, MxE2m1 x BF16 (SwiGLU) "
+            f"and MXFP4 x MXFP8 / FP8 per tensor, or with {act.name}"
+            f"{' per token' if pt is not None else ''} (set: {unsupported})"
+        )
+    if fp8 and (
+        a.get("gemm1_lora_delta") is not None
+        or a.get("workspace_buffer") is not None
+        or a.get("tactic", -1) not in (-1, None)
+    ):
+        raise _not_on_sm90(
+            "TRT-LLM MXFP4 x MXFP8 / FP8 per tensor with gemm1_lora_delta, "
+            "workspace_buffer or a tactic"
         )
     if "hidden_states_scale_layout" in a:  # SM100's: linear only
         resolve_moe_act_sf_layout(a["hidden_states_scale_layout"])
-    tokens, hidden = x.shape[0], x.shape[1] * (1 if w16 else 2)
+    tokens, hidden = x.shape[0], x.shape[1] * (2 if codes else 1)
     # SM100's checks, in its order: GEMM2's N (roundUp(valid hidden, 128) <= hidden), unfinalized
     # rows as wide as the hidden size, a finalized output exactly valid_hidden_size wide.
     from ..core import (
@@ -1355,9 +1584,17 @@ def trtllm_fp4_sm90_moe(
         pt.dtype != torch.float32 or pt.numel() != tokens or not pt.is_contiguous()
     ):
         raise ValueError("per_token_scale must be FP32 [num_tokens], contiguous.")
-    if not w16 and x_scale.numel() != tokens * (hidden // 16):
+    if codes and x_scale.numel() != tokens * (hidden // 16):
         raise _not_on_sm90(
             "hidden_states_scale other than linear [num_tokens, hidden / 16]"
+        )
+    if mx8 and (
+        x_scale.element_size() != 1
+        or x_scale.dtype == torch.bool
+        or x_scale.numel() != tokens * (hidden // 32)
+    ):
+        raise _not_on_sm90(
+            "hidden_states_scale other than linear [num_tokens, hidden / 32] bytes"
         )
     # SM100's experts: the local ones, then the fused shared (every token's last slots)
     nfse = a.get("_nfse") or 0
@@ -1455,7 +1692,7 @@ def trtllm_fp4_sm90_moe(
         rows=inter * (2 if gated else 1),
         k=hidden,
         gated=gated,
-        scale_kind="mxfp4" if w16 else "nvfp4",
+        scale_kind="mxfp4" if mx16 or fp8 else "nvfp4",
     )
     w2 = sm90_weight_view(
         "trtllm",
@@ -1464,7 +1701,7 @@ def trtllm_fp4_sm90_moe(
         rows=rh,
         k=inter,
         gated=False,
-        scale_kind="mxfp4" if w16 else "nvfp4",
+        scale_kind="mxfp4" if mx16 or fp8 else "nvfp4",
     )
     w1 = replace(w1, rows=ri * (2 if gated else 1), half_rows=ri if gated else 0, k=rh)
     w2 = replace(w2, k=ri)
@@ -1510,7 +1747,7 @@ def trtllm_fp4_sm90_moe(
         a["local_expert_offset"],
         experts,
     )
-    if w16:
+    if mx16:
         # MxE2m1 x BF16 as its kernels: no scales (alphas None: 1), the SwiGLU always
         # parameterized and clamped (gemm1_alpha / beta / clamp_limit per expert, None: 1, 0,
         # FLT_MAX), the biases in accumulator units, in the W4A16 SwiGLU module
@@ -1534,13 +1771,12 @@ def trtllm_fp4_sm90_moe(
     # As SM100: GEMM1 under the gate scalar, GEMM2 input under output1_scale_scalar (gated but
     # SiTU over the gate scalar, SiTU's inside the activation): GEMM1's NVFP4 output global
     # scale per tensor, per token the factor of GEMM1's BF16 rows, as SM100's FC1 output. The
-    # limits are in accumulator units.
+    # limits are in accumulator units; W4A16's (as SM8x's) all in output units.
     alpha1 = _per_expert(s_gate, experts)
-    fc2 = _per_expert(s1, experts)
-    fc2 = fc2 / alpha1 if gated and act != ActivationType.Situ else fc2
     alpha2 = _per_expert(s2, experts)
+    unit = 1.0 if nv16 else alpha1
     limit = a.get("gemm1_clamp_limit") if params else None
-    act_params = (None, None, None if limit is None else limit * alpha1)
+    act_params = (None, None, None if limit is None else limit * unit)
     act1 = act
     if act == ActivationType.Situ:  # TRT-LLM's defaults: alpha 1, beta 1
         one = torch.ones(experts, dtype=torch.float32, device=x.device)
@@ -1551,14 +1787,67 @@ def trtllm_fp4_sm90_moe(
         )
     elif act == ActivationType.Swiglu and any(a.get(n) is not None for n in params):
         # TRT-LLM's SwiGLU with parameters is SwigluBias (defaults alpha 1, beta 0, no limit):
-        # alpha on the dequantized gate, beta in accumulator units as the limit.
+        # alpha on the dequantized gate, beta in the limit's units.
         act1 = ActivationType.SwigluBias
         alpha, beta = a.get("gemm1_alpha"), a.get("gemm1_beta")
         act_params = (
             None if alpha is None else alpha.contiguous(),
-            None if beta is None else beta * alpha1,
+            None if beta is None else beta * unit,
             act_params[2],
         )
+    epi2 = Sm90EpilogueSpec(
+        int(ActivationType.Identity), gemm2=True, alpha=alpha2, bias=bias[1]
+    )
+    if nv16:  # output1_scale_scalar is not read
+        epi1 = Sm90EpilogueSpec(
+            int(act1), alpha=alpha1, act_params=act_params, bias=bias[0]
+        )
+        return sm90_fp4_moe(
+            x, None, w1, w2, routing, epi1, epi2,
+            w4a16=Sm90W4A16(generic=True), **common,
+        )  # fmt: skip
+    fc2 = None
+    if not mx8:
+        fc2 = _per_expert(s1, experts)
+        fc2 = fc2 / alpha1 if gated and act != ActivationType.Situ else fc2
+    if fp8:
+        if tokens == 0:
+            y = torch.empty(0, rh, dtype=torch.bfloat16, device=x.device)
+            if finalize:
+                return [out if out is not None else y]
+            return [y, weights, ids.new_empty(0, top_k)]
+        from ...quantization.fp4_quantization import block_scale_interleave
+
+        x_sf = None
+        if mx8:  # the leading valid columns' scales, 128x4-swizzled
+            x_sf = block_scale_interleave(
+                x_scale.view(torch.uint8)
+                .reshape(tokens, hidden // 32)[:, : rh // 32]
+                .contiguous()
+            )
+        if finalize and out is None:
+            out = torch.empty(tokens, rh, dtype=torch.bfloat16, device=x.device)
+        y, src = _mxfp4_fp8_sm90_moe(
+            act1,
+            x[:, :rh].contiguous(),
+            x_sf,
+            w1,
+            w2,
+            alpha1,
+            alpha2,
+            fc2,
+            ids,
+            weights,
+            routing.num_experts,
+            routing.local_expert_offset,
+            act_params=act_params,
+            biases=(bias[0], bias[1]),
+            out=out if finalize else None,
+            y_dtype=torch.bfloat16,
+            keep_unrouted=False,
+            tune=a["tune_max_num_tokens"],
+        )
+        return [out] if finalize else [y, weights, src.view(tokens, top_k)]
     if pt is None:
         epi1 = Sm90EpilogueSpec(
             int(act1),
@@ -1573,27 +1862,87 @@ def trtllm_fp4_sm90_moe(
         epi1 = Sm90EpilogueSpec(
             int(act1), alpha=alpha1, act_params=act_params, bias=bias[0], out_scale=fc2
         )
+    x_sf, x_global = None, None
+    if codes:
+        x = x.view(torch.uint8)
+        x_sf = x_scale.view(torch.uint8).reshape(tokens, hidden // 16)
+    else:  # quantized in prep under the global scale (per token: its inverse)
+        x_global = _device_fp32(x_scale, "hidden_states_scale")
     return sm90_fp4_moe(
-        x.view(torch.uint8),
-        x_scale.view(torch.uint8).reshape(tokens, hidden // 16),
+        x,
+        x_sf,
         w1,
         w2,
         routing,
         epi1,
-        Sm90EpilogueSpec(
-            int(ActivationType.Identity), gemm2=True, alpha=alpha2, bias=bias[1]
-        ),
+        epi2,
         recipe=recipe,
+        x_global=x_global,
         token_scale=pt,
         localized=localized,
         **common,
     )
 
 
+_ACT_PARAMS = (
+    "swiglu_alpha",
+    "swiglu_beta",
+    "swiglu_limit",
+    "situ_beta",
+    "situ_linear_beta",
+)
+
+
+def _cutlass_activation(
+    a: Dict[str, Any], act: ActivationType
+) -> Tuple[ActivationType, Tuple[Optional[torch.Tensor], ...]]:
+    """``cutlass_fused_moe``'s activation and its per-expert (x, y, z) parameters: Swiglu with
+    SwiGLU parameters runs SwigluBias; SiTU reads situ_beta and situ_linear_beta."""
+    swiglu = tuple(a.get(n) for n in _ACT_PARAMS[:3])
+    if act == ActivationType.Swiglu and any(t is not None for t in swiglu):
+        act = ActivationType.SwigluBias
+    if act == ActivationType.Situ:
+        return act, (a.get("situ_beta"), a.get("situ_linear_beta"), None)
+    return act, swiglu
+
+
+def _check_cutlass_act_params(a: Dict[str, Any], experts: int) -> None:
+    """``cutlass_fused_moe``'s checkedActivationParams: every supplied per-expert activation
+    parameter is checked, whichever ones the activation reads; SM100's checks, in its order."""
+    for n in _ACT_PARAMS:
+        t = a.get(n)
+        if t is None:
+            continue
+        for bad, msg in (
+            (not t.is_cuda, f"{n} must be a CUDA tensor"),
+            (not t.is_contiguous(), f"{n} must be contiguous"),
+            (t.dtype != torch.float32, f"Inconsistency of Tensor type: {n}"),
+            (t.dim() != 1, f"{n} must be a 1D tensor"),
+            (t.numel() != experts, f"{n} must have {experts} element(s)."),
+        ):
+            if bad:
+                raise RuntimeError(msg)
+
+
+def _cutlass_biases(
+    a: Dict[str, Any],
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """``cutlass_fused_moe``'s (fc1, fc2) expert biases: both or neither, fc2's added by
+    finalize on TP rank 0 only."""
+    biases = (a.get("fc1_expert_biases"), a.get("fc2_expert_biases"))
+    if (biases[0] is None) != (biases[1] is None):
+        raise ValueError("fc1_expert_biases and fc2_expert_biases go together")
+    if a.get("tp_rank", 0) != 0:
+        return biases[0], None
+    return biases
+
+
 def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
     """``cutlass_fused_moe`` (its arguments ``a``, ``output`` allocated; unset optional ones at
     their defaults, ``tactic`` an SM90 tactic or -1, ``profile_ids`` SM100's two ids) on SM90
-    with the resolved ``recipe``: NVFP4 x NVFP4 per tensor, BF16/FP16 or NVFP4 input."""
+    with the resolved ``recipe``: NVFP4 x NVFP4 per tensor, BF16/FP16 or NVFP4 input; with four
+    ``quant_scales`` [w1, alpha1, w2, alpha2] (no activation scales) W4A16, BF16 or FP16 input
+    and output of one dtype, as on SM8x."""
     # The device token count limits the routed, computed and written rows; this path routes and
     # finalizes every row of ``input``, so a count would be silently ignored. As SM8x FP4.
     if a.get("num_active_tokens") is not None:
@@ -1610,25 +1959,25 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
         raise RuntimeError("smart_router is supported in min_latency mode")
     if qs is None:
         raise RuntimeError("Expecting quant scales for nvfp4 quantization")
+    w4a16 = len(qs) == 4
+    if w4a16:  # the per tensor layout without the activation scales
+        if a.get("resolved_nvfp4_4over6") is not None:
+            raise ValueError(
+                "nvfp4_4over6 requires NVFP4 activations; W4A16 (four quant_scales) "
+                "quantizes none. Pass None or omit it."
+            )
+        recipe = None
+        qs = (None, qs[0], qs[1], None, qs[2], qs[3])
     if len(qs) != 6:
         raise RuntimeError("Expecting 6 quant scales for nvfp4 quantization")
     x, x_sf, out = a["input"], a.get("input_sf"), a["output"]
     fc1, fc2 = a["fc1_expert_weights"], a["fc2_expert_weights"]
-    _check_act_globals(qs[0], qs[3], fc2.shape[0])
+    if not w4a16:
+        _check_act_globals(qs[0], qs[3], fc2.shape[0])
     profile_ids = a.get("profile_ids")
     if profile_ids is not None and len(profile_ids) != 2:
         raise ValueError("profile_ids must contain [gemm1_profile, gemm2_profile]")
-    biases = (a.get("fc1_expert_biases"), a.get("fc2_expert_biases"))
-    swiglu = tuple(a.get(n) for n in ("swiglu_alpha", "swiglu_beta", "swiglu_limit"))
-    # As cutlass_fused_moe: Swiglu with SwiGLU parameters runs SwigluBias; SiTU reads situ_beta
-    # and situ_linear_beta.
-    if act == ActivationType.Swiglu and any(t is not None for t in swiglu):
-        act = ActivationType.SwigluBias
-    act_params = (
-        (a.get("situ_beta"), a.get("situ_linear_beta"), None)
-        if act == ActivationType.Situ
-        else swiglu
-    )
+    act, act_params = _cutlass_activation(a, act)
     codes = x.dtype == torch.uint8
     ep_size, ep_rank = a.get("ep_size", 1), a.get("ep_rank", 0)
     if (
@@ -1636,17 +1985,17 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
         or a["output_dtype"] not in (torch.bfloat16, torch.float16)
         or codes != (x_sf is not None)
         or (not codes and x.dtype not in (torch.bfloat16, torch.float16))
-        or qs[2].numel() != fc1.shape[0]
+        or (w4a16 and x.dtype != a["output_dtype"])
+        or (qs[2].shape != (fc1.shape[0], 2) and qs[2].numel() != fc1.shape[0])
         or qs[5].numel() != fc1.shape[0]
     ):
-        raise _not_on_sm90("CUTLASS FP4 MoE outside NVFP4 x NVFP4 per tensor")
-    if (biases[0] is None) != (biases[1] is None):
-        raise ValueError("fc1_expert_biases and fc2_expert_biases go together")
-    if (
-        a.get("tp_rank", 0) != 0
-    ):  # as cutlass_fused_moe's finalize: fc2 biases on TP rank 0
-        biases = (biases[0], None)
+        raise _not_on_sm90(
+            "CUTLASS FP4 MoE outside NVFP4 x NVFP4 per tensor and W4A16 with one 16-bit "
+            "input and output dtype"
+        )
+    biases = _cutlass_biases(a)
     gated = act.is_gated
+    alpha1, alpha_up = _split_alpha1(qs[2], fc1.shape[0], gated)
     experts, hidden = fc2.shape[0], fc2.shape[1]
     inter = fc2.shape[2] * (16 if fc2.dtype == torch.int64 else 2)
     if fc1.shape[0] != experts or fc1.shape[1] != inter * (2 if gated else 1):
@@ -1654,27 +2003,7 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
             "fc1_expert_weights must be [num_experts, (2 *) intermediate_size, ...] as "
             "fc2_expert_weights."
         )
-    # As cutlass_fused_moe's checkedActivationParams: every supplied per-expert activation
-    # parameter is checked, whichever ones the activation reads.
-    for n in (
-        "swiglu_alpha",
-        "swiglu_beta",
-        "swiglu_limit",
-        "situ_beta",
-        "situ_linear_beta",
-    ):
-        t = a.get(n)
-        if t is None:
-            continue
-        for bad, msg in (  # SM100's checks, in its order
-            (not t.is_cuda, f"{n} must be a CUDA tensor"),
-            (not t.is_contiguous(), f"{n} must be contiguous"),
-            (t.dtype != torch.float32, f"Inconsistency of Tensor type: {n}"),
-            (t.dim() != 1, f"{n} must be a 1D tensor"),
-            (t.numel() != experts, f"{n} must have {experts} element(s)."),
-        ):
-            if bad:
-                raise RuntimeError(msg)
+    _check_cutlass_act_params(a, experts)
     w1 = sm90_weight_view(
         "cutlass",
         fc1.view(torch.uint8),
@@ -1709,12 +2038,15 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
         ),
         Sm90EpilogueSpec(
             int(act),
-            fq=Fq.NVFP4,
-            recipe=bits,
-            alpha=qs[2],
+            fq=Fq.NONE if w4a16 else Fq.NVFP4,
+            recipe=0 if w4a16 else bits,
+            alpha=alpha1,
+            alpha_up=alpha_up,
             act_params=act_params,
             bias=biases[0],
-            fq_global=_device_fp32(qs[3], "the GEMM2 input global scale"),
+            fq_global=None
+            if w4a16
+            else _device_fp32(qs[3], "the GEMM2 input global scale"),
         ),
         Sm90EpilogueSpec(
             int(ActivationType.Identity),
@@ -1730,44 +2062,30 @@ def cutlass_fp4_sm90_moe(a: Dict[str, Any], recipe) -> torch.Tensor:
         profile_ids=profile_ids,
         recipe=recipe,
         exact=_exact(),
-        x_global=None if codes else _device_fp32(qs[0], "the input global scale"),
+        x_global=None
+        if codes or w4a16
+        else _device_fp32(qs[0], "the input global scale"),
         x_sf_swizzled=codes and a.get("swizzled_input_sf", False),
         tune_max_num_tokens=a.get("tune_max_num_tokens", 8192),
         # As SM100's unfused finalize: under all-to-all the rows without a local expert stay
         keep_unrouted=a.get("enable_alltoall", False) and ep_size > 1,
         workspace_buffer=a.get("workspace_buffer"),
+        w4a16=Sm90W4A16(generic=True) if w4a16 else None,
     )
     return out
 
 
-#: Activations of the W4A8 GEMM1 (``sm90_fp4_moe_raw_g1``) that read no per-expert parameter.
-_W4A8_ACTIVATIONS = (
-    ActivationType.Swiglu,
-    ActivationType.Geglu,
-    ActivationType.GegluTanh,
-    ActivationType.Gelu,
-    ActivationType.Relu,
-    ActivationType.Silu,
-    ActivationType.Relu2,
-    ActivationType.Identity,
-)
+def cutlass_mxfp4_fp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
+    """``cutlass_fused_moe`` MXFP4 weights x e4m3 activations on SM90's e4m3 wgmma: MXFP8
+    (SM100's W4A8: ``input`` with its UE8M0 ``input_sf``, ``use_mxfp8_act_scaling``;
+    ``quant_scales`` is ``[fc1 scales, fc1 alpha, fc2 scales, fc2 alpha]``) or FP8 per tensor
+    (as on SM8x: no ``input_sf``, ``[fc1 scales, fc1 alpha, fc2 input scale, fc2 scales, fc2
+    alpha]``, the alphas including the activation scales' inverses).
 
-
-def cutlass_mxfp4_mxfp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
-    """``cutlass_fused_moe`` MXFP4 weights x MXFP8 activations (SM100's W4A8: e4m3 ``input`` with
-    its UE8M0 ``input_sf``, ``use_mxfp8_act_scaling``; ``quant_scales`` is
-    ``[fc1 scales, fc1 alpha, fc2 scales, fc2 alpha]``) on SM90's e4m3 wgmma.
-
-    Three launches: GEMM1 + activation (``sm90_fp4_moe_raw_g1``), the 16-bit activation rows in
-    flat (token, slot) order quantized to MXFP8 (the SM90 build of ``mxfp8_quantize``'s CUDA
-    kernel, which the public function does not offer here; SM100 quantizes them in its GEMM1
-    epilogue, SM90's epilogue has no MXFP8 quantization), GEMM2 and the ordered top-k
-    sum (``sm90_fp4_moe_raw_g2``). The raw GEMMs allocate their workspaces and take their tactics
-    from the autotuner's cache or the built default (``tactic`` and ``profile_ids`` are SM100's
-    ids and are not read: only the default ``-1`` / None is accepted)."""
-    from ...quantization.fp8_quantization import get_mxfp8_quantization_sm100_module
+    Three launches (``_mxfp4_fp8_sm90_moe``); the raw GEMMs allocate their workspaces and take
+    their tactics from the autotuner's cache or the built default (``tactic`` and ``profile_ids``
+    are SM100's ids and are not read: only the default ``-1`` / None is accepted)."""
     from ...quantization.fp4_quantization import block_scale_interleave
-    from . import raw
 
     qs, act = a["quant_scales"], ActivationType(a["activation_type"])
     for i, t in enumerate(qs or ()):
@@ -1777,44 +2095,33 @@ def cutlass_mxfp4_mxfp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
             )
     if a.get("cluster_size", 1) != 1 or a.get("cluster_rank", 0) != 0:
         raise RuntimeError("smart_router is supported in min_latency mode")
-    if qs is None or len(qs) != 4:
-        raise RuntimeError(
-            "Expecting 4 quant scales for MXFP4 weights x MXFP8 activations"
-        )
     x, x_sf, out = a["input"], a.get("input_sf"), a["output"]
+    per_tensor = x_sf is None
+    n = 5 if per_tensor else 4
+    if qs is None or len(qs) != n:
+        raise RuntimeError(
+            f"Expecting {n} quant scales for MXFP4 weights x "
+            f"{'FP8' if per_tensor else 'MXFP8'} activations"
+        )
     fc1, fc2 = a["fc1_expert_weights"], a["fc2_expert_weights"]
     ids, weights = a["token_selected_experts"], a["token_final_scales"]
     if (
         x.dtype != torch.float8_e4m3fn
-        or x_sf is None
-        or x_sf.dtype != torch.uint8
-        or not a.get("use_mxfp8_act_scaling", False)
+        or (not per_tensor and x_sf.dtype != torch.uint8)
+        or bool(a.get("use_mxfp8_act_scaling", False)) == per_tensor
     ):
         raise _not_on_sm90(
             "MXFP4 weights outside MXFP8 activations (e4m3 input, UE8M0 input_sf, "
-            "use_mxfp8_act_scaling)"
+            "use_mxfp8_act_scaling) and FP8 per tensor ones (e4m3 input, no input_sf)"
         )
-    given = [
-        n
-        for n in (
-            "fc1_expert_biases",
-            "fc2_expert_biases",
-            "swiglu_alpha",
-            "swiglu_beta",
-            "swiglu_limit",
-            "situ_beta",
-            "situ_linear_beta",
-            # The device token count would be silently ignored (cutlass_fp4_sm90_moe).
-            "num_active_tokens",
-        )
-        if a.get(n) is not None
-    ]
-    if given:
-        raise _not_on_sm90(f"MXFP4 x MXFP8 with {', '.join(given)}")
+    # The device token count would be silently ignored (cutlass_fp4_sm90_moe).
+    if a.get("num_active_tokens") is not None:
+        raise _not_on_sm90("MXFP4 x MXFP8 with num_active_tokens")
     modes = [n for n in ("use_wfp4afp8_humming", "use_w4_group_scaling") if a.get(n)]
     if modes:
         raise _not_on_sm90(f"MXFP4 x MXFP8 with {', '.join(modes)}")
-    if act not in _W4A8_ACTIVATIONS:
+    act, act_params = _cutlass_activation(a, act)
+    if act not in SM90_FP4_ACTIVATIONS:
         raise _not_on_sm90(f"MXFP4 x MXFP8 with activation {act.name}")
     if a["output_dtype"] not in (torch.bfloat16, torch.float16):
         raise _not_on_sm90("MXFP4 x MXFP8 with an output dtype other than BF16/FP16")
@@ -1843,10 +2150,13 @@ def cutlass_mxfp4_mxfp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
     tokens, top_k = ids.shape
     if x.shape[0] != tokens:
         raise ValueError("input and token_selected_experts must have the same rows")
+    _check_cutlass_act_params(a, experts)
+    biases = _cutlass_biases(a)
+    w1_sf, s1, q2, w2_sf, s2 = qs if per_tensor else (*qs[:2], None, *qs[2:])
     w1 = sm90_weight_view(
         "cutlass",
         fc1.view(torch.uint8),
-        qs[0],
+        w1_sf,
         rows=fc1.shape[1],
         k=hidden,
         gated=gated,
@@ -1855,17 +2165,22 @@ def cutlass_mxfp4_mxfp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
     w2 = sm90_weight_view(
         "cutlass",
         fc2.view(torch.uint8),
-        qs[2],
+        w2_sf,
         rows=hidden,
         k=inter,
         gated=False,
         scale_kind="mxfp4",
     )
-    alpha1, alpha2 = _per_expert(qs[1], experts), _per_expert(qs[3], experts)
+    s1, up = _split_alpha1(s1, experts, gated)
+    alpha1, alpha2 = _per_expert(s1, experts), _per_expert(s2, experts)
+    up = None if up is None else _per_expert(up, experts)
+    q2 = None if q2 is None else _per_expert(q2, experts)
     if tokens == 0:
         return out
     cols = hidden // 32
-    if a.get("swizzled_input_sf", True):
+    if per_tensor:
+        pass
+    elif a.get("swizzled_input_sf", True):
         need = -(-tokens // 128) * 128 * cols  # 128x4 tiles of pad128(tokens) rows
         if x_sf.numel() < need:
             raise ValueError(
@@ -1882,53 +2197,26 @@ def cutlass_mxfp4_mxfp8_sm90_moe(a: Dict[str, Any]) -> torch.Tensor:
         x_sf = block_scale_interleave(
             x_sf.reshape(-1)[: tokens * cols].view(tokens, cols)
         )
-    tune = a.get("tune_max_num_tokens", 8192)
-    n_global, offset = experts * ep_size, experts * ep_rank
-    src = torch.empty(tokens * top_k, dtype=torch.int32, device=x.device)
-    rows = torch.empty(tokens * top_k, inter, dtype=a["output_dtype"], device=x.device)
-    raw.sm90_fp4_moe_raw_g1(
-        int(act),
-        x.view(torch.uint8),
+    _mxfp4_fp8_sm90_moe(
+        act,
+        x,
         x_sf,
-        XFmt.MXFP8_SWZ128X4,
-        ids,
-        n_global,
-        offset,
         w1,
+        w2,
         alpha1,
-        None,
-        src,
-        rows,
-        -1,
-        0,
-        tune,
-    )
-    # expanded (expert-sorted) rows back to flat (token, slot) order; a flat row of no local
-    # expert (src -1) reads row 0 and is never read by GEMM2
-    flat = rows.index_select(0, src.clamp(min=0))
-    codes, sf = get_mxfp8_quantization_sm100_module("90").mxfp8_quantize_sm100(
-        flat, SfLayout.layout_128x4, 32
-    )
-    raw.sm90_fp4_moe_raw_g2(
-        int(ActivationType.Identity),
-        codes.view(torch.uint8).view(tokens, top_k, inter),
-        sf,
-        None,
+        alpha2,
+        q2,
         ids,
         weights,
-        n_global,
-        offset,
-        w2,
-        alpha2,
-        None,
-        src,
-        torch.empty(tokens * top_k, hidden, dtype=a["output_dtype"], device=x.device),
-        out,
-        -1,
-        0,
-        a.get("enable_alltoall", False) and ep_size > 1,
-        XFmt.MXFP8_SWZ128X4,
-        tune,
+        experts * ep_size,
+        experts * ep_rank,
+        alpha_up=up,
+        act_params=act_params,
+        biases=biases,
+        out=out,
+        y_dtype=a["output_dtype"],
+        keep_unrouted=a.get("enable_alltoall", False) and ep_size > 1,
+        tune=a.get("tune_max_num_tokens", 8192),
     )
     return out
 
@@ -2068,6 +2356,216 @@ def _cute_dsl_w4a16_sm90_moe(
     return out
 
 
+def _cute_dsl_sm90_activation(
+    a: Dict[str, Any], activation: ActivationType, local: int, device: torch.device
+) -> Tuple[ActivationType, Tuple[Optional[torch.Tensor], ...]]:
+    """``cute_dsl_fused_moe``'s activation and SM100 scalars as the SM90 epilogue's activation
+    and per-expert (x, y, z), the same for every local expert: SiTU (``situ_beta`` and
+    ``situ_linear_beta``), ClampedRelu2's limit and SwiGLU at non-default ``swiglu_alpha``,
+    ``swiglu_beta`` or ``swiglu_limit`` (``SwigluBias``). GeGLU-tanh and ReLU2 read none."""
+
+    def full(v: float) -> torch.Tensor:
+        return torch.full((local,), float(v), dtype=torch.float32, device=device)
+
+    if a["situ_beta"] is not None:
+        linear = a["situ_linear_beta"]
+        linear = float("inf") if linear is None else linear
+        return ActivationType.Situ, (full(a["situ_beta"]), full(linear), None)
+    if activation == ActivationType.ClampedRelu2:
+        limit = a["clamped_relu2_limit"].expand(local).contiguous()
+        return activation, (None, None, limit)
+    swiglu = (a["swiglu_alpha"], a["swiglu_beta"], a["swiglu_limit"])
+    defaults = (DEFAULT_SWIGLU_ALPHA, DEFAULT_SWIGLU_BETA, DEFAULT_SWIGLU_LIMIT)
+    if activation == ActivationType.Swiglu and swiglu != defaults:
+        # SM100's kernel: the gate clamped above and the up both ways at the limit, then
+        # gate * sigmoid(alpha * gate) * (up + beta).
+        return ActivationType.SwigluBias, tuple(full(v) for v in swiglu)
+    return activation, (None, None, None)
+
+
+def _cute_dsl_w4a8_sm90_moe(
+    a: Dict[str, Any], activation: ActivationType, swap_ab: bool
+) -> torch.Tensor:
+    """``cute_dsl_fused_moe``'s ``quant_mode="w4a8"`` (MXFP8 ``x`` x MXFP4 weights, BF16
+    output) on SM90, with SM100's checks of it (the caller ran the common ones): GEMM1 on the
+    e4m3 wgmma, its activation rows quantized to MXFP8 and GEMM2, three launches
+    (``_mxfp4_fp8_sm90_moe``). The raw GEMMs take their tactics from the autotuner's cache or
+    the built default (only ``tactic`` -1 / None is accepted)."""
+    from ...quantization.fp4_quantization import block_scale_interleave
+    from ..cute_dsl.fused_moe import _validate_mxfp_weight_dtype, validate_w4a8_inputs
+
+    if a["localized_weights"] is not None:
+        raise NotImplementedError(
+            "locality-domain localization of MXFP8 activations is implemented for MXFP8 "
+            "weights with localized_options fc2_split='k' only"
+        )
+    x, x_sf, weights = a["x"], a["x_sf"], a["token_final_scales"]
+    w1w, w2w, ids = a["w1_weight"], a["w2_weight"], a["token_selected_experts"]
+    _validate_mxfp_weight_dtype("w4a8", x, w1w, w2w, swap_ab)
+    if x_sf is None:
+        raise ValueError("x_sf is required for block-scaled MoE")
+    if a["fc2_input_scale"] is not None:
+        raise ValueError("fc2_input_scale must be None for MXFP8 activations")
+    if a["per_token_scale"] is not None:
+        raise ValueError("per_token_scale is not supported for MXFP8 activations")
+    if a["output_dtype"] != torch.bfloat16:
+        raise ValueError("MXFP8 activations support only torch.bfloat16 output")
+    if not swap_ab:
+        if not a["use_fused_finalize"]:
+            raise ValueError(
+                "MXFP8 activations require fused finalize with swap_ab=False"
+            )
+        if a["situ_beta"] is not None:
+            raise ValueError("SiTU with MXFP8 activations requires swap_ab=True")
+    validate_w4a8_inputs(
+        x, x_sf, weights, w1w, a["w1_weight_sf"], w2w, a["w2_weight_sf"]
+    )
+    if a.get("tactic") not in (-1, None):
+        raise _not_on_sm90("CuTe DSL W4A8 with a tactic")
+    local = a["num_local_experts"]
+    local = a["num_experts"] if local is None else local
+    if w1w.shape[0] != local or w2w.shape[0] != local:
+        raise ValueError("num_local_experts must match the expert weights")
+    if ids.shape[1:] != (a["top_k"],):
+        raise ValueError("token_selected_experts must be [num_tokens, top_k].")
+    hidden, inter = x.shape[1], w2w.shape[2] * 2
+    act1, act_params = _cute_dsl_sm90_activation(a, activation, local, x.device)
+    gated = act1.is_gated
+    w1 = sm90_weight_view(
+        "cute_dsl",
+        w1w,
+        a["w1_weight_sf"],
+        rows=inter * (2 if gated else 1),
+        k=hidden,
+        gated=gated,
+        scale_kind="mxfp4",
+        pair_g=16 if swap_ab else 64,
+    )
+    w2 = sm90_weight_view(
+        "cute_dsl",
+        w2w,
+        a["w2_weight_sf"],
+        rows=hidden,
+        k=inter,
+        gated=False,
+        scale_kind="mxfp4",
+    )
+    out = a["moe_output"]
+    if x.shape[0] == 0:
+        return out
+    _mxfp4_fp8_sm90_moe(
+        act1,
+        x,
+        block_scale_interleave(x_sf.contiguous()),
+        w1,
+        w2,
+        _per_expert(a["w1_alpha"], local),
+        _per_expert(a["w2_alpha"], local),
+        None,
+        ids,
+        weights,
+        a["num_experts"],
+        a["local_expert_offset"],
+        act_params=act_params,
+        biases=(None, None),
+        out=out,
+        y_dtype=torch.bfloat16,
+        keep_unrouted=False,
+        tune=8192,
+    )
+    return out
+
+
+def _nvfp4_pre_fc2_sm90_moe(
+    a: Dict[str, Any],
+    w1: Sm90WeightView,
+    w2: Sm90WeightView,
+    act1: ActivationType,
+    act_params: Tuple[Optional[torch.Tensor], ...],
+    gsi: torch.Tensor,
+    local: int,
+) -> torch.Tensor:
+    """W4A4 with ``routing_weights_before_fc2`` (ClampedRelu2, BF16 output) on SM90, three
+    launches: GEMM1 and the activation, the BF16 rows times ``token_final_scales`` quantized
+    to NVFP4 under ``fc2_input_scale`` (one value, or one per local expert), then GEMM2 and
+    the sum of unit-weighted rows. As SM100's reference, the rows are rounded to BF16 before
+    and after the weight and the quantization is without 4over6. Per-expert scales are
+    applied to each row in FP32 and rounded to FP16 (one rounding more than SM100, which
+    scales inside the quantizer), as the quantizer takes one scale."""
+    from ...quantization.fp4_quantization import nvfp4_quantize
+    from . import raw
+
+    x, ids, weights = a["x"], a["token_selected_experts"], a["token_final_scales"]
+    if a.get("tactic") not in (-1, None):
+        raise _not_on_sm90("CuTe DSL pre-FC2 routing with a tactic")
+    out = a["moe_output"]
+    tokens, top_k = ids.shape
+    if tokens == 0:
+        return out
+    hidden, inter = w2.rows, w1.rows
+    if not gsi.is_contiguous() or gsi.numel() not in (1, w1.num_experts):
+        raise ValueError(  # as _routed_nvfp4
+            "fc2_input_scale must contain one float32 value or one per local expert"
+        )
+    x_sf = a["x_sf"].view(torch.uint8).reshape(tokens, hidden // 16)
+    src = torch.empty(tokens * top_k, dtype=torch.int32, device=x.device)
+    rows = torch.empty(tokens * top_k, inter, dtype=torch.bfloat16, device=x.device)
+    raw.sm90_fp4_moe_raw_g1(
+        int(act1),
+        x.view(torch.uint8),
+        x_sf,
+        XFmt.NVFP4_LINEAR,
+        ids,
+        a["num_experts"],
+        a["local_expert_offset"],
+        w1,
+        _per_expert(a["w1_alpha"], local),
+        None,
+        src,
+        rows,
+        act_params=act_params,
+    )
+    # expanded (expert-sorted) rows back to flat (token, slot) order; a flat row of no local
+    # expert (src -1) reads row 0 and is never read by GEMM2
+    flat = rows.index_select(0, src.clamp(min=0))
+    flat = flat.float().mul_(weights.reshape(-1, 1)).to(torch.bfloat16)
+    scale = gsi.reshape(-1)
+    if scale.numel() > 1:  # each row under its expert's scale, then quantized at 1
+        expert = ids.reshape(-1).long() - a["local_expert_offset"]
+        flat = flat.float().mul_(
+            scale.index_select(0, expert.clamp(0, w1.num_experts - 1)).unsqueeze(1)
+        )
+        # FP16's range is far past the E4M3 scales' saturation (6 * 448)
+        flat = flat.clamp_(-65504.0, 65504.0).to(torch.float16)
+        scale = torch.ones(1, dtype=torch.float32, device=x.device)
+    codes, sf = nvfp4_quantize(
+        flat,
+        scale,
+        sfLayout=SfLayout.layout_linear,
+        do_shuffle=False,
+        sf_vec_size=16,
+        nvfp4_4over6=None,
+    )
+    y = torch.empty(tokens * top_k, hidden, dtype=torch.bfloat16, device=x.device)
+    raw.sm90_fp4_moe_raw_g2(
+        int(ActivationType.Identity),
+        codes.view(torch.uint8).view(tokens, top_k, inter // 2),
+        sf.view(torch.uint8).view(tokens, top_k, inter // 16),
+        None,
+        ids,
+        torch.ones_like(weights),
+        a["num_experts"],
+        a["local_expert_offset"],
+        w2,
+        _per_expert(a["w2_alpha"], local),
+        None,
+        src,
+        y,
+        out,
+    )
+    return out
+
+
 def cute_dsl_fp4_sm90_moe(
     a: Dict[str, Any], activation: ActivationType, swap_ab: bool
 ) -> torch.Tensor:
@@ -2075,15 +2573,15 @@ def cute_dsl_fp4_sm90_moe(
     weights in the CuTe DSL layout (group interleave 64, or 16 with ``swap_ab``). Per tensor
     ``x`` is quantized by the caller, ``w1_alpha`` dequantizes GEMM1, ``fc2_input_scale`` is
     GEMM2's input encode scale and ``w2_alpha`` carries its inverse, as SM100's tuple.
-    SwiGLU's ``swiglu_alpha``, ``swiglu_beta`` and ``swiglu_limit`` (SM100's scalars, in real
-    units) run as ``SwigluBias`` with those scalars for every expert; GeGLU-tanh reads none
-    of them, as on SM100. ``quant_mode="w4a16"`` is ``_cute_dsl_w4a16_sm90_moe``'s."""
+    The activation and its scalars are ``_cute_dsl_sm90_activation``'s;
+    ``routing_weights_before_fc2`` is ``_nvfp4_pre_fc2_sm90_moe``'s. ``quant_mode="w4a16"``
+    is ``_cute_dsl_w4a16_sm90_moe``'s and ``"w4a8"`` ``_cute_dsl_w4a8_sm90_moe``'s."""
     if a["quant_mode"] == "w4a16":
         return _cute_dsl_w4a16_sm90_moe(a, activation, swap_ab)
+    if a["quant_mode"] == "w4a8":
+        return _cute_dsl_w4a8_sm90_moe(a, activation, swap_ab)
     x, x_sf, pt = a["x"], a["x_sf"], a["per_token_scale"]
     recipe = resolve_nvfp4_4over6(a["nvfp4_4over6"]) if pt is not None else None
-    swiglu = (a["swiglu_alpha"], a["swiglu_beta"], a["swiglu_limit"])
-    defaults = (DEFAULT_SWIGLU_ALPHA, DEFAULT_SWIGLU_BETA, DEFAULT_SWIGLU_LIMIT)
     output_dtype = a["output_dtype"]
     if a["quant_mode"] == "w4a4":  # SM100's checks of these inputs, in its order
         if x.dtype is not torch.uint8:
@@ -2095,15 +2593,11 @@ def cute_dsl_fp4_sm90_moe(
     if (
         a["quant_mode"] != "w4a4"
         or activation not in _ENTRY_ACTIVATIONS["cute_dsl"]
-        or a["situ_beta"] is not None
-        or a["clamped_relu2_limit"] is not None
-        or a["routing_weights_before_fc2"]
         or a["localized_weights"] is not None
     ):
         raise _not_on_sm90(
-            "CuTe DSL FP4 MoE outside W4A4 with Swiglu, GegluTanh or Relu2 (per-token or "
-            "per-tensor "
-            "activation scales)"
+            "CuTe DSL FP4 MoE outside W4A4 with Swiglu (with or without SiTU), GegluTanh, "
+            "Relu2 or ClampedRelu2, or with localized weights"
         )
     tokens, hidden = x.shape[0], x.shape[1] * 2
     if pt is not None and (
@@ -2120,7 +2614,8 @@ def cute_dsl_fp4_sm90_moe(
             raise TypeError("per-tensor fc2_input_scale must be a float32 tensor")
         if gsi.device != x.device:
             raise ValueError("per-tensor fc2_input_scale must be on the input device")
-        gsi = gsi.reshape(-1)[:1].reshape(1)
+        if not a["routing_weights_before_fc2"]:  # pre-FC2 takes one per local expert
+            gsi = gsi.reshape(-1)[:1].reshape(1)
     elif isinstance(gsi, torch.Tensor):
         gsi = gsi.float().reshape(1).contiguous().to(x.device)
     else:
@@ -2134,9 +2629,10 @@ def cute_dsl_fp4_sm90_moe(
     _intermediate_c_dtype(output_dtype)  # SM100's GEMM2 dtype check: BF16 or FP16 only
     w1w, w2w = a["w1_weight"], a["w2_weight"]
     inter = w2w.shape[2] * 2
-    gated = activation.is_gated
     local = a["num_local_experts"]
     local = a["num_experts"] if local is None else local
+    act1, act_params = _cute_dsl_sm90_activation(a, activation, local, x.device)
+    gated = act1.is_gated
     w1 = sm90_weight_view(
         "cute_dsl",
         w1w,
@@ -2160,15 +2656,8 @@ def cute_dsl_fp4_sm90_moe(
     ids = a["token_selected_experts"]
     if ids.shape[1:] != (a["top_k"],):
         raise ValueError("token_selected_experts must be [num_tokens, top_k].")
-    act1, act_params = activation, (None, None, None)
-    if activation == ActivationType.Swiglu and swiglu != defaults:
-        # SM100's kernel: the gate clamped above and the up both ways at the limit, then
-        # gate * sigmoid(alpha * gate) * (up + beta); the scalars hold for every expert.
-        act1 = ActivationType.SwigluBias
-        act_params = tuple(
-            torch.full((local,), float(v), dtype=torch.float32, device=x.device)
-            for v in swiglu
-        )
+    if a["routing_weights_before_fc2"]:
+        return _nvfp4_pre_fc2_sm90_moe(a, w1, w2, act1, act_params, gsi, local)
     if pt is not None:
         epi1 = Sm90EpilogueSpec(
             int(act1), alpha=a["w1_alpha"], act_params=act_params, fq_global=gsi

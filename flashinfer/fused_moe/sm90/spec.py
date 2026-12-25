@@ -133,6 +133,9 @@ class Sm90EpilogueSpec:
     gemm2: bool = False
     out_dtype: torch.dtype = torch.bfloat16
     alpha: Optional[torch.Tensor] = None
+    # gated GEMM1 with alpha1 [E, 2]: FP32 per local expert of the linear (up) half, ``alpha``
+    # the gate's; None = ``alpha``
+    alpha_up: Optional[torch.Tensor] = None
     tok_scale: Optional[torch.Tensor] = None
     # GEMM1 activation parameters x, y, z: FP32 [num_local_experts] each or None (default)
     # (SwiGLU alpha / beta / limit, SiTU beta / linear beta)

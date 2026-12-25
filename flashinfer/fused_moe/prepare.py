@@ -3262,20 +3262,14 @@ def prepare_sm80_mxfp4_weights(
             "SM80 MXFP4 requires hidden_size % 32 == 0 and intermediate_size % 64 == 0 "
             "(32 not gated)."
         )
-    experts, rows = num_local_experts, intermediate_size * (2 if gated else 1)
-    for name, t, shape in (
-        ("w1_fp4", w1_fp4, (experts, rows, hidden_size // 2)),
-        ("w1_block_scale", w1_block_scale, (experts, rows, hidden_size // 32)),
-        ("w2_fp4", w2_fp4, (experts, hidden_size, intermediate_size // 2)),
-        ("w2_block_scale", w2_block_scale, (experts, hidden_size, intermediate_size // 32)),
-    ):  # fmt: skip
-        if t.element_size() != 1 or t.dtype == torch.bool or tuple(t.shape) != shape:
-            raise ValueError(  # their bytes, as uint8 or a byte type
-                f"{name} must be uint8 {shape}, got {t.dtype} {tuple(t.shape)}."
-            )
-    device = torch.device(device if device is not None else w1_fp4.device)
-    w1, s1, w2, s2 = (
-        t.to(device) for t in (w1_fp4, w1_block_scale, w2_fp4, w2_block_scale)
+    experts = num_local_experts
+    w1, s1, w2, s2 = _checked_mxfp4_moe_weights(
+        (w1_fp4, w1_block_scale, w2_fp4, w2_block_scale),
+        experts,
+        hidden_size,
+        intermediate_size,
+        gated,
+        device,
     )
     try:  # one shift per expert, else per gated half
         u1, a1 = _mxfp4_scales_to_u5(w1, s1, 1)
@@ -3292,6 +3286,86 @@ def prepare_sm80_mxfp4_weights(
         "w1_global_scale": a1.view(experts, -1).squeeze(-1).contiguous(),
         "w2": _sm80_pack_weights(w2, u2, False, u5=True),
         "w2_global_scale": a2.view(experts).contiguous(),
+    }
+
+
+def _checked_mxfp4_moe_weights(
+    weights: Tuple[torch.Tensor, ...],
+    experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    gated: bool,
+    device: Optional[torch.device],
+) -> Tuple[torch.Tensor, ...]:
+    """Check checkpoint MXFP4 ``(w1, w1_scale, w2, w2_scale)`` byte tensors and return them on
+    ``device`` (default: ``w1``'s)."""
+    rows = intermediate_size * (2 if gated else 1)
+    for name, t, shape in zip(
+        ("w1_fp4", "w1_block_scale", "w2_fp4", "w2_block_scale"),
+        weights,
+        (
+            (experts, rows, hidden_size // 2),
+            (experts, rows, hidden_size // 32),
+            (experts, hidden_size, intermediate_size // 2),
+            (experts, hidden_size, intermediate_size // 32),
+        ),
+        strict=True,
+    ):
+        if t.element_size() != 1 or t.dtype == torch.bool or tuple(t.shape) != shape:
+            raise ValueError(  # their bytes, as uint8 or a byte type
+                f"{name} must be uint8 {shape}, got {t.dtype} {tuple(t.shape)}."
+            )
+    device = torch.device(device if device is not None else weights[0].device)
+    return tuple(t.to(device) for t in weights)
+
+
+def _prepare_sm90_mxfp4_weights(
+    w1_fp4: torch.Tensor,
+    w1_block_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_block_scale: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation_type: ActivationType = ActivationType.Swiglu,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """The SM90 view of :class:`flashinfer.fused_moe.SM80Mxfp4Config`: the checkpoint MXFP4
+    codes as given (``w1`` gated rows ``[up; gate]``) and their UE8M0 scales 128x4-swizzled per
+    expert (``w1_scale`` / ``w2_scale``, int32 [E, -1]); unit ``w1_global_scale`` /
+    ``w2_global_scale`` [E]. Arguments as :func:`prepare_sm80_mxfp4_weights`."""
+    from ..quantization.fp4_quantization import block_scale_interleave
+
+    activation_type = ActivationType(activation_type)
+    if activation_type == ActivationType.InvalidType:
+        raise ValueError(f"unsupported SM90 MXFP4 activation {activation_type!r}.")
+    if hidden_size % 32 or intermediate_size % 32:
+        raise ValueError(
+            "SM90 MXFP4 requires hidden_size % 32 == 0 and intermediate_size % 32 == 0."
+        )
+    experts = num_local_experts
+    w1, s1, w2, s2 = _checked_mxfp4_moe_weights(
+        (w1_fp4, w1_block_scale, w2_fp4, w2_block_scale),
+        experts,
+        hidden_size,
+        intermediate_size,
+        activation_type.is_gated,
+        device,
+    )
+
+    def swizzled(sf: torch.Tensor) -> torch.Tensor:
+        flat = block_scale_interleave(sf.contiguous().view(torch.uint8))
+        return flat.view(torch.int32).view(experts, -1)
+
+    ones = torch.ones(experts, dtype=torch.float32, device=w1.device)
+    return {
+        "w1": w1.contiguous().view(torch.uint8),
+        "w1_scale": swizzled(s1),
+        "w1_global_scale": ones,
+        "w2": w2.contiguous().view(torch.uint8),
+        "w2_scale": swizzled(s2),
+        "w2_global_scale": ones.clone(),
     }
 
 

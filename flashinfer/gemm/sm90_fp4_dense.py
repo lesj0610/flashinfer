@@ -857,12 +857,14 @@ def _sm90_rows_gemm(
     alpha: torch.Tensor,
     out: torch.Tensor,
     lead_unrouted: bool,
+    shuffled: bool = False,
 ) -> None:
     """``out``'s rows ``alpha[g] * (a[t] @ b[g]^T)`` with ``g = ids[t]`` (ids in group order):
     the FP4 MoE GEMM1 (``sm90_fp4_moe_raw_g1``, identity activation, one group per row).
     ``a`` ``(M, K_A)`` and ``b`` ``(G, N, K_B)`` as ``block_scale_type`` packs them, ``a_sf`` and
     ``b_sf`` their 128x4-swizzled scale bytes, each group's ``pad128(N) * pad4(K / VEC)``. An id
-    outside ``[0, G)`` gets no output row (``lead_unrouted``: leading ones keep theirs)."""
+    outside ``[0, G)`` gets no output row (``lead_unrouted``: leading ones keep theirs).
+    ``shuffled`` (MXFP8 ``b`` only): ``b`` and its scales in the trtllm row shuffle."""
     from ..fused_moe.sm90.raw import sm90_fp4_moe_raw_g1
     from ..fused_moe.sm90.weights import sm90_weight_view
     from ..tllm_enums import ActivationType
@@ -878,7 +880,7 @@ def _sm90_rows_gemm(
     if kind == "mxfp8":
         w = Sm90WeightView(
             "grouped_mm_mxfp8",
-            AFmt.MXFP8_SWZ128X4,
+            AFmt.MXFP8_TRTLLM_SHUFFLED if shuffled else AFmt.MXFP8_SWZ128X4,
             Pair.NONE,
             codes=b.contiguous(),
             sf=b_sf,
@@ -1049,6 +1051,7 @@ def sm90_grouped_mm_mxfp8(
     m_indptr: torch.Tensor,
     out_dtype: torch.dtype,
     out: Optional[torch.Tensor],
+    use_shuffled_weight: bool = False,
 ) -> torch.Tensor:
     """``grouped_mm_mxfp8`` on SM90, as ``sm8x_grouped_mm_mxfp8``: ``a @ b[e]^T`` over cuDNN's
     MOE segments, the rows before ``m_indptr[0]`` unwritten. The GEMM is the FP4 MoE GEMM1's
@@ -1061,7 +1064,9 @@ def sm90_grouped_mm_mxfp8(
         raise ValueError(
             f"SM90 grouped_mm_mxfp8 takes e4m3 or e5m2 a and b, got {a.dtype} and {b.dtype}"
         )
-    groups, k = int(b.shape[0]), int(a.shape[1])
+    groups, n, k = int(b.shape[0]), int(b.shape[1]), int(a.shape[1])
+    if use_shuffled_weight and n % 32:
+        raise ValueError(f"a shuffled weight needs N % 32 == 0, got N = {n}")
     out, ip = _grouped_mm_rows(
         a, b, a_descale, b_descale, m_indptr, k, 32, out_dtype, out
     )
@@ -1081,8 +1086,31 @@ def sm90_grouped_mm_mxfp8(
         gs,
         out,
         lead_unrouted=True,
+        shuffled=use_shuffled_weight,
     )
     return out
+
+
+def sm90_grouped_mm_trtllm_fp8(
+    a: torch.Tensor, b: torch.Tensor, m_indptr: torch.Tensor
+) -> torch.Tensor:
+    """The FP32 product of ``sm90_grouped_mm_mxfp8`` for the TRT-LLM per-tensor FP8 MoE
+    weight (e4m3, rows in the trtllm shuffle): the same GEMM with block scales of 1."""
+    m, k = int(a.shape[0]), int(a.shape[1])
+    cols = _pad(-(-k // 32), 4)
+    a_bytes = _pad(m, 128) * cols
+    b_bytes = int(b.shape[0]) * _pad(int(b.shape[1]), 128) * cols
+    sf = _unit_sf(a.device, max(a_bytes, b_bytes))
+    return sm90_grouped_mm_mxfp8(
+        a,
+        b,
+        sf[:a_bytes],
+        sf[:b_bytes],
+        m_indptr,
+        torch.float32,
+        None,
+        use_shuffled_weight=True,
+    )
 
 
 def sm90_bmm_mxfp8(

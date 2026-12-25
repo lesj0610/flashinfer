@@ -286,7 +286,7 @@ inline void launch_fp4_sm90_row_quant(const RowQuantArgs& a, cudaStream_t stream
 
 #if defined(FP4_SM90_W4A16)
 // ---------------------------------------------------------------------------------------------
-// W4A16: GEMM2's B tiles from GEMM1's BF16 rows, a copy (no quantization, no scales). The same
+// W4A16: GEMM2's B tiles from GEMM1's BF16 / FP16 rows, a copy (no quantization, no scales). The same
 // row -> (tile, row, count) mapping and padding as row_quant: the schedule is GEMM2's (n2 rows per
 // tile), rows of the tile past the expert's count and K past cols are 0.
 namespace rq {
@@ -316,7 +316,7 @@ __device__ __forceinline__ void locate_row(const RowQuantArgs& a, int p, int& t,
   }
 }
 
-template <class T>  // BF16 (a template: this header is in every part of the module)
+template <class T>  // BF16 or FP16, copied as bits (a template: this header is in every part of the module)
 __global__ void __launch_bounds__(kThreads) row_copy_kernel(RowQuantArgs a) {
   const int p = blockIdx.x, tid = threadIdx.x;
   const int n = a.n, kp = (a.cols + 127) / 128 * 128, k_tiles = kp / 128;
@@ -345,15 +345,15 @@ __global__ void __launch_bounds__(kThreads) row_copy_kernel(RowQuantArgs a) {
 
 }  // namespace rq
 
-// GEMM2 B tiles (params.cuh layout) from GEMM1's BF16 rows (RowQuantArgs: in, in_ld, rows, cols,
-// n, the routing and out_tiles; in_f16 must be 0, the scale and fq fields are not used).
+// GEMM2 B tiles (params.cuh layout) from GEMM1's BF16 or FP16 rows (RowQuantArgs: in, in_ld, rows, cols,
+// n, the routing and out_tiles; in_f16 == out_f16, the scale and fq fields are not used).
 inline void launch_fp4_sm90_row_copy(const RowQuantArgs& a, cudaStream_t stream) {
   if (a.rows == 0) return;
   FLASHINFER_CHECK(a.rows > 0 && a.cols > 0 && a.cols % 8 == 0,
                    "row_copy: cols must be a positive multiple of 8, got ", a.cols);
   FLASHINFER_CHECK(a.n >= 8 && a.n <= 256 && (a.n % 8) == 0,
                    "row_copy: n must be a multiple of 8 in [8, 256], got ", a.n);
-  FLASHINFER_CHECK(a.in_f16 == 0 && a.out_f16 == 0, "row_copy: BF16 rows only");
+  FLASHINFER_CHECK(a.in_f16 == a.out_f16, "row_copy: a copy does not convert BF16 and FP16");
   FLASHINFER_CHECK(a.in != nullptr && a.out_tiles != nullptr,
                    "row_copy: in and out_tiles are required");
   FLASHINFER_CHECK(a.in_ld >= a.cols && a.in_ld % 8 == 0 &&

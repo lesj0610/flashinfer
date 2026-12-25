@@ -18,7 +18,7 @@
 // in FP32 from 0, one FMA per slot; slots without a local row (src_permuted -1) are skipped and
 // a null topk_weights is weight 1. Deterministic: the order depends on neither the routing nor
 // the launch. keep_unrouted: a token without a local row keeps its out row (all-to-all).
-// W4A16 modules (FP4_SM90_W4A16) follow the split-kernel reference's combine instead: the sum
+// W4A16 reference modules (FP4_SM90_W4A16_REF) follow the split-kernel reference's combine instead: the sum
 // starts at +0 and takes physical slot 0's term as mul.rn(term, w) only if slot 0 is local,
 // every later local slot as fma.rn(term, w, sum), explicit non-FTZ roundings (no contraction, no
 // flush: -use_fast_math's fmaf is fma.rn.ftz), so a skipped slot 0 leaves +0 and a -0 term
@@ -72,7 +72,7 @@ __device__ __forceinline__ void st8(T* p, const float (&f)[8]) {
   *reinterpret_cast<uint4*>(p) = w;
 }
 
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
 __device__ __forceinline__ float mul_rn(float a, float b) {
   float r;
   asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
         } else {
           f[0] = ld1(src);
         }
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
         if (a.fused) {
 #pragma unroll
           for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
           } else {
             f[0] = ld1(&seg[j]);
           }
-#if defined(FP4_SM90_W4A16)
+#if defined(FP4_SM90_W4A16_REF)
           if (a.fused) {
 #pragma unroll
             for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);

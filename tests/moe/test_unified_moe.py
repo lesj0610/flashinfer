@@ -609,10 +609,9 @@ class TestBackendOptions:
         opts = BackendOptions(
             candidates=(TrtllmBf16Config(), TrtllmFp8BlockConfig(), CutlassBf16Config())
         )
-        # SM90 is supported by CUTLASS BF16 but not the TRTLLM runners above.
+        # SM90 is supported by CUTLASS BF16 and TRTLLM block FP8, not TRTLLM BF16.
         valid = opts.valid_for(90)
-        assert len(valid) == 1
-        assert isinstance(valid[0], CutlassBf16Config)
+        assert [type(c) for c in valid] == [TrtllmFp8BlockConfig, CutlassBf16Config]
 
     def test_valid_for_blackwell(self):
         opts = BackendOptions(
@@ -634,7 +633,7 @@ class TestBackendOptions:
         assert TrtllmFp8PerTensorConfig.supported(100)
         assert TrtllmFp8PerTensorConfig.supported(103)
         assert TrtllmFp8PerTensorConfig.supported(107)
-        assert not TrtllmFp8PerTensorConfig.supported(90)
+        assert TrtllmFp8PerTensorConfig.supported(90)
         assert not TrtllmFp8PerTensorConfig.supported(120)
 
     def test_iteration(self):
@@ -5380,8 +5379,8 @@ def test_ranking_relevant_dimension_changes_both_cache_keys(dimension, override)
 # ---------------------------------------------------------------------------
 #
 # ``flashinfer.fused_moe.sm90`` runs these through the unified runners: TRT-LLM
-# (per token: SwiGLU, SwiGLUStep, ReLU2; per tensor: also SiTU; any
-# activation parameters; fused shared experts) and CuTe DSL (per token or per
+# (per token: SwiGLU, SwiGLUStep, ReLU2; per tensor: also GeGLU and SiTU;
+# any activation parameters; fused shared experts) and CuTe DSL (per token or per
 # tensor: SwiGLU at any alpha, beta, limit, GeGLU-tanh and ReLU2).  The guard tests need
 # no GPU; the accuracy tests need an SM90 GPU and compare each prepare -> pack
 # -> forward run with the PyTorch reference, plus a wrong-formula control.
@@ -5813,6 +5812,7 @@ class TestSm90Fp4RunnerGuards:
             (SwiGLUStep(limit=0.05), False),
             (SiTU(), False),
             (ReLU2(), False),
+            (GeGLU(), False),
         ],
     )
     def test_trtllm_accepts(self, monkeypatch, activation, per_token):
@@ -5821,7 +5821,7 @@ class TestSm90Fp4RunnerGuards:
 
     @pytest.mark.parametrize(
         ("activation", "per_token"),
-        [(GeGLU(), True), (GeGLU(), False), (SiTU(), True)],
+        [(GeGLU(), True), (SiTU(), True)],
     )
     def test_trtllm_still_rejects(self, monkeypatch, activation, per_token):
         runner = self._trtllm(monkeypatch, self._config(activation, per_token))
@@ -5960,23 +5960,21 @@ class TestSm90Fp4RunnerGuards:
 
     @pytest.mark.parametrize(
         "activation",
-        [SwiGLU(), GeGLU(), GeGLUTanh(), ReLU2()],
+        [
+            SwiGLU(),
+            SwiGLU(alpha=1.7, beta=1.0, limit=7.0),
+            GeGLU(),
+            GeGLUTanh(),
+            SwiGLUStep(),
+            SiTU(),
+            ReLU2(),
+        ],
         ids=lambda a: repr(a),
     )
     def test_cutlass_mxfp4_mxfp8_accepts(self, activation):
-        """MXFP4 x MXFP8 (W4A8) runs on SM90 for the activations without parameters."""
+        """MXFP4 x MXFP8 (W4A8) runs on SM90 for the runner's activations."""
         runner = self._w4a8(activation)
         assert runner._check_support() is None
-
-    @pytest.mark.parametrize(
-        "activation",
-        [SwiGLU(alpha=1.7, beta=1.0, limit=7.0), SwiGLUStep(), SiTU()],
-        ids=lambda a: repr(a),
-    )
-    def test_cutlass_mxfp4_mxfp8_still_rejects(self, activation):
-        runner = self._w4a8(activation)
-        with pytest.raises(NotImplementedError, match="SM90 FP4 MoE"):
-            runner._check_support()
 
     def test_cutlass_mxfp4_mxfp8_rejects_fused_shared_experts(self):
         routing = RoutingConfig(
@@ -6024,7 +6022,7 @@ class TestSm90Fp4RunnerGuards:
         seen = []
         monkeypatch.setattr(
             driver,
-            "cutlass_mxfp4_mxfp8_sm90_moe",
+            "cutlass_mxfp4_fp8_sm90_moe",
             lambda a: seen.append(a["quant_scales"]),
         )
         ones = torch.ones(experts)

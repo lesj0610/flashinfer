@@ -567,10 +567,11 @@ def _cudnn_moe_block_scale_grouped_gemm_plan_count(
     ``range(count)``. Like the plain query, it compiles every plan once and is
     refused while a CUDA graph is being captured.
     """
-    # SM8x: cuDNN has no block-scaled grouped GEMM, the plan-less SM8x dense GEMMs run; FP4 on
-    # SM90: the plan-less wgmma GEMM
+    # SM8x and SM90 have no cuDNN block-scaled grouped GEMM: the run functions below take the
+    # plan-less CUTLASS / wgmma kernels (on SM90, FP4 operands and alpha-less MXFP8)
     major = get_compute_capability(a.device)[0]
-    if major == 8 or (major == 9 and a.dtype in (torch.uint8, torch.float4_e2m1fn_x2)):
+    fp4 = a.dtype in (torch.uint8, torch.float4_e2m1fn_x2)
+    if major == 8 or (major == 9 and (fp4 or alpha is None)):
         return 0
     token_3d = a.unsqueeze(0)
     weight_3d = b.transpose(1, 2)

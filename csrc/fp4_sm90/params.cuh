@@ -24,6 +24,13 @@
 
 #include <cstdint>
 
+// FP4_SM90_W4A16: 16-bit activations as they are (no quantization, token scales or scale chain).
+// Its modules with FP4_SM90_W4A16_GENERIC keep the ordinary epilogue and finalize; without it
+// (FP4_SM90_W4A16_REF) both follow the split-kernel reference's arithmetic (cute_dsl).
+#if defined(FP4_SM90_W4A16) && !defined(FP4_SM90_W4A16_GENERIC)
+#define FP4_SM90_W4A16_REF
+#endif
+
 namespace flashinfer {
 namespace fp4_sm90 {
 
@@ -205,6 +212,9 @@ struct BSrc {
 
 struct EpiArgs {
   const float* alpha;      // per expert (MoE) or scalar (dense) fp32: weight global x input global
+  // gated GEMM1 with alpha1 [E, 2]: per expert fp32 alpha of the linear (up) half, alpha the
+  // gate's; null = alpha
+  const float* alpha_up;
   const float* tok_scale;  // per expanded row fp32 (token-wise recipes); null = none
   // Activation parameters, FP32 [E_local] each (cutlass_fused_moe's SwiGLU alpha / beta /
   // limit, SiTU beta / linear beta); null = the activation's default
@@ -223,7 +233,7 @@ struct EpiArgs {
   // rows of lora_ld values by token * top_k + slot (lora_row[output row]), [up; gate] lora_half
   // apart, added to the activation's inputs; null = none. act_out: the activation (before the
   // quantization) as rows of act_out_ld values by output row; null = none.
-  // Overlaid with GEMM2 fused-finalize reduction fields (out_tiled == 2) so EpiArgs stays 136 B.
+  // Overlaid with GEMM2's fused-finalize reduction fields (out_tiled == 2): no launch uses both.
   union {
     struct {
       const void* lora;
@@ -247,6 +257,7 @@ struct EpiArgs {
   uint8_t out_tiled;      // 1: GEMM2 input tiles (SW128); 0: row-major; 2: fused BF16x8 reduce
   uint8_t bias_f16;       // 1: FP16 bias, 0: BF16 bias
   uint8_t bias_trtllm;    // 1: TRT-LLM's FP32 bias on the weight's rows, accumulator units
+                          // (W4A16's generic module: output units)
   uint8_t fq_per_expert;  // 1: fq_global is [E_local] (TRT-LLM's per-expert scalars)
 #if defined(FP4_SM90_W4A16)
   // W4A16 modules: the activation constants of the host's w4a16_consts, by value (SwiGLU:
@@ -334,13 +345,8 @@ struct GemmArgs {
   // Last, so that no other member and no later kernel parameter (the tensor maps) moves.
   CrossN cross;
 };
-// W4A16 modules carry EpiArgs::w4a16_c / w4a16_flags (24 bytes more), so their tensor maps start at
-// the next 64-byte boundary.
-#if defined(FP4_SM90_W4A16)
+// The kernels' tensor maps start at the 64-byte boundary at or past sizeof(GemmArgs).
 static_assert(sizeof(GemmArgs) <= 384, "GemmArgs must keep the offset of the kernels' tensor maps");
-#else
-static_assert(sizeof(GemmArgs) <= 320, "GemmArgs must keep the offset of the kernels' tensor maps");
-#endif
 
 // Routing sort, tile list, activation quantization / dequantization (K1 prep.cuh).
 // Dense: topk_ids == null, top_k == 1, one expert.
@@ -391,7 +397,7 @@ struct PrepArgs {
   int32_t* tile_n0;       // [max_tiles]
   int32_t* num_tiles;     // device scalar
   void* x_tiles;          // B tiles of GEMM1 (layout above); null when GEMM1 gathers x directly
-  float* tok_scale;       // [tokens * top_k] by expanded row (per_token); null = none
+  float* tok_scale;       // [tokens] by token, written with per_token and quantize; null = none
   void* workspace;        // scratch owned by prep
   // GEMM2's own n-tile list when its n (n2) differs from n (MoE only); n2 = 0: GEMM2 shares n and
   // the list above, and prep does no more.
