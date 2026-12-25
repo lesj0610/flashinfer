@@ -55,16 +55,35 @@ enum class AFmt : uint8_t {
   // MXFP4 (E8M0 SF, 32 values) codes in row order, SF 128x4-swizzled (dense `mm_fp4` cudnn /
   // cute-dsl MXFP4).
   kMxfp4Swz128x4 = 4,
+  // MXFP8 weights (E4M3 bytes, UE8M0 SF, 32 values): codes [N, K] in row order, SF
+  // 128x4-swizzled (the column-major `b` of `mm_mxfp8` / `grouped_mm_mxfp8`). Raw MXFP8 path.
+  kMxfp8Swz128x4 = 5,
+  // The same with the TRTLLM row permutation on codes and SF (`mm_mxfp8` backend "trtllm").
+  kMxfp8TrtllmShuffled = 6,
+  // FP8 weights as prepare_low_latency_gemm_weights lays them out, (K / 128, N, 128): K block kb
+  // holds [N, 128] rows in the TRTLLM row permutation (`mm_fp8` backend "trtllm_low_latency").
+  // The module reads them with UE8M0 scales of 1 (the caller's tensor-wide scale is alpha).
+  kMxfp8TrtllmBlocked = 7,
 };
 
 enum class SfKind : uint8_t { kE4M3 = 0, kUE8M0 = 1 };
 
-__host__ __device__ constexpr SfKind sf_kind(AFmt f) {
-  return (f == AFmt::kMxfp4TrtllmShuffled || f == AFmt::kMxfp4Swz128x4) ? SfKind::kUE8M0
-                                                                        : SfKind::kE4M3;
+// FP8 (one byte per value) weight codes; every other format packs two FP4 values per byte.
+__host__ __device__ constexpr bool afmt_fp8(AFmt f) {
+  return f == AFmt::kMxfp8Swz128x4 || f == AFmt::kMxfp8TrtllmShuffled ||
+         f == AFmt::kMxfp8TrtllmBlocked;
 }
 
-// Number of FP4 values that share one scale byte.
+// Weight codes stored in K blocks of 128 values, (K / 128, N, 128), instead of [N, K] rows.
+__host__ __device__ constexpr bool afmt_kblocked(AFmt f) { return f == AFmt::kMxfp8TrtllmBlocked; }
+
+__host__ __device__ constexpr SfKind sf_kind(AFmt f) {
+  return (f == AFmt::kMxfp4TrtllmShuffled || f == AFmt::kMxfp4Swz128x4 || afmt_fp8(f))
+             ? SfKind::kUE8M0
+             : SfKind::kE4M3;
+}
+
+// Number of values that share one scale byte.
 __host__ __device__ constexpr int sf_block(AFmt f) {
   return sf_kind(f) == SfKind::kUE8M0 ? 32 : 16;
 }
@@ -96,12 +115,15 @@ enum class XFmt : uint8_t {
   kNvfp4Linear = 2,    // codes [T, K/2], E4M3 SF linear [T, K/16]
   kNvfp4Swz128x4 = 3,  // codes [T, K/2], E4M3 SF 128x4-swizzled
   kMxfp4Swz128x4 = 4,  // codes [T, K/2], UE8M0 SF (32 values) 128x4-swizzled
-  // MXFP8 (E4M3 values, UE8M0 SF per 32) for the raw MXFP4 weight path only (Cfg::kQ8): codes
+  // MXFP8 (E4M3 values, UE8M0 SF per 32) for the raw UE8M0 weight paths only (Cfg::kQ8): codes
   // [T, K] bytes, UE8M0 SF 128x4-swizzled. Not a dequantized-value format.
   kMxfp8Swz128x4 = 5,
   // NVFP4 codes [T, K/2], E4M3 SF 8x4-swizzled (tiles of 8 rows x 4 columns, the TRT-LLM dense
   // activation layout). Read by prep only.
   kNvfp4Swz8x4 = 6,
+  // kMxfp8Swz128x4 with the SF 8x4-swizzled (`mm_mxfp8(..., use_8x4_sf_layout=True)`). Read by
+  // prep only.
+  kMxfp8Swz8x4 = 7,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -143,14 +165,14 @@ __host__ __device__ constexpr bool epi_gemm2(int epi) { return (epi >> 7) & 1; }
 // Runtime arguments.
 // ---------------------------------------------------------------------------------------------
 struct ASrc {
-  const uint8_t* codes;         // FP4 codes
+  const uint8_t* codes;         // FP4 codes, or FP8 bytes (afmt_fp8)
   const uint8_t* sf;            // scale bytes (E4M3 / UE8M0)
   int64_t codes_expert_stride;  // bytes; 0 for dense
   int64_t sf_expert_stride;     // bytes; 0 for dense. 128x4: pad128(rows_phys) * pad4(sf_cols)
   int rows;                     // logical rows M (gated: 2 * half_rows)
   int rows_phys;                // physical rows per expert (padding included)
-  int k;                        // logical K (FP4 values per row)
-  int k_phys;                   // physical K per row (padding included); row bytes = k_phys / 2
+  int k;                        // logical K (values per row)
+  int k_phys;                   // physical K per row (padding included); row bytes: a_row_bytes()
   int half_rows;                // gated: rows of one half (physical, padding included); else 0
   int pair_g;                   // Pair::kGroupInterleave group size; else 0
   int num_experts;              // experts addressed by the codes / sf pointers (dense: 1)
@@ -167,8 +189,8 @@ struct BSrc {
   int64_t x_ld;   // elements between rows of x (tiled == 0 or 3), or bytes between rows (tiled == 2)
   uint8_t tiled;  // 0: row-major, 1: SW128 B tiles, 2: on-the-fly NVFP4 MoE gather (sa = x_sf),
                   // 3: flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k
-  // Cfg::kQ8: log2 correction of the e4m3 embeddings, 6 (MXFP8 activations: weights are
-  // E2M1 * 2^-6) or 12 (MXFP4 activations: both operands are E2M1 * 2^-6).
+  // Cfg::kQ8: log2 correction of the e4m3 embeddings (FP4 operands are embedded as E2M1 * 2^-6,
+  // FP8 operands are exact): 0 (FP8 x FP8), 6 (one FP4 operand) or 12 (MXFP4 x MXFP4).
   uint8_t q8_c;
   uint8_t x_sf_swz;   // tiled == 2: 0 = XFmt::kNvfp4Linear, 1 = XFmt::kNvfp4Swz128x4
   int32_t x_sf_cols;  // tiled == 2: scale columns per row (>= k / 16)
@@ -460,9 +482,10 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 // embedded into FP16 as they are (E2M1 * 2^-14, no scale applied, F16_ true); every k16 step is an
 // independent partial P (scale-d 0) that the FP32 accumulators take as acc += P * sw * sa, with sw
 // the weight scale of the row and sa the activation scale of the token.
-// With MXFP4 weights (UE8M0 SF) RAW_ is the Q8 path (kQ8, F16_ false): MXFP8 or MXFP4 activations,
-// e4m3 wgmma m64nNk32 on codes embedded as they are (E2M1 * 2^-6, MXFP8 activation bytes
-// unchanged), every k32 step an independent partial P, acc += P * 2^(e_w + e_a + c - 254).
+// With UE8M0 weight scales (MXFP4 or MXFP8 weights) RAW_ is the Q8 path (kQ8, F16_ false): MXFP8
+// (or, with MXFP4 weights, MXFP4) activations, e4m3 wgmma m64nNk32 on FP4 codes embedded as they
+// are (E2M1 * 2^-6) and FP8 bytes unchanged, every k32 step an independent partial P,
+// acc += P * 2^(e_w + e_a + c - 254).
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
           bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false, bool K256_ = false,
           bool TWO_CTA_ = false>
@@ -482,6 +505,8 @@ struct Cfg {
   // register file (grid 2 * num_sms).
   static constexpr bool kTwoCta = TWO_CTA_;
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
+  // 128 weight-code bytes per row and shared-memory stage (K256 FP4, or K128 FP8) instead of 64.
+  static constexpr bool kWideRow = kK256 || afmt_fp8(AF_);
 
   static constexpr int kTileK = kK256 ? 256 : 128;
   static constexpr int kConsumerWarpGroups = 2;
@@ -513,6 +538,8 @@ struct Cfg {
                 "kTwoCta is kN1 FP16 with CTA_M == 256 and N <= 24");
   static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,
                 "kRaw, kQ8 and kCrossN require power-of-two N");
+  static_assert(!afmt_fp8(AF_) || (kQ8 && kAPath == APath::kN1),
+                "FP8 weight codes are read by the raw e4m3 path only");
   static_assert(kAccPerThread <= 128, "accumulators per consumer thread exceed 128");
   static_assert(kStages >= 2, "at least two stages");
   static_assert(!kRaw || ((kQ8 ? !kF16 : kF16) && !kCrossN && kN >= 16 && kAccPerThread <= 64),

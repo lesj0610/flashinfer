@@ -634,14 +634,16 @@ def _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
-    if get_compute_capability(a.device)[0] == 8 and alpha is None:
+    major = get_compute_capability(a.device)[0]
+    if major in (8, 9) and alpha is None:
         if tactic != -1:
             return None  # beyond the plan count, which is 0
-        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_mxfp8
+        if major == 9:
+            from ...gemm.sm90_fp4_dense import sm90_grouped_mm_mxfp8 as grouped_mxfp8
+        else:
+            from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_mxfp8 as grouped_mxfp8
 
-        return sm8x_grouped_mm_mxfp8(
-            a, b, a_descale, b_descale, m_indptr, out_dtype, out
-        )
+        return grouped_mxfp8(a, b, a_descale, b_descale, m_indptr, out_dtype, out)
     token_cudnn_dtype = _to_cudnn_dtype(a.dtype)
     weight_cudnn_dtype = _to_cudnn_dtype(b.dtype)
     alpha_cudnn_dtype = _to_cudnn_dtype(alpha.dtype) if alpha is not None else None

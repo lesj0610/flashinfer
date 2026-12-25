@@ -61,6 +61,12 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                                         Optional<TensorView> scales_b) {
         runGemm(input, weight, output, scales_a, scales_b);
       });
+    } else if (name == "run_grouped_gemm") {
+      return Function::FromTyped([this](TensorView input, TensorView weight, TensorView output,
+                                        TensorView scales_a, TensorView scales_b,
+                                        TensorView m_offsets, int64_t expected_m) {
+        runGroupedGemm(input, weight, output, scales_a, scales_b, m_offsets, expected_m);
+      });
     } else if (name == "fp8_quantize_1x128") {
       return Function::FromTyped([this](TensorView input, TensorView outValueE4M3,
                                         TensorView outScaleFP8SF, bool use_ue8m0) {
@@ -173,6 +179,42 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
       runner->gemm(output_ptr, input_ptr, weight_ptr, shape_m, shape_n, shape_k, stream,
                    scales_a_ptr, scales_b_ptr);
     }
+  }
+
+  /**
+   * @brief Grouped W8A8 GEMM: rows [m_offsets[g], m_offsets[g + 1]) of input (M, K) against
+   * weight[g] (N, K). scales_a is (K / 128, P), group g's from column
+   * (m_offsets[g] + 31 g) / 32 * 32; scales_b is (G, ceil(N / 128), K / 128).
+   */
+  void runGroupedGemm(const TensorView& input, const TensorView& weight, const TensorView& output,
+                      const TensorView& scales_a, const TensorView& scales_b,
+                      const TensorView& m_offsets, int64_t expected_m) {
+    int64_t const shape_m = input.size(0);
+    int64_t const shape_k = input.size(1);
+    int64_t const num_groups = weight.size(0);
+    int64_t const shape_n = weight.size(1);
+
+    TVM_FFI_ICHECK(is_fp8_e4m3fn(input.dtype()) && is_fp8_e4m3fn(weight.dtype()))
+        << "input and weight must be fp8_e4m3fn";
+    TVM_FFI_ICHECK(shape_k == weight.size(2)) << "K dimension mismatch";
+    TVM_FFI_ICHECK(shape_k % 128 == 0) << "K must be a multiple of 128, (K=" << shape_k << ")";
+    TVM_FFI_ICHECK(shape_n % 64 == 0) << "N must be a multiple of 64, (N=" << shape_n << ")";
+    TVM_FFI_ICHECK(output.size(0) == shape_m && output.size(1) == shape_n)
+        << "output must be (M, N)";
+    TVM_FFI_ICHECK(m_offsets.size(0) == num_groups + 1) << "m_offsets must hold G + 1 offsets";
+    TVM_FFI_ICHECK(scales_a.size(0) == shape_k / 128 &&
+                   scales_a.size(1) >= (shape_m + 31 * num_groups) / 32 * 32)
+        << "scales_a shape mismatch";
+    TVM_FFI_ICHECK(scales_b.size(0) == num_groups && scales_b.size(1) == (shape_n + 127) / 128 &&
+                   scales_b.size(2) == shape_k / 128)
+        << "scales_b shape mismatch";
+
+    runner_fp8_fp8_->moeGemmPrequantized(
+        output.data_ptr(), reinterpret_cast<__nv_fp8_e4m3 const*>(input.data_ptr()),
+        weight.data_ptr(), reinterpret_cast<int64_t const*>(m_offsets.data_ptr()), num_groups,
+        expected_m, shape_m, scales_a.size(1), shape_n, shape_k, get_stream(input.device()),
+        reinterpret_cast<float const*>(scales_a.data_ptr()),
+        reinterpret_cast<float const*>(scales_b.data_ptr()));
   }
 
   void fp8_quantize_1x128(const TensorView input, TensorView valueE4M3, TensorView scaleFP8SF,

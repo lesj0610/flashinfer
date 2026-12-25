@@ -37,6 +37,12 @@ class AFmt(IntEnum):
     NVFP4_LINEAR_SF = 2
     MXFP4_TRTLLM_SHUFFLED = 3
     MXFP4_SWZ128X4 = 4
+    #: e4m3 bytes [N, K] with UE8M0 scales per 32: the dense ``mm_mxfp8`` weight
+    MXFP8_SWZ128X4 = 5
+    MXFP8_TRTLLM_SHUFFLED = 6
+    #: the same weight bytes as ``prepare_low_latency_gemm_weights`` lays them out,
+    #: (K / 128, N, 128): ``mm_fp8`` backend "trtllm_low_latency"
+    MXFP8_TRTLLM_BLOCKED = 7
 
 
 class Pair(IntEnum):
@@ -60,6 +66,9 @@ class XFmt(IntEnum):
     MXFP8_SWZ128X4 = 5
     #: NVFP4 codes with E4M3 scales 8x4-swizzled (the TRT-LLM dense activation layout): dense only
     NVFP4_SWZ8X4 = 6
+    #: MXFP8_SWZ128X4 with the UE8M0 scales 8x4-swizzled (``mm_mxfp8``'s
+    #: ``use_8x4_sf_layout``): dense only
+    MXFP8_SWZ8X4 = 7
 
 
 class Fq(IntEnum):

@@ -405,7 +405,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
     }
     ptx::cp_async_wait_all();
   } else {
-  const uint32_t tx = (a_tma ? uint32_t(Cfg::kCtaM * 64) : 0u) +
+  const uint32_t tx = (a_tma ? uint32_t(ASmem<Cfg>::kCodeBytes) : 0u) +
                       (kSfBulk ? uint32_t(ASmem<Cfg>::kSfBytes) : 0u) +
                       (b_bulk ? uint32_t(P::kBBytes + P::kSaBytes) : 0u);
 #pragma unroll 1
@@ -981,14 +981,15 @@ __device__ __forceinline__ void consumer_loop_raw(const GemmArgs& g, uint32_t sm
 }
 
 // ---------------------------------------------------------------------------------------------
-// Q8 consumer (Cfg::kQ8): MXFP4 weights x {MXFP8, MXFP4} activations, e4m3 wgmma m64nNk32
+// Q8 consumer (Cfg::kQ8): MXFP4 or MXFP8 weights x {MXFP8, MXFP4} activations, FP8 wgmma m64nNk32
 // ---------------------------------------------------------------------------------------------
-// Per k32 step: A = the weight codes embedded into e4m3 as they are (E2M1 * 2^-6, no scale), B =
+// Per k32 step: A = the weight codes embedded into e4m3 as they are (E2M1 * 2^-6, no scale; FP8
+// weights: their bytes), B =
 // the activation e4m3 bytes of prep (MXFP8 unchanged, MXFP4 embedded the same way), wgmma with
 // scale-d 0 gives the independent partial P of the step. With e_w, e_a the UE8M0 bytes of the
 // weight row and the token and c = BSrc::q8_c the step contributes P * 2^(e_w + e_a + c - 254):
 //   fast (every e_w in [17, 231] and every e_a of the K tile in [1, 254]; one warp vote per K
-//   tile):
+//   tile; FP8 weights with an e5m2 operand: e_w <= 217, above it t can pass FLT_MAX):
 //     t = P * 2^(e_w - 127 + c); acc = fma(t, 2^(e_a - 127), acc)    (t exact: an e5m2 B can make it subnormal, the module has no FTZ)
 //   slow (any other byte in the warp): E = e_w + e_a + c - 254 is split into two normal powers of
 //     two, 2^d1 for P and 2^d2 for the fma; acc is NaN for e_w or e_a == 255 (also for P == 0).
@@ -1005,7 +1006,14 @@ __device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t sme
   constexpr int kAcc = Cfg::kAccPerThread;
   constexpr int kTok = kN / 4;  // tokens (accumulator columns) per thread
   using Mma = ptx::WgmmaRS8<kN>;
-  static_assert(Cfg::kQ8 && !P::kN2, "q8 consumer: MXFP4 weights on the native A path");
+  static_assert(Cfg::kQ8 && !P::kN2, "q8 consumer: UE8M0 weights on the native A path");
+  constexpr bool kFp8W = afmt_fp8(Cfg::kAFmt);
+#if defined(FP4_SM90_Q8_E5M2) || defined(FP4_SM90_Q8_W_E5M2)
+  constexpr uint32_t kMaxEw = kFp8W ? 0xD9D9D9D9u : 0xE7E7E7E7u;  // e_w bytes of the fast path
+#else
+  constexpr uint32_t kMaxEw = 0xE7E7E7E7u;
+#endif
+  using AWord = std::conditional_t<kFp8W, uint2, uint32_t>;
 
   constexpr bool kCanSfBulk = (Cfg::kAPath == APath::kN1) && !Cfg::kQ8 && !Cfg::kRaw &&
                               (Cfg::kAFmt == AFmt::kNvfp4Swz128x4);
@@ -1019,6 +1027,9 @@ __device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t sme
   }
   const uint32_t staging = smem + uint32_t(P::kStagingOff);
   const uint32_t q4 = uint32_t(lane & 3) * 4u;
+  // FP8 rows: the thread's 8 bytes of k32 step S sit in 16-byte chunk 2 S + q8c at byte q8b.
+  const int q8c = (lane & 3) >> 1;
+  const uint32_t q8b = uint32_t(lane & 1) * 8u;
   // u16 scales of this thread's tokens (kN / 4 per step, kN / 2 bytes), then its flag bytes.
   const uint32_t sa_lane = uint32_t(P::kSaOff + (lane & 3) * (kN / 2));
   const uint32_t fl_lane = uint32_t(P::kSaOff + 8 * kN + (lane & 3) * (kN / 4));
@@ -1031,7 +1042,7 @@ __device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t sme
   float acc[kAcc];
   float part[kAcc];
   uint32_t areg[2][kM64][4];
-  uint32_t wv[kM64][2];  // raw weight words (rows g, g + 8) of the step being prepared
+  AWord wv[kM64][2];  // raw weight words (rows g, g + 8) of the step being prepared
 #pragma unroll
   for (int i = 0; i < kAcc; ++i) part[i] = 0.f;
   ptx::fence_operands(part);
@@ -1059,14 +1070,14 @@ __device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t sme
         vw[mi] = ptx::lds32(st + fr[mi].sf1);
       }
 
-      // One vote per K tile: any weight scale outside [17, 231] or any token flag (an activation
+      // One vote per K tile: any weight scale outside [17, kMaxEw] or any token flag (an activation
       // scale of 0 or 255 in one of the four steps) of any lane takes the whole warp to the slow
       // path for the four steps.
       uint32_t ext = 0;
 #pragma unroll
       for (int mi = 0; mi < kM64; ++mi) {
-        ext |= __vcmpltu4(uw[mi], 0x11111111u) | __vcmpgtu4(uw[mi], 0xE7E7E7E7u);
-        ext |= __vcmpltu4(vw[mi], 0x11111111u) | __vcmpgtu4(vw[mi], 0xE7E7E7E7u);
+        ext |= __vcmpltu4(uw[mi], 0x11111111u) | __vcmpgtu4(uw[mi], kMaxEw);
+        ext |= __vcmpltu4(vw[mi], 0x11111111u) | __vcmpgtu4(vw[mi], kMaxEw);
       }
       if constexpr (kN == 16) {
         ext |= ptx::lds32(st + fl_lane);
@@ -1086,20 +1097,32 @@ __device__ __forceinline__ void consumer_loop_q8(const GemmArgs& g, uint32_t sme
         constexpr int S = decltype(step)::value;
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) {
-          wv[mi][0] = ptx::lds32(st + a_chunk_offset(fr[mi], 0, S) + q4);
-          wv[mi][1] = ptx::lds32(st + a_chunk_offset(fr[mi], 1, S) + q4);
+          if constexpr (kFp8W) {
+            wv[mi][0] = ptx::lds64(st + a_chunk_offset(fr[mi], 0, 2 * S + q8c) + q8b);
+            wv[mi][1] = ptx::lds64(st + a_chunk_offset(fr[mi], 1, 2 * S + q8c) + q8b);
+          } else {
+            wv[mi][0] = ptx::lds32(st + a_chunk_offset(fr[mi], 0, S) + q4);
+            wv[mi][1] = ptx::lds32(st + a_chunk_offset(fr[mi], 1, S) + q4);
+          }
         }
       };
-      // A registers of one k32 step, a0 / a1: low nibbles (K 8 q + 2 i) of rows g / g + 8, a2 / a3:
-      // high nibbles (K 8 q + 2 i + 1).
+      // A registers of one k32 step, a0 / a1: even K (8 q + 2 i; FP4 low nibbles) of rows g / g + 8,
+      // a2 / a3: odd K (8 q + 2 i + 1; FP4 high nibbles).
       auto make_a = [&](auto step) {
         constexpr int S = decltype(step)::value;
 #pragma unroll
         for (int mi = 0; mi < kM64; ++mi) {
-          areg[S & 1][mi][0] = dq_raw8_lo(wv[mi][0]);
-          areg[S & 1][mi][1] = dq_raw8_lo(wv[mi][1]);
-          areg[S & 1][mi][2] = dq_raw8_hi(wv[mi][0]);
-          areg[S & 1][mi][3] = dq_raw8_hi(wv[mi][1]);
+          if constexpr (kFp8W) {
+            areg[S & 1][mi][0] = ptx::prmt(wv[mi][0].x, wv[mi][0].y, 0x6420u);
+            areg[S & 1][mi][1] = ptx::prmt(wv[mi][1].x, wv[mi][1].y, 0x6420u);
+            areg[S & 1][mi][2] = ptx::prmt(wv[mi][0].x, wv[mi][0].y, 0x7531u);
+            areg[S & 1][mi][3] = ptx::prmt(wv[mi][1].x, wv[mi][1].y, 0x7531u);
+          } else {
+            areg[S & 1][mi][0] = dq_raw8_lo(wv[mi][0]);
+            areg[S & 1][mi][1] = dq_raw8_lo(wv[mi][1]);
+            areg[S & 1][mi][2] = dq_raw8_hi(wv[mi][0]);
+            areg[S & 1][mi][3] = dq_raw8_hi(wv[mi][1]);
+          }
         }
       };
 

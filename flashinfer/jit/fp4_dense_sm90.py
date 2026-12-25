@@ -26,6 +26,9 @@ FP4_DENSE_SM90_A_FMTS = {
     "nvfp4_swz128x4": 1,
     "nvfp4_linear_sf": 2,
     "mxfp4_swz128x4": 4,
+    "mxfp8_swz128x4": 5,
+    "mxfp8_trtllm_shuffled": 6,
+    "mxfp8_trtllm_blocked": 7,
 }
 
 #: GEMM instantiation parts of ``csrc/fp4_dense_sm90.cu`` (tactic shape x APath), one source each
@@ -40,7 +43,7 @@ def gen_fp4_dense_sm90_module(
 
     One module per weight (wgmma A operand) format ``a_fmt`` (a name of
     ``FP4_DENSE_SM90_A_FMTS``) and per ``f16``, the wgmma B operand type (FP16 instead of
-    BF16; MXFP4 weights are BF16 only, their E8M0 scales overflow FP16). The output type is a
+    BF16; MX weights are BF16 only, their E8M0 scales overflow FP16). The output type is a
     runtime argument; ``f32_out`` builds a module of its own that writes the FP32 product
     instead (``mm_nvfp4_svdquant`` adds its low-rank term to it). The FP4 activation dequantization of the prep kernel runs in software
     (FLASHINFER_FP4_SOFTWARE_CVT).
@@ -54,19 +57,22 @@ def gen_fp4_dense_sm90_module(
     ``raw`` with MXFP4 weights (BF16 operand type, no FP16) is the e4m3 variant: the weight codes
     and an MXFP8 or MXFP4 x enter the tensor core as e4m3 bytes (k32 wgmma, no value restored and
     no conversion), and the UE8M0 scales of both sides are applied to the FP32 partial.
+    MXFP8 weights (``mm_mxfp8``) exist only in this variant, with an MXFP8 x.
     """
     if a_fmt not in FP4_DENSE_SM90_A_FMTS:
         raise ValueError(
             f"unknown SM90 dense FP4 weight format {a_fmt!r}; "
             f"expected one of {sorted(FP4_DENSE_SM90_A_FMTS)}"
         )
-    if f16 and a_fmt.startswith("mxfp4"):
+    if f16 and a_fmt.startswith("mxfp"):
         raise ValueError(
-            "SM90 dense MXFP4 weights need the BF16 wgmma operand (E8M0 scales overflow FP16)"
+            "SM90 dense MX weights need the BF16 wgmma operand (E8M0 scales overflow FP16)"
         )
+    if a_fmt.startswith("mxfp8") and not raw:
+        raise ValueError("SM90 dense MXFP8 weights have the raw e4m3 module only")
     if raw and not (f16 if a_fmt.startswith("nvfp4") else not f16):
         raise ValueError(
-            "the SM90 raw-code dense module is NVFP4 weights with FP16 operands or MXFP4 weights "
+            "the SM90 raw-code dense module is NVFP4 weights with FP16 operands or MX weights "
             "with e4m3 operands (f16 False)"
         )
     name = f"fp4_dense_sm90_{a_fmt}" + ("_f16" if f16 else "") + ("_raw" if raw else "")
@@ -99,9 +105,9 @@ def gen_fp4_dense_sm90_module(
         [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm90.cu", *parts],
         extra_cuda_cflags=sm90a_nvcc_flags + [f"-D{d}" for d in defines],
         extra_include_paths=[nv_internal, nv_internal / "include"],
-        # The MXFP4 raw (Q8) per-step ``fmaf`` must be a single non-FTZ RN
+        # The MX raw (Q8) per-step ``fmaf`` must be a single non-FTZ RN
         # FFMA: its product may land in the FP32 subnormal range and the
         # model relies on gradual underflow.  ``-use_fast_math`` would turn
         # every FFMA/FMUL into ``.FTZ``.
-        use_fast_math=not (raw and a_fmt.startswith("mxfp4")),
+        use_fast_math=not (raw and a_fmt.startswith("mxfp")),
     )

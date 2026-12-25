@@ -297,10 +297,10 @@ class Test_FlashInfer_RaggedBlockScaledBMM:
         backend,
     ):
         """cuTile ragged_block_scaled_bmm must match the native groupwise FP8 GEMM."""
-        if (  # SM8x runs it on its dense GEMM
+        if (  # SM8x and SM90 run it on their own GEMMs
             backend == "cutile"
             and not is_cuda_tile_available()
-            and get_compute_capability(torch.device("cuda:0"))[0] != 8
+            and get_compute_capability(torch.device("cuda:0"))[0] not in (8, 9)
         ):
             pytest.skip("cuda.tile not available")
         cc_major, cc_minor = get_compute_capability(torch.device("cuda:0"))

@@ -122,6 +122,13 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
     TVM_FFI_CHECK(!kGated || a.pair == Pair::kTrtllmW31, ValueError)
         << "SM90 FP4 GEMM: gated TRTLLM-shuffled weights use the w3/w1 row pairing";
   }
+  if (afmt_kblocked(kF)) {
+    TVM_FFI_CHECK(!kGated && a.num_experts == 1 && a.codes_expert_stride == 0 && a.k_phys == a.k &&
+                      a.k % 128 == 0,
+                  ValueError)
+        << "SM90 FP4 GEMM: K-blocked weights are one non-gated weight with K % 128 == 0, got K "
+        << a.k;
+  }
   if (a.pair == Pair::kTrtllmW31) {
     TVM_FFI_CHECK(afmt_trtllm(kF), ValueError)
         << "SM90 FP4 GEMM: the w3/w1 pairing needs TRTLLM-shuffled weights";
@@ -178,8 +185,9 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
   }
   if constexpr (Cfg::kQ8) {
     static_assert(Cfg::kAPath == APath::kN1, "the Q8 path reads the native A stage");
-    TVM_FFI_CHECK(b.q8_c == 6 || b.q8_c == 12, ValueError)
-        << "SM90 FP4 GEMM: the Q8 correction must be 6 (MXFP8 x) or 12 (MXFP4 x), got "
+    TVM_FFI_CHECK(afmt_fp8(kF) ? b.q8_c == 0 : (b.q8_c == 6 || b.q8_c == 12), ValueError)
+        << "SM90 FP4 GEMM: the Q8 correction must be 0 (FP8 weights, MXFP8 x), 6 (MXFP4 weights, "
+           "MXFP8 x) or 12 (MXFP4 weights and x), got "
         << int(b.q8_c);
     TVM_FFI_CHECK(a.k % 32 == 0, ValueError)
         << "SM90 FP4 GEMM: the Q8 path needs K % 32 == 0, got " << a.k;
@@ -226,7 +234,7 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   if (tiles == 0) return;
   TVM_FFI_CHECK(num_sms > 0, ValueError) << "SM90 FP4 GEMM: num_sms must be positive";
   CUtensorMap map0, map1;
-  make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kK256);
+  make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kWideRow);
   auto* kernel = fp4_sm90_gemm<Cfg>;
   cudaError_t err =
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));

@@ -43,13 +43,13 @@ namespace dense {
 constexpr AFmt kModuleAFmt = static_cast<AFmt>(FP4_DENSE_SM90_AFMT);
 constexpr bool kModuleF16 = FP4_DENSE_SM90_F16 != 0;
 // Raw-code module (Cfg::kRaw): NVFP4 weights x NVFP4 x as FP16 k16 partials with FP32 scales.
-// With MXFP4 weights (UE8M0 SF) it is the Q8 module (Cfg::kQ8): e4m3 k32 partials with FP32
-// scales, x is MXFP8 or MXFP4, B is not FP16.
+// With UE8M0 weight scales it is the Q8 module (Cfg::kQ8): e4m3 k32 partials with FP32 scales, B is
+// not FP16; x is MXFP8, or MXFP4 with MXFP4 weights.
 constexpr bool kModuleRaw = FP4_DENSE_SM90_RAW != 0;
 constexpr bool kModuleQ8 = kModuleRaw && sf_kind(kModuleAFmt) == SfKind::kUE8M0;
 static_assert(
     !kModuleRaw || (kModuleQ8 ? !kModuleF16 : kModuleF16),
-    "the raw-code path is the FP16 path (NVFP4 weights) or the e4m3 path (MXFP4 weights)");
+    "the raw-code path is the FP16 path (NVFP4 weights) or the e4m3 path (UE8M0 weight scales)");
 constexpr int kEpi = epi_code(Fq::kNone, 0, false, false);
 constexpr int kActIdentity = 9;  // ActivationType.Identity
 constexpr int kMaxStages = 32;
@@ -156,7 +156,10 @@ bool is_fp4_x(int64_t x_fmt) {
 }
 
 // An x that prep turns into B tiles: FP4 codes, or MXFP8 bytes (Q8 module only).
-bool is_prep_x(int64_t x_fmt) { return is_fp4_x(x_fmt) || x_fmt == int64_t(XFmt::kMxfp8Swz128x4); }
+bool is_prep_x(int64_t x_fmt) {
+  return is_fp4_x(x_fmt) || x_fmt == int64_t(XFmt::kMxfp8Swz128x4) ||
+         x_fmt == int64_t(XFmt::kMxfp8Swz8x4);
+}
 
 // B tiles written by prep for such an x (dense: ceil(M / n) n-tiles x ceil(K / 128) K tiles; a
 // row of a K tile is 256 bytes of 16-bit values, or 128 e4m3 bytes in the Q8 module).
@@ -262,7 +265,7 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   TVM_FFI_ICHECK(a.pair == Pair::kNone) << "a dense weight takes no gate/up pairing";
 
   const bool fp4_x = is_fp4_x(x_fmt);
-  const bool mx8_x = x_fmt == int64_t(XFmt::kMxfp8Swz128x4);
+  const bool mx8_x = x_fmt == int64_t(XFmt::kMxfp8Swz128x4) || x_fmt == int64_t(XFmt::kMxfp8Swz8x4);
   const bool prep_x = fp4_x || mx8_x;
   const int m = static_cast<int>(x.size(0));
   const int k = static_cast<int>(fp4_x ? 2 * x.size(1) : x.size(1));
@@ -271,14 +274,16 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
   TVM_FFI_ICHECK_EQ(out.size(1), a.rows) << "out must be [M, N] with N = the weight rows";
   TVM_FFI_ICHECK_EQ(out.stride(1), 1) << "out rows must be contiguous";
   TVM_FFI_ICHECK(x.stride(1) == 1) << "x rows must be contiguous";
-  if (kModuleQ8) {
+  if (afmt_fp8(kModuleAFmt)) {
+    TVM_FFI_ICHECK(mx8_x) << "the MXFP8-weight module takes an MXFP8 x (codes + UE8M0 scales)";
+  } else if (kModuleQ8) {
     TVM_FFI_ICHECK(x_fmt == int64_t(XFmt::kMxfp4Swz128x4) || mx8_x)
         << "the MXFP4-weight raw module takes an MXFP4 or MXFP8 x (codes + UE8M0 scales)";
   } else if (kModuleRaw) {
     TVM_FFI_ICHECK(x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4))
         << "the raw-code module takes an NVFP4 x (codes + E4M3 scales)";
   }
-  TVM_FFI_ICHECK(!mx8_x || kModuleQ8) << "an MXFP8 x is taken by the raw MXFP4-weight module only";
+  TVM_FFI_ICHECK(!mx8_x || kModuleQ8) << "an MXFP8 x is taken by a raw UE8M0-weight module only";
   if (prep_x) {
     TVM_FFI_ICHECK(x.dtype() == dl_uint8 && x_sf.has_value())
         << "an FP4 / MXFP8 x is uint8 codes + scales";
@@ -361,9 +366,9 @@ void fp4_dense_sm90_run(TensorView x, Optional<TensorView> x_sf, int64_t x_fmt, 
       prep.raw = 1;
       prep.x_sa_tiles = sa;
       g.b.sa = sa;
-      // log2 of the e4m3 embedding of the weights (E2M1 * 2^-6) and of the x codes: MXFP8 bytes
-      // are exact (+0 beyond the weights' 6), an FP4 x is E2M1 * 2^-6 too (+12 in all).
-      if (kModuleQ8) g.b.q8_c = mx8_x ? 6 : 12;
+      // log2 of the e4m3 embeddings: FP4 codes are E2M1 * 2^-6 (+6 per FP4 operand), FP8 bytes
+      // are exact.
+      if (kModuleQ8) g.b.q8_c = (afmt_fp8(kModuleAFmt) ? 0 : 6) + (mx8_x ? 0 : 6);
     }
     launch_fp4_sm90_prep(prep, stream);
     g.b.x = workspace.data_ptr();

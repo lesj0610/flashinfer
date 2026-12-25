@@ -58,15 +58,32 @@ _NVFP4_X_FMTS = (XFmt.NVFP4_LINEAR, XFmt.NVFP4_SWZ128X4)
 
 @functools.cache
 def get_fp4_moe_sm90_raw_module(
-    act: int, q8: bool = False, f32_out: bool = False, e5m2: bool = False
+    act: int,
+    q8: bool = False,
+    f32_out: bool = False,
+    e5m2: bool = False,
+    fp8w: bool = False,
+    w_e5m2: bool = False,
 ):
     """The raw-code module of an ``ActivationType`` (built on first use, not ahead of time);
     ``q8``: the MXFP4-weight module (e4m3 wgmma, MXFP8 / MXFP4 activations); ``f32_out``: the
     variant whose GEMM1 writes FP32 rows; ``e5m2``: the one whose GEMM1 reads e5m2 MXFP8
-    activations."""
+    activations; ``fp8w``: the q8 one of 128x4 MXFP8 weights (GEMM1), ``w_e5m2``: e5m2 ones."""
     return gen_fp4_moe_sm90_module(
-        act=int(act), raw=True, q8=q8, f32_out=f32_out, e5m2=e5m2
+        act=int(act),
+        raw=True,
+        q8=q8,
+        f32_out=f32_out,
+        e5m2=e5m2,
+        fp8w=fp8w,
+        w_e5m2=w_e5m2,
     ).build_and_load()
+
+
+def _fp8_weight(w: Sm90WeightView) -> Tuple[bool, bool]:
+    """``(fp8w, w_e5m2)`` of ``get_fp4_moe_sm90_raw_module``: MXFP8 weights (their codes the
+    FP8 bytes), e5m2 ones by the codes' dtype."""
+    return AFmt(w.a_fmt) == AFmt.MXFP8_SWZ128X4, w.codes.dtype == torch.float8_e5m2
 
 
 def _is_q8(w1: Sm90WeightView, w2: Sm90WeightView) -> bool:
@@ -102,10 +119,12 @@ def sm90_fp4_moe_raw_workspace(
     q8: bool = False,
     f32_out: bool = False,
     e5m2: bool = False,
+    fp8w: bool = False,
+    w_e5m2: bool = False,
 ) -> torch.Tensor:
     """Workspace bytes of one raw call (``k``: GEMM K, ``n``: its tactic's N tile; ``q8``: the
     MXFP4-weight module; ``f32_out`` / ``e5m2``: its GEMM1 variants)."""
-    module = get_fp4_moe_sm90_raw_module(act, q8, f32_out, e5m2)
+    module = get_fp4_moe_sm90_raw_module(act, q8, f32_out, e5m2, fp8w, w_e5m2)
     size = module.fp4_moe_sm90_raw_workspace_bytes(
         tokens, top_k, num_local_experts, k, n, with_tok
     )
@@ -134,6 +153,7 @@ def _stage_tactics(
     stage: int,
     f32_out: bool = False,
     e5m2: bool = False,
+    w_e5m2: bool = False,
 ) -> Tuple[SM90_TACTIC, ...]:
     """Built (cta_m, n, stages) shapes of one GEMM of the raw module (``stage`` 1 or 2); the
     weights' format picks the module's variant, the A path its shapes (none for the n2 path of
@@ -141,7 +161,7 @@ def _stage_tactics(
     flat = [
         int(v)
         for v in get_fp4_moe_sm90_raw_module(
-            act, q8, f32_out, e5m2
+            act, q8, f32_out, e5m2, a_fmt == AFmt.MXFP8_SWZ128X4, w_e5m2
         ).fp4_moe_sm90_tactics(True, a_fmt, a_fmt, a_path, stage)
     ]
     return tuple((flat[i], flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3))
@@ -197,7 +217,8 @@ class Sm90RawMoeRunner(TunableRunner):
         self.x_fmt, self.num_experts = x_fmt, num_experts
         self.local_expert_offset, self.a_path = local_expert_offset, int(a_path)
         self.keep_unrouted = keep_unrouted
-        self.q8 = AFmt(w.a_fmt) in _MXFP4_WEIGHTS
+        self.fp8w, self.w_e5m2 = _fp8_weight(w)
+        self.q8 = self.fp8w or AFmt(w.a_fmt) in _MXFP4_WEIGHTS
         self.key = (
             "sm90_raw_moe",
             stage,
@@ -208,7 +229,7 @@ class Sm90RawMoeRunner(TunableRunner):
             local_expert_offset,
             self.a_path,
             keep_unrouted,
-        )
+        ) + (("w_e5m2",) if self.w_e5m2 else ())
 
     def __hash__(self) -> int:
         return hash(self.key)
@@ -226,7 +247,7 @@ class Sm90RawMoeRunner(TunableRunner):
             self.a_path,
             self.keep_unrouted,
             tuple(None if t is None else t.dtype for t in inputs),
-        )
+        ) + (("w_e5m2",) if self.w_e5m2 else ())
 
     def get_valid_tactics(
         self, inputs, profile: Optional[OptimizationProfile] = None
@@ -242,6 +263,7 @@ class Sm90RawMoeRunner(TunableRunner):
                 self.stage,
                 f32_out,
                 e5m2,
+                self.w_e5m2,
             )
         )
 
@@ -430,16 +452,19 @@ def sm90_fp4_moe_raw_g1(
     ``x`` (codes ``[T, H/2]``, E4M3 scales linear or 128x4); MXFP4 weights take MXFP4 (codes
     ``[T, H/2]``) or MXFP8 (e4m3 bytes ``[T, H]``) ``x`` with 128x4-swizzled UE8M0 scales.
     MXFP8 ``x`` may also be e5m2: pass it as a float8_e5m2 tensor (the dtype picks the module).
+    MXFP8 weights (128x4, ``w1.codes`` e4m3 bytes or a float8_e5m2 tensor) take MXFP8 ``x``.
     ``alpha1`` FP32 [num_local_experts]. ``tactic`` -1: the autotuner's (see the module
     docstring); ``workspace`` None: allocated for the tactic. ``lead_unrouted``: the unrouted
     entries' rows come first, so with ``top_k`` 1, expert-sorted ids and only leading ones
     unrouted, row ``t`` of ``rows_out`` is token ``t``'s. ``x_sf_row_off`` (int32 [E], MXFP4
     weights): token ``t`` of expert ``e`` reads scale row ``t + x_sf_row_off[e]`` of ``x_sf``."""
-    q8 = AFmt(w1.a_fmt) in _MXFP4_WEIGHTS
-    if x_fmt not in (_Q8_X_FMTS if q8 else _NVFP4_X_FMTS):
+    fp8w, w_e5m2 = _fp8_weight(w1)
+    q8 = fp8w or AFmt(w1.a_fmt) in _MXFP4_WEIGHTS
+    x_fmts = (XFmt.MXFP8_SWZ128X4,) if fp8w else _Q8_X_FMTS if q8 else _NVFP4_X_FMTS
+    if x_fmt not in x_fmts:
         raise ValueError(
             f"{AFmt(w1.a_fmt).name} weights take "
-            f"{[f.name for f in (_Q8_X_FMTS if q8 else _NVFP4_X_FMTS)]} activations, got {x_fmt!r}"
+            f"{[f.name for f in x_fmts]} activations, got {x_fmt!r}"
         )
     e5m2 = x.dtype == torch.float8_e5m2
     if e5m2 and x_fmt != XFmt.MXFP8_SWZ128X4:
@@ -465,8 +490,11 @@ def sm90_fp4_moe_raw_g1(
             q8,
             f32_out,
             e5m2,
+            fp8w,
+            w_e5m2,
         )
-    get_fp4_moe_sm90_raw_module(act, q8, f32_out, e5m2).fp4_moe_sm90_run_raw_g1(
+    module = get_fp4_moe_sm90_raw_module(act, q8, f32_out, e5m2, fp8w, w_e5m2)
+    module.fp4_moe_sm90_run_raw_g1(
         x.view(torch.uint8) if x.dtype in _FP8_DTYPES else x,  # bytes
         _bytes(x_sf),
         int(x_fmt),

@@ -42,6 +42,7 @@ from ..api_logging import _is_current_stream_capturing
 from ..autotuner import AutoTuner, OptimizationProfile, TunableRunner
 from ..fused_moe.sm90.spec import AFmt, Pair, Sm90WeightView, XFmt
 from ..jit.fp4_dense_sm90 import gen_fp4_dense_sm90_module
+from ..trtllm_low_latency_gemm import _LLGEMM_TUNING_CONFIG
 
 __all__ = [
     "SM90_DENSE_TACTICS",
@@ -50,8 +51,11 @@ __all__ = [
     "sm90_dense_weight_view",
     "sm90_fp4_dense",
     "sm90_grouped_mm_fp4",
+    "sm90_grouped_mm_mxfp8",
+    "sm90_bmm_mxfp8",
     "sm90_mm_bf16_fp4",
     "sm90_mm_fp4",
+    "sm90_trtllm_fp8_gemm",
 ]
 
 #: Tactic shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
@@ -67,7 +71,22 @@ _DENSE_A_FMTS = {
     AFmt.NVFP4_SWZ128X4: "nvfp4_swz128x4",
     AFmt.NVFP4_LINEAR_SF: "nvfp4_linear_sf",
     AFmt.MXFP4_SWZ128X4: "mxfp4_swz128x4",
+    AFmt.MXFP8_SWZ128X4: "mxfp8_swz128x4",
+    AFmt.MXFP8_TRTLLM_SHUFFLED: "mxfp8_trtllm_shuffled",
+    AFmt.MXFP8_TRTLLM_BLOCKED: "mxfp8_trtllm_blocked",
 }
+_MXFP8_A_FMTS = (
+    AFmt.MXFP8_SWZ128X4,
+    AFmt.MXFP8_TRTLLM_SHUFFLED,
+    AFmt.MXFP8_TRTLLM_BLOCKED,
+)
+_SHUFFLED_A_FMTS = (
+    AFmt.NVFP4_TRTLLM_SHUFFLED,
+    AFmt.MXFP8_TRTLLM_SHUFFLED,
+    AFmt.MXFP8_TRTLLM_BLOCKED,
+)
+# values per scale byte
+_BLOCK32_A_FMTS = (AFmt.MXFP4_SWZ128X4, *_MXFP8_A_FMTS)
 _ACT_LAYOUTS = {
     "128x4": XFmt.NVFP4_SWZ128X4,
     "8x4": XFmt.NVFP4_SWZ8X4,
@@ -120,6 +139,31 @@ def _ones(device: torch.device) -> torch.Tensor:
     return value
 
 
+_unit_sf_cache: dict = {}
+
+
+def _unit_sf(device: torch.device, nbytes: int) -> torch.Tensor:
+    """At least ``nbytes`` UE8M0 scale bytes of 1.0 (127), for FP8 operands that carry no
+    block scales. Sizes are powers of two and no buffer is released, so a kernel or a captured
+    CUDA graph never reads freed memory."""
+    size = max(1 << 20, 1 << (nbytes - 1).bit_length())
+    key = (device.type, device.index, size)
+    value = _unit_sf_cache.get(key)
+    if value is None:
+        if _is_current_stream_capturing():
+            raise RuntimeError(
+                "SM90 FP8 GEMM needs a constant on the device; run one call of this shape "
+                "before capturing it in a CUDA graph."
+            )
+        # filled on a stream of its own and waited for, so any stream may read it
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            value = torch.full((size,), 127, dtype=torch.uint8, device=device)
+        stream.synchronize()
+        _unit_sf_cache[key] = value
+    return value
+
+
 def _pad(x: int, y: int) -> int:
     return -(-x // y) * y
 
@@ -138,7 +182,7 @@ def _flat_bytes(t: torch.Tensor, nbytes: int) -> torch.Tensor:
 def _sf_bytes_needed(a_fmt: AFmt, rows: int, k: int) -> int:
     if a_fmt == AFmt.NVFP4_LINEAR_SF:
         return rows * (k // 16)
-    block = 32 if a_fmt == AFmt.MXFP4_SWZ128X4 else 16
+    block = 32 if a_fmt in _BLOCK32_A_FMTS else 16
     return _pad(rows, 128) * _pad(-(-k // block), 4)
 
 
@@ -147,25 +191,27 @@ def sm90_dense_weight_view(
 ) -> Sm90WeightView:
     """The ``Sm90WeightView`` of a dense weight as an SM100+ entry point prepared it (a
     description of the caller's bytes: no copy). ``codes`` holds the ``rows * k / 2`` bytes
-    of uint8 ``[rows, k / 2]`` and ``sf`` the scale bytes of ``a_fmt``; a layout the format
-    does not describe is rejected."""
+    of uint8 ``[rows, k / 2]`` (MXFP8 formats: the ``rows * k`` bytes of e4m3
+    ``[rows, k]``) and ``sf`` the scale bytes of ``a_fmt``; a layout the format does not
+    describe is rejected."""
     if a_fmt not in _DENSE_A_FMTS:
         raise ValueError(f"SM90 dense FP4 has no weight format {a_fmt!r}")
-    block = 32 if a_fmt == AFmt.MXFP4_SWZ128X4 else 16
+    block = 32 if a_fmt in _BLOCK32_A_FMTS else 16
     if rows <= 0 or k <= 0 or k % block:
         raise ValueError(
             f"{entry}: N = {rows} and K = {k} must be positive, K % {block} == 0"
         )
-    if a_fmt == AFmt.NVFP4_TRTLLM_SHUFFLED and rows % 32:
+    if a_fmt in _SHUFFLED_A_FMTS and rows % 32:
         raise ValueError(
             f"{entry}: a shuffled weight needs N % 32 == 0, got N = {rows}"
         )
     if not codes.is_contiguous():
         raise ValueError(f"{entry}: the packed weight must be contiguous")
-    if codes.numel() * codes.element_size() != rows * k // 2:
+    code_bytes = rows * k if a_fmt in _MXFP8_A_FMTS else rows * k // 2
+    if codes.numel() * codes.element_size() != code_bytes:
         raise ValueError(
             f"{entry}: the packed weight holds {codes.numel() * codes.element_size()} bytes, "
-            f"expected {rows * k // 2} for N = {rows}, K = {k}"
+            f"expected {code_bytes} for N = {rows}, K = {k}"
         )
     need = _sf_bytes_needed(a_fmt, rows, k)
     have = sf.numel() * sf.element_size()
@@ -179,7 +225,7 @@ def sm90_dense_weight_view(
         entry=entry,
         a_fmt=a_fmt,
         pair=Pair.NONE,
-        codes=_flat_bytes(codes, rows * k // 2),
+        codes=_flat_bytes(codes, code_bytes),
         sf=_flat_bytes(sf, need),
         num_experts=1,
         rows=rows,
@@ -238,17 +284,24 @@ def _run(
 ) -> None:
     m = a.shape[0]
     block_mx = w.a_fmt == AFmt.MXFP4_SWZ128X4
-    mx8 = raw and block_mx and a.dtype == torch.float8_e4m3fn
+    fp8_w = w.a_fmt in _MXFP8_A_FMTS
+    mx8 = raw and (block_mx or fp8_w) and a.dtype == torch.float8_e4m3fn
+    if fp8_w and not mx8:
+        raise ValueError(
+            "MXFP8 weights take an MXFP8 (float8_e4m3fn) activation on the raw path"
+        )
     if raw and not (a.dtype == torch.uint8 or mx8):
         raise ValueError(
             "the raw-code path takes an NVFP4 activation for NVFP4 weights, and an MXFP4 "
             "(uint8 codes) or MXFP8 (float8_e4m3fn) activation for MXFP4 weights, each "
             "with block scales"
         )
-    if mx8:  # e4m3 bytes [M, K] with UE8M0 scales per 32 (raw MXFP4-weight path)
-        if a_sf is None or a_layout != "128x4":
+    if mx8:  # e4m3 bytes [M, K] with UE8M0 scales per 32 (raw e4m3 path)
+        # 8x4-swizzled activation scales: mm_mxfp8's use_8x4_sf_layout (MXFP8 weights)
+        if a_sf is None or a_layout not in (("128x4", "8x4") if fp8_w else ("128x4",)):
             raise ValueError(
-                "an MXFP8 activation takes 128x4-swizzled UE8M0 block scales"
+                "an MXFP8 activation takes swizzled UE8M0 block scales (128x4, or 8x4 "
+                "with MXFP8 weights)"
             )
         if not a.is_contiguous() or not a_sf.is_contiguous():
             raise ValueError(
@@ -256,12 +309,15 @@ def _run(
             )
         k = a.shape[1]
         f16 = False
-        x_fmt, block = XFmt.MXFP8_SWZ128X4, 32
-        need = _pad(m, 128) * _pad(-(-k // block), 4)
+        if a_layout == "8x4":
+            x_fmt, row_pad = XFmt.MXFP8_SWZ8X4, 8
+        else:
+            x_fmt, row_pad = XFmt.MXFP8_SWZ128X4, 128
+        need = _pad(m, row_pad) * _pad(-(-k // 32), 4)
         if a_sf.numel() * a_sf.element_size() < need:
             raise ValueError(
                 f"the activation block scales hold {a_sf.numel() * a_sf.element_size()} "
-                f"bytes, expected at least {need} for the 128x4 layout"
+                f"bytes, expected at least {need} for the {a_layout} layout"
             )
         x_sf = _flat_bytes(a_sf, need)
         a = a.view(torch.uint8)
@@ -687,8 +743,253 @@ def sm90_mm_fp4(
 
 
 # ---------------------------------------------------------------------------------------------
+# mm_mxfp8 (MXFP8 x MXFP8)
+# ---------------------------------------------------------------------------------------------
+
+
+def sm90_mxfp8_runner(
+    device: torch.device, use_shuffled_weight: bool, use_8x4_sf_layout: bool
+) -> Sm90Fp4DenseRunner:
+    """The runner of every ``mm_mxfp8`` backend on SM90 (after the backend's requirement
+    check): the raw e4m3 wgmma GEMM of ``a`` ``(M, K)`` against the weight ``b`` ``(K, N)``,
+    the column-major view of ``(N, K)`` bytes. ``use_shuffled_weight``: ``b`` and its scales
+    in the trtllm backend's row shuffle. Only that backend takes 8x4 activation scales."""
+    if use_8x4_sf_layout and not use_shuffled_weight:
+        raise ValueError(
+            "mm_mxfp8 on SM90 takes 8x4-swizzled activation scales with the 'trtllm' "
+            "backend only; use mxfp8_quantize(..., is_sf_swizzled_layout=True)."
+        )
+    a_fmt = AFmt.MXFP8_TRTLLM_SHUFFLED if use_shuffled_weight else AFmt.MXFP8_SWZ128X4
+    a_layout = "8x4" if use_8x4_sf_layout else "128x4"
+    _ones(device)  # the constant alpha exists before any CUDA graph capture
+
+    def unpack(inputs):
+        a, b, a_sf, b_sf = inputs[:4]
+        codes = b.t()
+        if not codes.is_contiguous():
+            raise ValueError(
+                "SM90 mm_mxfp8 requires b as the column-major (K, N) view of a contiguous "
+                "(N, K) weight (pass w_mx.t())"
+            )
+        if b_sf.dim() != 1 or not b_sf.is_contiguous():
+            raise ValueError("SM90 mm_mxfp8 requires contiguous 1D swizzled b_descale")
+        w = sm90_dense_weight_view(
+            "mm_mxfp8", a_fmt, codes, b_sf, int(b.shape[1]), int(b.shape[0])
+        )
+        return a, a_sf, w, None, a_layout
+
+    # inputs: a, b, a_descale, b_descale, out_dtype, out, workspace
+    key = ("mm_mxfp8", use_shuffled_weight, a_layout)
+    return Sm90Fp4DenseRunner(key, unpack, 5, 4, raw=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# mm_fp8 backend "trtllm_low_latency"
+# ---------------------------------------------------------------------------------------------
+
+
+def sm90_trtllm_fp8_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    alpha: Optional[torch.Tensor],
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``out = alpha * a @ W^T`` for e4m3 ``a`` ``(M, K)`` and the weight ``W`` ``(N, K)`` that
+    ``prepare_low_latency_gemm_weights`` laid out as ``b`` ``(K / 128, N, 128)``; ``alpha`` is
+    a scalar (1 when None). The raw e4m3 wgmma GEMM with block scales of 1."""
+    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+        raise ValueError("trtllm_low_latency mm_fp8 requires e4m3 operands")
+    if a.dim() != 2 or b.dim() != 3 or b.shape[2] != 128:
+        raise ValueError(
+            "trtllm_low_latency mm_fp8 requires a (M, K) and the weight prepared by "
+            "prepare_low_latency_gemm_weights, shape (k // 128, n, 128)"
+        )
+    k, n = a.shape[1], b.shape[1]
+    if b.shape[0] * 128 != k:
+        raise ValueError(f"a has K = {k} but the weight has K = {b.shape[0] * 128}")
+    if n % 32:
+        raise ValueError(f"trtllm_low_latency mm_fp8 requires N % 32 == 0, got N = {n}")
+    if not a.is_contiguous():
+        raise ValueError("trtllm_low_latency mm_fp8 on SM90 requires contiguous a")
+    if alpha is not None and alpha.numel() != 1:
+        raise ValueError("FP8 GEMM scales must be scalar (tensorwide FP32)")
+    device = a.device
+    _ones(device)  # the constant alpha exists before any CUDA graph capture
+
+    def unpack(inputs):
+        a, b, alpha = inputs[:3]
+        m, k = a.shape
+        cols = _pad(-(-k // 32), 4)
+        sf = _unit_sf(device, max(_pad(m, 128), _pad(b.shape[1], 128)) * cols)
+        w = sm90_dense_weight_view(
+            "mm_fp8", AFmt.MXFP8_TRTLLM_BLOCKED, b, sf, int(b.shape[1]), int(k)
+        )
+        return a, sf, w, alpha, "128x4"
+
+    inputs = [a, b, _ones(device) if alpha is None else alpha, out, out.dtype]
+    runner = Sm90Fp4DenseRunner(
+        ("mm_fp8", "trtllm_low_latency"), unpack, 3, 4, raw=True
+    )
+    return _tune("mm_fp8_sm90_trtllm", runner, _LLGEMM_TUNING_CONFIG, inputs, out)
+
+
+# ---------------------------------------------------------------------------------------------
 # grouped_mm_fp4 (W4A4, one weight per group)
 # ---------------------------------------------------------------------------------------------
+
+
+# block_scale_type: a's x format and b's weight kind
+_SCALED_KINDS = {
+    "nvfp4": (XFmt.NVFP4_SWZ128X4, "nvfp4"),
+    "mxfp4": (XFmt.MXFP4_SWZ128X4, "mxfp4"),
+    "mxfp8": (XFmt.MXFP8_SWZ128X4, "mxfp8"),
+    "mixed": (XFmt.MXFP8_SWZ128X4, "mxfp4"),
+}
+
+
+def _sm90_rows_gemm(
+    block_scale_type: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_sf: torch.Tensor,
+    b_sf: torch.Tensor,
+    ids: torch.Tensor,
+    alpha: torch.Tensor,
+    out: torch.Tensor,
+    lead_unrouted: bool,
+) -> None:
+    """``out``'s rows ``alpha[g] * (a[t] @ b[g]^T)`` with ``g = ids[t]`` (ids in group order):
+    the FP4 MoE GEMM1 (``sm90_fp4_moe_raw_g1``, identity activation, one group per row).
+    ``a`` ``(M, K_A)`` and ``b`` ``(G, N, K_B)`` as ``block_scale_type`` packs them, ``a_sf`` and
+    ``b_sf`` their 128x4-swizzled scale bytes, each group's ``pad128(N) * pad4(K / VEC)``. An id
+    outside ``[0, G)`` gets no output row (``lead_unrouted``: leading ones keep theirs)."""
+    from ..fused_moe.sm90.raw import sm90_fp4_moe_raw_g1
+    from ..fused_moe.sm90.weights import sm90_weight_view
+    from ..tllm_enums import ActivationType
+
+    x_fmt, kind = _SCALED_KINDS[block_scale_type]
+    if x_fmt == XFmt.MXFP8_SWZ128X4:
+        k = int(a.shape[1])
+    else:
+        a, k = a.view(torch.uint8), 2 * int(a.shape[1])
+    groups, n, m = int(b.shape[0]), int(b.shape[1]), int(a.shape[0])
+    per = _pad(n, 128) * _pad(k // (16 if kind == "nvfp4" else 32), 4)
+    b_sf = b_sf.reshape(-1)[: groups * per].view(torch.uint8)
+    if kind == "mxfp8":
+        w = Sm90WeightView(
+            "grouped_mm_mxfp8",
+            AFmt.MXFP8_SWZ128X4,
+            Pair.NONE,
+            codes=b.contiguous(),
+            sf=b_sf,
+            num_experts=groups,
+            rows=n,
+            rows_phys=n,
+            k=k,
+            k_phys=k,
+            codes_expert_stride=n * k,
+            sf_expert_stride=per,
+        )
+    else:
+        w = sm90_weight_view(
+            "cute_dsl",
+            b.contiguous().view(torch.uint8),
+            b_sf.reshape(groups, per),
+            rows=n,
+            k=k,
+            gated=False,
+            scale_kind=kind,
+        )
+    sm90_fp4_moe_raw_g1(
+        ActivationType.Identity,
+        a.contiguous(),
+        a_sf.reshape(-1),
+        x_fmt,
+        ids.to(torch.int32)[:, None],
+        groups,
+        0,
+        w,
+        alpha,
+        None,
+        torch.empty(m, dtype=torch.int32, device=a.device),
+        out,
+        lead_unrouted=lead_unrouted,
+    )
+
+
+def sm90_masked_scaled_bmm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    block_scale_type: str,
+    max_m_device: Optional[torch.Tensor],
+    transpose_a: bool,
+    transpose_b: bool,
+    out_dtype: Optional[torch.dtype],
+) -> torch.Tensor:
+    """``masked_scaled_bmm`` on SM90, as ``sm8x_masked_scaled_bmm``: ``c[q, :masked_m[q]] =
+    a[q] @ b[q]^T``, ``c[q]``'s other rows unwritten."""
+    from .fp8_gemm_sm8x import _masked_scaled_operands
+
+    c, t, masked_m, sf = _masked_scaled_operands(
+        a, b, a_scale, b_scale, masked_m, block_scale_type, max_m_device,
+        transpose_a, transpose_b, out_dtype,
+    )  # fmt: skip
+    if c.numel() == 0:
+        return c
+    q, m, n = c.shape
+    steps = functools.partial(torch.arange, device=a.device)
+    valid = (steps(m) < masked_m.long()[:, None]).reshape(-1)
+    ids = torch.where(valid, steps(q).repeat_interleave(m), -1)
+    # the GEMM writes the valid rows next to each other; put each back at its own row
+    packed = torch.empty((q * m, n), dtype=t.dtype, device=a.device)
+    _sm90_rows_gemm(
+        block_scale_type,
+        a.reshape(q * m, a.shape[2]),
+        b,
+        *sf,
+        ids,
+        torch.ones(q, dtype=torch.float32, device=a.device),
+        packed,
+        lead_unrouted=False,
+    )
+    slot = (valid.cumsum(0) - 1).clamp_(min=0)
+    torch.index_select(packed, 0, slot, out=t.view(q * m, n))
+    if t is not c:
+        c.copy_(t)
+    return c
+
+
+def sm90_ragged_scaled_bmm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    m_indptr: torch.Tensor,
+    block_scale_type: str,
+    transpose_a: bool,
+    transpose_b: bool,
+    swizzled_layout_a: bool,
+    a_global_scale: Optional[torch.Tensor],
+    b_global_scale: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """``ragged_scaled_bmm`` on SM90, as ``sm8x_ragged_scaled_bmm``: FP32 ``c[m_indptr[q] :
+    m_indptr[q + 1]] = (a @ b[q]^T) / (a_global_scale b_global_scale[q])``, the other rows
+    unwritten."""
+    from .fp8_gemm_sm8x import _ragged_scaled_operands
+
+    c, ip, gs, sf = _ragged_scaled_operands(
+        a, b, a_scale, b_scale, m_indptr, block_scale_type, transpose_a,
+        transpose_b, swizzled_layout_a, a_global_scale, b_global_scale,
+    )  # fmt: skip
+    if ip is None:
+        return c
+    rows = torch.arange(c.shape[0], device=a.device)
+    ids = torch.searchsorted(ip, rows, right=True) - 1  # -1 before ip[0], Q after ip[Q]
+    _sm90_rows_gemm(block_scale_type, a, b, *sf, ids, gs, c, lead_unrouted=True)
+    return c
 
 
 def sm90_grouped_mm_fp4(
@@ -707,9 +1008,6 @@ def sm90_grouped_mm_fp4(
     weights), the rows before ``m_indptr[0]`` unwritten. The GEMM is the FP4 MoE GEMM1
     (``sm90_fp4_moe_raw_g1``, identity activation, one group per row): the rows are already in
     group order, so it writes ``out`` in place."""
-    from ..fused_moe.sm90.raw import sm90_fp4_moe_raw_g1
-    from ..fused_moe.sm90.weights import sm90_weight_view
-    from ..tllm_enums import ActivationType
     from .fp8_gemm_sm8x import _DEV_GROUPED, _grouped_mm_rows, _one_device
 
     _one_device(_DEV_GROUPED, a, alpha)
@@ -719,7 +1017,7 @@ def sm90_grouped_mm_fp4(
             "SM90 grouped_mm_fp4 takes FP4 codes, or an e4m3 (float8_e4m3fn) activation "
             f"against MXFP4 weights (block_size 32); got {a.dtype}, block_size {block_size}"
         )
-    groups, n = int(b.shape[0]), int(b.shape[1])
+    groups = int(b.shape[0])
     k = int(a.shape[1]) * (1 if fp8_a else 2)
     out, ip = _grouped_mm_rows(
         a, b, a_descale, b_descale, m_indptr, k, block_size, out_dtype, out
@@ -728,20 +1026,6 @@ def sm90_grouped_mm_fp4(
         return out
     if not b.is_contiguous():
         raise ValueError("SM90 grouped_mm_fp4 takes a contiguous weight b")
-    per = _pad(n, 128) * _pad(k // block_size, 4)
-    w = sm90_weight_view(
-        "cute_dsl",
-        b.view(torch.uint8),
-        b_descale.reshape(-1)[: groups * per].reshape(groups, per).view(torch.uint8),
-        rows=n,
-        k=k,
-        gated=False,
-        scale_kind="nvfp4" if block_size == 16 else "mxfp4",
-    )
-    if fp8_a:
-        x_fmt = XFmt.MXFP8_SWZ128X4
-    else:
-        x_fmt = XFmt.NVFP4_SWZ128X4 if block_size == 16 else XFmt.MXFP4_SWZ128X4
     # the group of each row; -1 (unrouted, unwritten) before m_indptr[0]
     m = int(a.shape[0])
     ids = torch.searchsorted(ip, torch.arange(m, device=a.device), right=True) - 1
@@ -750,21 +1034,95 @@ def sm90_grouped_mm_fp4(
         if alpha is None
         else alpha.reshape(-1).expand(groups).contiguous()
     )
-    sm90_fp4_moe_raw_g1(
-        ActivationType.Identity,
-        a.contiguous() if fp8_a else a.contiguous().view(torch.uint8),
-        a_descale.reshape(-1),
-        x_fmt,
-        ids.to(torch.int32)[:, None],
-        groups,
-        0,
-        w,
+    kind = "mixed" if fp8_a else "nvfp4" if block_size == 16 else "mxfp4"
+    _sm90_rows_gemm(
+        kind, a.contiguous(), b, a_descale, b_descale, ids, gs, out, lead_unrouted=True
+    )
+    return out
+
+
+def sm90_grouped_mm_mxfp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    m_indptr: torch.Tensor,
+    out_dtype: torch.dtype,
+    out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """``grouped_mm_mxfp8`` on SM90, as ``sm8x_grouped_mm_mxfp8``: ``a @ b[e]^T`` over cuDNN's
+    MOE segments, the rows before ``m_indptr[0]`` unwritten. The GEMM is the FP4 MoE GEMM1's
+    MXFP8-weight variant (the hardware FP8 wgmma, identity activation, one group per row): the
+    rows are already in group order, so it writes ``out`` in place."""
+    from .fp8_gemm_sm8x import _grouped_mm_rows
+
+    fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+    if a.dtype not in fp8 or b.dtype not in fp8:
+        raise ValueError(
+            f"SM90 grouped_mm_mxfp8 takes e4m3 or e5m2 a and b, got {a.dtype} and {b.dtype}"
+        )
+    groups, k = int(b.shape[0]), int(a.shape[1])
+    out, ip = _grouped_mm_rows(
+        a, b, a_descale, b_descale, m_indptr, k, 32, out_dtype, out
+    )
+    if ip is None:
+        return out
+    # the group of each row; -1 (unrouted, unwritten) before m_indptr[0]
+    m = int(a.shape[0])
+    ids = torch.searchsorted(ip, torch.arange(m, device=a.device), right=True) - 1
+    gs = torch.ones(groups, dtype=torch.float32, device=a.device)
+    _sm90_rows_gemm(
+        "mxfp8",
+        a.contiguous(),
+        b,
+        a_descale,
+        b_descale,
+        ids,
         gs,
-        None,
-        torch.empty(m, dtype=torch.int32, device=a.device),
         out,
         lead_unrouted=True,
     )
+    return out
+
+
+def sm90_bmm_mxfp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``bmm_mxfp8`` on SM90: ``a`` ``(batch, M, K)``, ``b`` the column-major ``(batch, K, N)``
+    view of a contiguous ``(batch, N, K)`` weight, scales as ``mxfp8_quantize`` of the 3-D
+    operands (128x4 over the stacked rows). ``grouped_mm_mxfp8`` with one group per batch;
+    that reads each group's weight scales at a 128-row atom, so ``batch > 1`` with
+    ``N % 128`` restacks them."""
+    from .fp8_gemm_sm8x import _restack
+
+    batches, m, k = (int(x) for x in a.shape)
+    n = int(b.shape[2])
+    w = b.transpose(1, 2)
+    if not w.is_contiguous():
+        raise ValueError(
+            "SM90 bmm_mxfp8 requires b as the column-major (batch, K, N) view of a "
+            "contiguous (batch, N, K) weight"
+        )
+    if batches > 1 and n % 128:
+        b_scale = _restack(b_scale, batches, n, -(-k // 128), 128)
+    res = out
+    if not out.is_contiguous():  # empty_like would keep out's strides
+        res = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+    sm90_grouped_mm_mxfp8(
+        a.contiguous().view(batches * m, k),
+        w,
+        a_scale,
+        b_scale,
+        torch.arange(batches + 1, dtype=torch.int32, device=a.device) * m,
+        res.dtype,
+        res.view(batches * m, n),
+    )
+    if res is not out:
+        out.copy_(res)
     return out
 
 

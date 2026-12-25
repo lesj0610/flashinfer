@@ -45,6 +45,10 @@
 #if defined(FP4_SM90_Q8) && !defined(FP4_SM90_RAW)
 #error "FP4_SM90_Q8 (MXFP4 weights on the e4m3 wgmma) is a raw-code module"
 #endif
+#if (defined(FP4_SM90_Q8_FP8W) && !defined(FP4_SM90_Q8)) || \
+    (defined(FP4_SM90_Q8_W_E5M2) && !defined(FP4_SM90_Q8_FP8W))
+#error "MXFP8 weights (FP4_SM90_Q8_FP8W, e5m2 ones FP4_SM90_Q8_W_E5M2) are a Q8 module's"
+#endif
 #if defined(FP4_SM90_RAW) && \
     (defined(FP4_SM90_W4A16) || FP4_SM90_RECIPE != 0 || FLASHINFER_FP4_SM90_EXACT != 0)
 #error "a raw-code module has no recipe, exact or W4A16 variant"
@@ -89,6 +93,13 @@ constexpr bool kModuleQ8 = true;
 #else
 constexpr bool kModuleQ8 = false;
 #endif
+#if defined(FP4_SM90_Q8_FP8W)
+// Its MXFP8-weight variant (grouped_mm_mxfp8): 128x4 e4m3 or e5m2 weights x MXFP8 activations,
+// GEMM1 only.
+constexpr bool kModuleFp8W = true;
+#else
+constexpr bool kModuleFp8W = false;
+#endif
 constexpr int kActIdentity = 9;  // ActivationType.Identity
 constexpr int kMaxStages = 32;
 
@@ -130,8 +141,9 @@ struct VariantOf {
   static constexpr bool kMx = V == kG1TokenMxTrtllm || V == kG2MxTrtllm;
   static constexpr bool kQ8 = V >= kG1Q8Trtllm;  // the Q8 module's variants
   static constexpr AFmt kA =
-      kQ8 ? ((V == kG1Q8Trtllm || V == kG2Q8Trtllm) ? AFmt::kMxfp4TrtllmShuffled
-                                                    : AFmt::kMxfp4Swz128x4)
+      kQ8 ? (kModuleFp8W                              ? AFmt::kMxfp8Swz128x4
+             : (V == kG1Q8Trtllm || V == kG2Q8Trtllm) ? AFmt::kMxfp4TrtllmShuffled
+                                                      : AFmt::kMxfp4Swz128x4)
           : (kMx ? AFmt::kMxfp4TrtllmShuffled
                  : ((V == kG1TokenTrtllm || V == kG2Trtllm || V == kG1TensorTrtllm)
                         ? AFmt::kNvfp4TrtllmShuffled
@@ -146,7 +158,7 @@ struct VariantOf {
   // The Q8 module runs the Q8 variants only, the NVFP4 raw module its four.
   static constexpr bool kBuilt =
       !(V == kG1TensorTrtllm && kModuleRecipe != 0) && (!kMx || kModuleMxfp4) &&
-      (kModuleQ8 ? kQ8
+      (kModuleQ8 ? (kQ8 && (!kModuleFp8W || V == kG1Q8Swz))
                  : (!kQ8 && (!kModuleRaw || V == kG1TokenTrtllm || V == kG1TokenSwz ||
                              V == kG2Trtllm || V == kG2Swz)));
   static constexpr int kEpi =
@@ -542,6 +554,11 @@ ASrc weight_of(TensorView codes, TensorView sf, const Array<int64_t>& geom, cons
   a.codes_expert_stride = geom[8];
   a.sf_expert_stride = geom[9];
   a.num_experts = static_cast<int>(geom[10]);
+  if (kModuleFp8W) {
+    TVM_FFI_ICHECK(a.fmt == AFmt::kMxfp8Swz128x4)
+        << name << ": the SM90 raw MXFP8-weight GEMM takes 128x4 MXFP8 weights";
+    return a;
+  }
   if (kModuleQ8) {
     TVM_FFI_ICHECK(a.fmt == AFmt::kMxfp4TrtllmShuffled || a.fmt == AFmt::kMxfp4Swz128x4)
         << name << ": the SM90 raw MXFP4-weight MoE takes TRTLLM-shuffled or 128x4 MXFP4 weights";
@@ -1581,7 +1598,10 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   CHECK_DIM(2, x);
   TVM_FFI_ICHECK_EQ(x.size(0), tokens) << "x must be [num_tokens, ...]";
   const bool mx8_x = x_fmt == int64_t(XFmt::kMxfp8Swz128x4);
-  if (kModuleQ8) {
+  if (kModuleFp8W) {
+    TVM_FFI_ICHECK(mx8_x) << "x_fmt " << x_fmt
+                          << ": the MXFP8-weight raw path takes MXFP8 (128x4 scales)";
+  } else if (kModuleQ8) {
     TVM_FFI_ICHECK(x_fmt == int64_t(XFmt::kMxfp4Swz128x4) || mx8_x)
         << "x_fmt " << x_fmt << ": the MXFP4-weight raw path takes MXFP4 or MXFP8 (128x4 scales)";
   } else {
@@ -1648,7 +1668,8 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   g1.b.k = hidden;
   g1.b.x_ld = 0;
   g1.b.tiled = 1;
-  if (kModuleQ8) g1.b.q8_c = mx8_x ? 6 : 12;  // log2 of the e4m3 embeddings (see BSrc::q8_c)
+  // log2 of the e4m3 embeddings (see BSrc::q8_c)
+  if (kModuleQ8) g1.b.q8_c = (mx8_x ? 0 : 6) + (kModuleFp8W ? 0 : 6);
   g1.epi.alpha = alpha;
   g1.epi.out = rows_out.data_ptr();
   g1.epi.out_ld = rows_out.stride(0);
@@ -1676,8 +1697,9 @@ void fp4_moe_sm90_run_raw_g2(TensorView fc2_codes, TensorView fc2_sf, Optional<T
                              TensorView src_permuted, TensorView y, Optional<TensorView> out,
                              int64_t cta_m, int64_t n, int64_t stages, int64_t a_path,
                              bool keep_unrouted, int64_t x_fmt) {
-#if defined(FP4_SM90_OUT_F32) || defined(FP4_SM90_Q8_E5M2)
-  TVM_FFI_ICHECK(false) << "the FP32-output and e5m2-activation modules run GEMM1 only";
+#if defined(FP4_SM90_OUT_F32) || defined(FP4_SM90_Q8_E5M2) || defined(FP4_SM90_Q8_FP8W)
+  TVM_FFI_ICHECK(false)
+      << "the FP32-output, e5m2-activation and MXFP8-weight modules run GEMM1 only";
 #endif
   CHECK_CUDA(fc2_codes);
   CHECK_INPUT_AND_TYPE(fc2_codes, dl_uint8);

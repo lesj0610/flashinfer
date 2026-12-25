@@ -1128,6 +1128,12 @@ def gen_all_modules(
                 jit_specs.extend(gen_fp4_moe_sm90_aot_modules())
                 # wgmma FP4 dense GEMM (flashinfer.gemm.sm90_fp4_dense)
                 for a_fmt in FP4_DENSE_SM90_A_FMTS:
+                    if a_fmt.startswith("mxfp8"):
+                        # mm_mxfp8's weights: the raw e4m3 module only
+                        jit_specs.append(
+                            gen_fp4_dense_sm90_module(False, a_fmt, raw=True)
+                        )
+                        continue
                     for f16 in (False, True):
                         if not (f16 and a_fmt.startswith("mxfp4")):
                             jit_specs.append(gen_fp4_dense_sm90_module(f16, a_fmt))

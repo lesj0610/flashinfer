@@ -529,13 +529,16 @@ __device__ __forceinline__ void dequant16_mx(uint64_t codes, uint8_t sf, uint4& 
   hi = make_uint4(w[4], w[5], w[6], w[7]);
 }
 
+// Byte offset of scale j of row tok in the 8x4-swizzled layout of cols scale columns.
+__device__ __forceinline__ int64_t sf_offset_8x4(int tok, int j, int cols) {
+  return (int64_t(tok / 8) * ((cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
+}
+
 // Byte offset of the E4M3 scale of 16-value group j of token tok in the three NVFP4 layouts
 // (linear [T, cols], 128x4-swizzled, 8x4-swizzled).
 __device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j) {
   if (a.x_fmt == XFmt::kNvfp4Linear) return int64_t(tok) * a.x_sf_cols + j;
-  if (a.x_fmt == XFmt::kNvfp4Swz8x4) {
-    return (int64_t(tok / 8) * ((a.x_sf_cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
-  }
+  if (a.x_fmt == XFmt::kNvfp4Swz8x4) return sf_offset_8x4(tok, j, a.x_sf_cols);
   return tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
 }
 
@@ -665,7 +668,9 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
           } else {
             q8_fp4_block(xrow + kb * 16, c0, c1);
           }
-          ea = a.x_sf[tk::get_sf_out_offset_128x4(sf_row, kb, a.x_sf_cols)];
+          ea = a.x_sf[a.x_fmt == XFmt::kMxfp8Swz8x4
+                          ? sf_offset_8x4(sf_row, kb, a.x_sf_cols)
+                          : tk::get_sf_out_offset_128x4(sf_row, kb, a.x_sf_cols)];
         }
         uint32_t flag = (ea == 0u || ea == 255u) ? 1u : 0u;
         flag |= __shfl_xor_sync(0xFFFFFFFFu, flag, 1);
@@ -922,7 +927,7 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
 
   // B tile source checks (before any launch: an error leaves no partial output).
   bool const mx_in = a.x_fmt == XFmt::kMxfp4Swz128x4;
-  bool const mx8_in = a.x_fmt == XFmt::kMxfp8Swz128x4;
+  bool const mx8_in = a.x_fmt == XFmt::kMxfp8Swz128x4 || a.x_fmt == XFmt::kMxfp8Swz8x4;
   bool const fp4_in = a.x_fmt == XFmt::kNvfp4Linear || a.x_fmt == XFmt::kNvfp4Swz128x4 ||
                       a.x_fmt == XFmt::kNvfp4Swz8x4 || mx_in;
   bool const f16_in = a.x_fmt == XFmt::kF16;
