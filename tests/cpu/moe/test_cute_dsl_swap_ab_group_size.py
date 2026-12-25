@@ -46,7 +46,7 @@ def test_sm107_swap_ab_layout_nvfp4_only(monkeypatch):
 
 def test_swap_ab_rejected_on_other_archs(monkeypatch):
     _arch(monkeypatch, (12, 0))
-    with pytest.raises(ValueError, match="requires SM100, SM103 or SM107"):
+    with pytest.raises(ValueError, match="requires SM90, SM100, SM103 or SM107"):
         prepare._cute_dsl_gated_weight_group_size(CPU, True, NVFP4)
 
 

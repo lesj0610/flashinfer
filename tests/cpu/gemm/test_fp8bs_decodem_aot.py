@@ -23,6 +23,7 @@ def test_decodem_collection(monkeypatch, sm90, cuda, add_moe, want):
     monkeypatch.setattr(aot, "get_cuda_version", lambda: Version(cuda))
     monkeypatch.setattr(aot, "gen_attention", lambda *args: ())
     monkeypatch.setattr(aot, "gen_colonels_aot_modules", lambda *args: ())
+    monkeypatch.setattr(aot, "gen_fp4_moe_sm90_aot_modules", lambda: ())
     for name in tuple(vars(aot)):
         if name.startswith("gen_") and name.endswith("_module"):
             monkeypatch.setattr(

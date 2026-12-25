@@ -97,7 +97,7 @@ def test_problem_size_128x4_layout_skips_arch_query(monkeypatch):
     assert _check_mm_mxfp8_problem_size(*args, use_8x4_sf_layout=False)
 
 
-# (A's scales, B's scales on SM8x, B's scales elsewhere)
+# (A's scales, B's scales on SM8x and SM90, B's scales elsewhere)
 _LAYOUTS = {
     "8x4": ((32,), 1024, 544),
     "linear": ((4, 4), 1024, 17408),
@@ -107,10 +107,12 @@ _LAYOUTS = {
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize("major", [8, 9, 10, 12])
 def test_problem_size_b_scales_follow_architecture(monkeypatch, layout, major):
-    a_shape, sm8x_len, other_len = _LAYOUTS[layout]
+    a_shape, sm8x_sm90_len, other_len = _LAYOUTS[layout]
     _query_capability(monkeypatch, major)
     use_8x4 = layout == "8x4"
-    accepted, rejected = (sm8x_len, other_len) if major == 8 else (other_len, sm8x_len)
+    accepted, rejected = other_len, sm8x_sm90_len
+    if major in (8, 9):
+        accepted, rejected = rejected, accepted
     args = _mxfp8_swizzled_metadata(a_shape, accepted)
     assert _check_mm_mxfp8_problem_size(*args, use_8x4_sf_layout=use_8x4)
     args = _mxfp8_swizzled_metadata(a_shape, rejected)

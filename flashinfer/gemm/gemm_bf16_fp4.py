@@ -107,8 +107,8 @@ def _cudnn_bf16_fp4_requirement(
 
 
 def _cute_dsl_uses_sm100_layout(major: int, minor: int) -> bool:
-    """SM100-family cute-dsl keeps the canonical uint8 weight and a 6-D scale view."""
-    return (major, minor) in ((10, 0), (10, 3), (10, 7))
+    """SM90 and SM100-family cute-dsl keep the canonical uint8 weight and a 6-D scale view."""
+    return (major, minor) in ((9, 0), (10, 0), (10, 3), (10, 7))
 
 
 @supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
@@ -128,7 +128,7 @@ def _cute_dsl_bf16_fp4_requirement(
     cc = major * 10 + minor
     expected_dtype = (
         torch.uint8
-        if major == 8 or cc == 90 or _cute_dsl_uses_sm100_layout(major, minor)
+        if major == 8 or _cute_dsl_uses_sm100_layout(major, minor)
         else torch.int32
     )
     # SM8x runs its own packed weights or either SM100+ layout; SM90 runs the SM10x prep (uint8).
