@@ -2384,7 +2384,7 @@ def ragged_block_scaled_bmm(
     torch.Tensor
         The ragged block-scaled output tensor.
     """
-    if get_compute_capability(a.device)[0] == 9:  # SM90 runs it on DeepGEMM
+    if get_compute_capability(a.device)[0] == 9:  # SM90 runs it on its FP8 GEMM runner
         from .fp8_gemm_sm90 import sm90_ragged_block_scaled_bmm
 
         return sm90_ragged_block_scaled_bmm(

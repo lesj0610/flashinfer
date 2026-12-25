@@ -1789,6 +1789,9 @@ def cutlass_fused_moe(
         ``output_dtype=torch.float32`` require the unfused finalize: ``None`` then resolves
         to False and an explicit True raises ``ValueError``. The flag is part of the autotune
         cache key, so pass the same resolved value to :func:`cutlass_fused_moe_workspace_size`.
+        The FP4 and MXFP4 weight paths on SM8x and SM90 always reduce in the separate, ordered
+        finalize: the flag selects nothing on SM8x, and an explicit True raises
+        ``NotImplementedError`` on SM90.
 
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
@@ -1888,6 +1891,7 @@ def cutlass_fused_moe(
     unfused_finalize_required = (
         num_active_tokens is not None or output_dtype == torch.float32
     )
+    fused_finalize_requested = bool(use_fused_finalize)
     if use_fused_finalize is None:
         use_fused_finalize = (
             not unfused_finalize_required
@@ -2037,6 +2041,12 @@ def cutlass_fused_moe(
             from .w4a16_moe_sm80 import _reject_packed_on_sm90
 
             _reject_packed_on_sm90(*(quant_scales or ()))
+            if fused_finalize_requested:
+                raise NotImplementedError(
+                    "cutlass_fused_moe with FP4 or MXFP4 weights on SM90 reduces in the "
+                    "separate, ordered finalize and does not support "
+                    "use_fused_finalize=True; pass None or False."
+                )
             if is_nvfp4:
                 from .sm90.driver import cutlass_fp4_sm90_moe
 

@@ -450,6 +450,7 @@ def sm90_fp4_moe_raw_g1(
     act_params: Tuple[Optional[torch.Tensor], ...] = (None, None, None),
     bias: Optional[torch.Tensor] = None,
     alpha_up: Optional[torch.Tensor] = None,
+    lora: Optional[torch.Tensor] = None,
 ) -> None:
     """GEMM1 + activation of pre-quantized ``x`` into ``rows_out`` ([T * top_k, I] FP16/BF16 or
     FP32, expert-sorted expanded rows) and ``src_permuted`` (int32 [T * top_k]). NVFP4 weights take NVFP4
@@ -465,7 +466,8 @@ def sm90_fp4_moe_raw_g1(
     ``act_params``: the activation's per-expert parameters, FP32 [num_local_experts] (None: its
     default). ``bias``: per expert on ``w1``'s rows, BF16 / FP16 in output units or TRT-LLM's
     FP32 on the shuffled rows in accumulator units. ``alpha_up`` (gated): the linear half's alpha,
-    ``alpha1`` then the gate's; FP32 [num_local_experts]."""
+    ``alpha1`` then the gate's; FP32 [num_local_experts]. ``lora`` (gated): gemm1_lora_delta, BF16
+    contiguous [T, top_k, 2 * I] by (token, slot), [up; gate], added before the activation."""
     fp8w, w_e5m2 = _fp8_weight(w1)
     q8 = fp8w or AFmt(w1.a_fmt) in _MXFP4_WEIGHTS
     x_fmts = (XFmt.MXFP8_SWZ128X4,) if fp8w else _Q8_X_FMTS if q8 else _NVFP4_X_FMTS
@@ -525,6 +527,7 @@ def sm90_fp4_moe_raw_g1(
         *(None if p is None else _device_fp32(p, "act_params") for p in act_params),
         bias,
         None if alpha_up is None else _device_fp32(alpha_up, "alpha_up"),
+        lora,
     )
 
 

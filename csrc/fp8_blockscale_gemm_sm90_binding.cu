@@ -31,9 +31,9 @@ inline bool is_fp8_e4m3fn(DLDataType) { return false; }
  * Supports:
  * - BF16 + BF16 → BF16
  * - BF16 + FP8 → BF16 (weight-only quantization)
- * - FP8 + FP8 → BF16 (W8A8 full quantization)
+ * - FP8 + FP8 → BF16, FP16 or FP32 (W8A8 full quantization)
  *
- * @note Output is always BF16
+ * @note BF16 inputs produce a BF16 output
  */
 class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
  public:
@@ -47,6 +47,10 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
 
     runner_fp8_fp8_ = std::make_unique<
         kernels::CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16>>();
+    runner_fp8_fp8_f16_ = std::make_unique<
+        kernels::CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, half>>();
+    runner_fp8_fp8_f32_ = std::make_unique<
+        kernels::CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, float>>();
   }
 
   ~Fp8BlockScaleGemmRunner() = default;
@@ -98,6 +102,23 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     } else {
       // FP8 input + BF16 weight is not supported by TensorRT-LLM
       return nullptr;
+    }
+  }
+
+  /**
+   * @brief W8A8 runner writing the given output dtype
+   */
+  kernels::CutlassFp8BlockScaleGemmRunnerInterface* selectW8A8Runner(DLDataType output_dtype) {
+    switch (encode_dlpack_dtype(output_dtype)) {
+      case bfloat16_code:
+        return runner_fp8_fp8_.get();
+      case float16_code:
+        return runner_fp8_fp8_f16_.get();
+      case float32_code:
+        return runner_fp8_fp8_f32_.get();
+      default:
+        TVM_FFI_ICHECK(false) << "output must be bfloat16, float16 or float32";
+        return nullptr;
     }
   }
 
@@ -156,15 +177,18 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                                     : nullptr;
 
     // Select appropriate runner
-    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
+    bool const is_w8a8 = input_is_fp8 && weight_is_fp8;
+    auto* runner =
+        is_w8a8 ? selectW8A8Runner(output.dtype()) : selectRunner(input_is_fp8, weight_is_fp8);
     TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
-    TVM_FFI_ICHECK(workspace_ != nullptr)
+    TVM_FFI_ICHECK(is_w8a8 || workspace_ != nullptr)
         << "Workspace not configured. Call configure_workspace first.";
 
     // TensorRT-LLM has two gemm() methods:
-    // 1. gemm(void*, ...) - for internal quantization (BF16 inputs)
-    // 2. gemm(__nv_fp8_e4m3*, int, __nv_fp8_e4m3*, int, ...) - for pre-quantized FP8 inputs
-    if (input_is_fp8 && weight_is_fp8) {
+    // 1. gemm(void*, ...) - for internal quantization (BF16 inputs), and W8A8 to the runner's
+    //    output type
+    // 2. gemm(__nv_fp8_e4m3*, int, __nv_fp8_e4m3*, int, ...) - for W8A8 to BF16
+    if (is_w8a8 && encode_dlpack_dtype(output.dtype()) == bfloat16_code) {
       // W8A8: Use the pre-quantized FP8 path
       auto* fp8_input = reinterpret_cast<__nv_fp8_e4m3*>(input_ptr);
       auto* fp8_weight = reinterpret_cast<__nv_fp8_e4m3*>(weight_ptr);
@@ -175,7 +199,7 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                    bf16_output, shape_n,  // output with leading dimension
                    shape_m, shape_n, shape_k, scales_a_ptr, scales_b_ptr, stream);
     } else {
-      // BF16+BF16 or BF16+FP8: Use internal quantization path
+      // BF16+BF16 or BF16+FP8: Use internal quantization path. W8A8: FP16 or FP32 output
       runner->gemm(output_ptr, input_ptr, weight_ptr, shape_m, shape_n, shape_k, stream,
                    scales_a_ptr, scales_b_ptr);
     }
@@ -209,12 +233,13 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                    scales_b.size(2) == shape_k / 128)
         << "scales_b shape mismatch";
 
-    runner_fp8_fp8_->moeGemmPrequantized(
-        output.data_ptr(), reinterpret_cast<__nv_fp8_e4m3 const*>(input.data_ptr()),
-        weight.data_ptr(), reinterpret_cast<int64_t const*>(m_offsets.data_ptr()), num_groups,
-        expected_m, shape_m, scales_a.size(1), shape_n, shape_k, get_stream(input.device()),
-        reinterpret_cast<float const*>(scales_a.data_ptr()),
-        reinterpret_cast<float const*>(scales_b.data_ptr()));
+    selectW8A8Runner(output.dtype())
+        ->moeGemmPrequantized(
+            output.data_ptr(), reinterpret_cast<__nv_fp8_e4m3 const*>(input.data_ptr()),
+            weight.data_ptr(), reinterpret_cast<int64_t const*>(m_offsets.data_ptr()), num_groups,
+            expected_m, shape_m, scales_a.size(1), shape_n, shape_k, get_stream(input.device()),
+            reinterpret_cast<float const*>(scales_a.data_ptr()),
+            reinterpret_cast<float const*>(scales_b.data_ptr()));
   }
 
   void fp8_quantize_1x128(const TensorView input, TensorView valueE4M3, TensorView scaleFP8SF,
@@ -270,6 +295,10 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
   std::unique_ptr<
       kernels::CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16>>
       runner_fp8_fp8_;
+  std::unique_ptr<kernels::CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, half>>
+      runner_fp8_fp8_f16_;
+  std::unique_ptr<kernels::CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, float>>
+      runner_fp8_fp8_f32_;
 
   char* workspace_ = nullptr;
 };

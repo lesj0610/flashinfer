@@ -134,10 +134,9 @@ enum Variant : int {
 constexpr int kExtraPartBase = kNumNvfp4Variants * 2;
 constexpr int kNumParts = kExtraPartBase + (kModuleMxfp4 ? 2 : 0) + (kModuleQ8 ? 4 : 0);
 constexpr int part_variant(int part) {
-  return part < kExtraPartBase
-             ? part / 2
-             : (kModuleQ8 ? part - kExtraPartBase + kG1Q8Trtllm
-                          : part - kExtraPartBase + kG1TokenMxTrtllm);
+  return part < kExtraPartBase ? part / 2
+                               : (kModuleQ8 ? part - kExtraPartBase + kG1Q8Trtllm
+                                            : part - kExtraPartBase + kG1TokenMxTrtllm);
 }
 constexpr APath part_apath(int part) {
   return part < kExtraPartBase ? static_cast<APath>(part % 2) : APath::kN1;
@@ -438,10 +437,9 @@ int dispatch_gemm(int variant, APath ap, bool cross, const GemmArgs& args, int c
 }
 
 void stages_of(int variant, APath ap, int* out) {
-#define FP4_MOE_SM90_CASE(V)                                    \
-  case V:                                                       \
-    return ap == APath::kN1 ? stage_table<V, APath::kN1>(out)   \
-                            : stage_table<V, APath::kN2>(out);
+#define FP4_MOE_SM90_CASE(V) \
+  case V:                    \
+    return ap == APath::kN1 ? stage_table<V, APath::kN1>(out) : stage_table<V, APath::kN2>(out);
   switch (variant) {
     FP4_MOE_SM90_CASE(0)
     FP4_MOE_SM90_CASE(1)
@@ -715,9 +713,9 @@ void fp4_moe_sm90_run(
     Optional<TensorView> alpha1, Optional<TensorView> alpha2,
     // gated GEMM1 with alpha1 [E, 2]: FP32 [num_local_experts] of the linear (up) half, alpha1
     // the gate's
-    Optional<TensorView> alpha1_up, Optional<TensorView> act_x,
-    Optional<TensorView> act_y, Optional<TensorView> act_z, int64_t act, bool per_token,
-    Optional<TensorView> fq_global, Optional<TensorView> bias1, Optional<TensorView> bias2,
+    Optional<TensorView> alpha1_up, Optional<TensorView> act_x, Optional<TensorView> act_y,
+    Optional<TensorView> act_z, int64_t act, bool per_token, Optional<TensorView> fq_global,
+    Optional<TensorView> bias1, Optional<TensorView> bias2,
     // per token: FP32 [num_local_experts] factor of GEMM1's 16-bit rows (null = 1)
     Optional<TensorView> out_scale1,
     // scratch and outputs
@@ -761,7 +759,9 @@ void fp4_moe_sm90_run(
     TVM_FFI_ICHECK_EQ(p->value().numel(), num_local_experts)
         << "alpha1 and alpha2 must be [num_local_experts]";
   }
-  TVM_FFI_ICHECK(!alpha1_up.has_value() || (kModuleGated && !per_token && alpha1.has_value()))
+  // W4A16 runs token-wise but has no token scales, so its GEMM1 takes the linear half's alpha too
+  TVM_FFI_ICHECK(!alpha1_up.has_value() ||
+                 (kModuleGated && (!per_token || kModuleW4a16) && alpha1.has_value()))
       << "alpha1 [E, 2] takes a gated activation without per-token scales";
   CHECK_INPUT_AND_TYPE(workspace, dl_uint8);
   CHECK_INPUT_AND_TYPE(src_permuted, dl_int32);
@@ -786,7 +786,8 @@ void fp4_moe_sm90_run(
   // W4A16: 16-bit activations (no quantization, no token scales, no scale chain) x NVFP4 weights.
   // GEMM1's rows are copied (row_copy) into GEMM2's B tiles.
   TVM_FFI_ICHECK(per_token) << "W4A16 is token-wise (per_token must be true)";
-  TVM_FFI_ICHECK_EQ(quantize, 0) << "W4A16 takes 16-bit activations as they are (quantize must be 0)";
+  TVM_FFI_ICHECK_EQ(quantize, 0)
+      << "W4A16 takes 16-bit activations as they are (quantize must be 0)";
   TVM_FFI_ICHECK(x_fmt == int64_t(kModuleF16 ? XFmt::kF16 : XFmt::kBf16) &&
                  x.dtype() == (kModuleF16 ? dl_float16 : dl_bfloat16))
       << "this W4A16 module takes a " << (kModuleF16 ? "FP16" : "BF16") << " x";
@@ -1147,8 +1148,8 @@ void fp4_moe_sm90_run(
     auto launch = [&](const GemmArgs& args, int sms, cudaStream_t s) {
       const int st = dispatch_gemm(variant, ap, cross_n, args, static_cast<int>(cta_m),
                                    static_cast<int>(n), sms, s, mode);
-      TVM_FFI_ICHECK_GE(st, 2)
-          << name << " tactic (" << cta_m << ", " << n << ") has no kernel (fewer than 2 stages)";
+      TVM_FFI_ICHECK_GE(st, 2) << name << " tactic (" << cta_m << ", " << n
+                               << ") has no kernel (fewer than 2 stages)";
     };
     if (!localized) return launch(g, num_sms, stream);
     DomainForkJoin fork_join(stream, loc_stream);
@@ -1190,19 +1191,19 @@ void fp4_moe_sm90_run(
   prep.num_tiles = reinterpret_cast<int32_t*>(at(l.num_tiles));
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
-  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 &&
-      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 && !kModuleRaw &&
+                             !kModuleQ8 && !quantize && fp4_x;
   // L2-resident flat FP4 dequant (<= 2 MiB flat activation buffer, CTA_M >= 256)
   const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16 && cta_m1 >= 256) && kModuleF16 &&
-      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
-      (size_t(tokens) * size_t(hidden) * 2 <= size_t(2) * 1024 * 1024);
-  const bool g2_fused_fin =
-      tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
-      out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
-      out.value().size(1) == hidden && (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&
-      (out.value().stride(0) % 8) == 0 &&
-      ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) &&
-      (out.value().data_ptr() != x.data_ptr());
+                           !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
+                           (size_t(tokens) * size_t(hidden) * 2 <= size_t(2) * 1024 * 1024);
+  const bool g2_fused_fin = tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
+                            !localized && fused_finalize && out.has_value() && !keep_unrouted &&
+                            out.value().dtype() == dl_bfloat16 && out.value().size(1) == hidden &&
+                            (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&
+                            (out.value().stride(0) % 8) == 0 &&
+                            ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) &&
+                            (out.value().data_ptr() != x.data_ptr());
   if (g1_fp4_flat) {
     TVM_FFI_ICHECK_GE(moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)),
                       size_t(tokens) * size_t(hidden) * 2)
@@ -1212,9 +1213,9 @@ void fp4_moe_sm90_run(
   prep.x_flat = g1_fp4_flat ? 1 : 0;
   const size_t route_smem =
       size_t(num_local_experts) * (2 + prep_detail::kRouteWarps) * sizeof(int);
-  const bool will_route_small =
-      rows <= prep_detail::kRouteSmallMax && (n1 == n2) &&
-      num_local_experts <= prep_detail::kScanThreads && route_smem <= 96 * 1024;
+  const bool will_route_small = rows <= prep_detail::kRouteSmallMax && (n1 == n2) &&
+                                num_local_experts <= prep_detail::kScanThreads &&
+                                route_smem <= 96 * 1024;
   bool zero_done_in_prep = false;
   if (g2_fused_fin) {
     if (g1_fp4_flat || (will_route_small && int64_t(tokens) * hidden <= 128 * 1024)) {
@@ -1226,8 +1227,7 @@ void fp4_moe_sm90_run(
   // 16-bit activations quantized per token in prep: the scales are written to the caller's
   // token_scale [tokens], which GEMM1's gather below reads by token
   prep.per_token = static_cast<uint8_t>(per_token && quantize);
-  prep.tok_scale =
-      prep.per_token ? static_cast<float*>(token_scale.value().data_ptr()) : nullptr;
+  prep.tok_scale = prep.per_token ? static_cast<float*>(token_scale.value().data_ptr()) : nullptr;
   prep.workspace = at(l.prep);
   if (n1 != n2) {
     prep.expert_tile_base2 = reinterpret_cast<int32_t*>(at(l.expert_tile_base2));
@@ -1602,8 +1602,9 @@ PrepArgs raw_prep_routing(const moe_layout::LayoutRaw& l, uint8_t* ws, const Ten
 
 // GEMM1 of a routed call, raw codes: pre-quantized NVFP4 x (codes [T, >= H / 2], E4M3 scales
 // linear [T, >= H / 16] or 128x4 swizzled) -> activation rows (expert-sorted expanded rows, 16-bit)
-// in rows_out, src_permuted: flat (token, slot) -> expanded row (-1: not local). No bias, LoRA,
-// token scale or epilogue quantization: the caller quantizes the rows for GEMM2.
+// in rows_out, src_permuted: flat (token, slot) -> expanded row (-1: not local). lora (gated):
+// gemm1_lora_delta, BF16 [T, top_k, 2 * I'] by (token, slot), [up; gate], I' >= I. No token scale
+// or epilogue quantization: the caller quantizes the rows for GEMM2.
 void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, TensorView topk_ids,
                              int64_t num_experts, int64_t local_expert_offset,
                              int64_t num_local_experts, TensorView w1_codes, TensorView w1_sf,
@@ -1613,7 +1614,7 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
                              bool lead_unrouted, Optional<TensorView> x_sf_row_off,
                              Optional<TensorView> act_x, Optional<TensorView> act_y,
                              Optional<TensorView> act_z, Optional<TensorView> bias,
-                             Optional<TensorView> alpha1_up) {
+                             Optional<TensorView> alpha1_up, Optional<TensorView> lora) {
   CHECK_CUDA(x);
   CHECK_CONTIGUOUS(x);
   CHECK_CUDA(x_sf);
@@ -1685,6 +1686,16 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   TVM_FFI_ICHECK(rows_out.size(0) >= rows && rows_out.size(1) >= inter && rows_out.stride(1) == 1 &&
                  rows_out.stride(0) >= inter)
       << "rows_out must be [>= num_tokens * top_k, >= " << inter << "] with unit column stride";
+  if (lora.has_value()) {
+    TVM_FFI_ICHECK(kModuleGated) << "gemm1_lora_delta needs a gated activation";
+    const TensorView d = lora.value();
+    CHECK_INPUT_AND_TYPE(d, dl_bfloat16);
+    CHECK_DEVICE(d, x);
+    CHECK_DIM(3, d);
+    TVM_FFI_ICHECK(d.size(0) == tokens && d.size(1) == top_k && d.size(2) % 2 == 0 &&
+                   d.size(2) >= 2 * inter)
+        << "gemm1_lora_delta must be [num_tokens, top_k, 2 * I] with I >= the GEMM2 K";
+  }
   const APath ap = a_path ? APath::kN2 : APath::kN1;
   const int v1 = gemm1_variant(true, a1.fmt);
   check_raw_tactic(v1, ap, cta_m, n, stages, "GEMM1");
@@ -1741,6 +1752,12 @@ void fp4_moe_sm90_run_raw_g1(TensorView x, TensorView x_sf, int64_t x_fmt, Tenso
   g1.epi.act_y = raw_param(act_y, x, num_local_experts, "act_y");
   g1.epi.act_z = raw_param(act_z, x, num_local_experts, "act_z");
   set_raw_bias(g1.epi, bias, x, num_local_experts, a1.rows);
+  if (lora.has_value()) {
+    g1.epi.lora = lora.value().data_ptr();
+    g1.epi.lora_row = prep.permuted_src;
+    g1.epi.lora_ld = lora.value().size(2);
+    g1.epi.lora_half = g1.epi.lora_ld / 2;
+  }
   g1.sched = raw_sched(prep);
   TVM_FFI_ICHECK_GE(dispatch_gemm(v1, ap, false, g1, static_cast<int>(cta_m), static_cast<int>(n),
                                   num_sms, stream),

@@ -6715,6 +6715,22 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
                     weight_fmt=QuantFormat.MXFP4,
                 )
                 return
+            if compute_capability == (9, 0) and pair == (
+                QuantFormat.MXFP4,
+                QuantFormat.MXFP8,
+            ):
+                # trtllm_fp4_sm90_moe's MxE2m1 x MxE4m3: SM100's activations at any
+                # parameters, with fused shared experts
+                _check_sm90_fp4_moe(
+                    self,
+                    False,
+                    (SwiGLU, GeGLU, SiTU, ReLU2),
+                    any_params=True,
+                    shared_experts=True,
+                    w4a8=True,
+                    weight_fmt=QuantFormat.MXFP4,
+                )
+                return
             if compute_capability == (9, 0):
                 # flashinfer.fused_moe.sm90 runs NVFP4 x NVFP4 with SM100's activations
                 # (per token, as SM100's kernels: SwiGLU, SwiGLUStep and ReLU2) at any
@@ -6832,6 +6848,8 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
     ) -> List[Any]:
         self._require_built()
         if self._sm90:
+            if self._pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
+                return [-1]  # its GEMMs run at their default tactic only
             from .sm90.driver import sm90_fp4_valid_tactics
 
             # MxE2m1 x BF16 runs in the W4A16 module, on the token-wise recipe's schedule
@@ -6933,7 +6951,8 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
             ids, weights = m.topk_ids >> 16, m.expert_weights
         else:
             ids, weights = m.topk_ids, m.expert_weights
-        if tactic == -1:  # untuned: the default tactic rather than a nested autotune
+        if tactic == -1 and self._pair != (QuantFormat.MXFP4, QuantFormat.MXFP8):
+            # untuned: the default tactic rather than a nested autotune
             tactic = default_sm90_fp4_tactic(
                 m.hidden_states.shape[0], top_k, self._num_local_experts
             )

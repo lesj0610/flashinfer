@@ -3,8 +3,9 @@
 """SM90 FP8 block-scaled GEMMs (``gemm_fp8_nt_groupwise``, ``group_gemm_fp8_nt_groupwise`` and
 the ``*_deepgemm_fp8_nt_groupwise`` entry points) on the DeepGEMM kernels behind
 ``fp8_blockscale_gemm_sm90``: E4M3 operands, FP32 ``a`` scales per row and ``b`` scales per 128
-rows, both per 128-element k step, and a BF16 result (another ``out`` dtype goes through a BF16
-buffer). The operand contracts are SM8x's (``fp8_gemm_sm8x``); only the scales are re-laid."""
+rows, both per 128-element k step, and a BF16, FP16 or FP32 result (DeepGEMM writes BF16; the
+CUTLASS kernel writes the other two). The operand contracts are SM8x's (``fp8_gemm_sm8x``); only
+the scales are re-laid."""
 
 from typing import Optional, Tuple
 
@@ -43,11 +44,12 @@ def _check_shape(name: str, t: torch.Tensor, shape: Tuple[int, ...]) -> None:
         raise ValueError(f"{name} must be {shape}; got {tuple(t.shape)}")
 
 
-def _bf16_out(out: torch.Tensor) -> torch.Tensor:
-    """``out``, or the buffer the kernels write in its place (they take contiguous BF16)."""
-    if out.dtype == torch.bfloat16 and out.is_contiguous():
+def _contiguous_out(out: torch.Tensor) -> torch.Tensor:
+    """``out``, or the buffer of its dtype the kernels write in its place (they take contiguous
+    outputs)."""
+    if out.is_contiguous():
         return out
-    return torch.empty(out.shape, dtype=torch.bfloat16, device=out.device)
+    return torch.empty_like(out, memory_format=torch.contiguous_format)
 
 
 def _a_rows(a_scale: torch.Tensor, m: int, gm: int) -> torch.Tensor:
@@ -69,7 +71,10 @@ def sm90_gemm_fp8_nt_groupwise(
 ) -> None:
     """``gemm_fp8_nt_groupwise`` (``gemm_fp8_nt_blockscaled``) on SM90, with the operand contract
     of ``sm8x_gemm_fp8_nt_groupwise``."""
-    from .gemm_base import fp8_blockscale_gemm_sm90
+    from .gemm_base import (
+        fp8_blockscale_gemm_sm90,
+        get_fp8_blockscale_gemm_runner_sm90,
+    )
 
     a_scale, b_scale = _groupwise_operands(
         a, b, a_scale, b_scale, out, scale_major_mode, mma_sm, scale_granularity_mnk, backend
@@ -84,15 +89,12 @@ def sm90_gemm_fp8_nt_groupwise(
     _check_shape("b_scale", b_scale, (-(-n // 128), k // 128))
     # DeepGEMM's A scales: column-major, M padded to 4
     col = F.pad(rows.t(), (0, -m % 4)).contiguous()
-    dst = _bf16_out(out)
-    fp8_blockscale_gemm_sm90(
-        a.contiguous(),
-        b.contiguous(),
-        col,
-        b_scale.contiguous(),
-        out=dst,
-        backend="deepgemm",
-    )
+    dst = _contiguous_out(out)
+    a, b, b_scale = a.contiguous(), b.contiguous(), b_scale.contiguous()
+    if dst.dtype == torch.bfloat16:
+        fp8_blockscale_gemm_sm90(a, b, col, b_scale, out=dst, backend="deepgemm")
+    else:  # fp8_blockscale_gemm_sm90 takes BF16 outputs (and FP16 ones, as BF16 bits)
+        get_fp8_blockscale_gemm_runner_sm90().run_gemm(a, b, dst, col, b_scale)
     if dst is not out:
         out.copy_(dst)
 
@@ -127,7 +129,9 @@ def _grouped(
     valid = (group >= 0) & (group < groups)
     slot = torch.where(valid, row + shift[group.clamp(0, groups - 1)], padded)
     scales = rows.new_zeros(padded + 1, k // 128).index_copy_(0, slot, rows)
-    dst = _bf16_out(out)
+    dst = _contiguous_out(out)
+    if dst is not out:  # rows outside every group keep out's
+        dst.copy_(out)
     get_fp8_blockscale_gemm_runner_sm90().run_grouped_gemm(
         a.contiguous(),
         b.contiguous(),
@@ -138,7 +142,7 @@ def _grouped(
         max(m // groups, 1),
     )
     if dst is not out:
-        out.copy_(torch.where(valid[:, None], dst.to(out.dtype), out))
+        out.copy_(dst)
 
 
 def _keyed(
@@ -157,10 +161,10 @@ def _keyed(
     keys = torch.where((keys >= 0) & (keys < groups), keys.long(), groups)
     order = torch.argsort(keys, stable=True)
     offsets = torch.searchsorted(keys[order], torch.arange(groups + 1, device=a.device))
-    packed = torch.empty(out.shape, dtype=torch.bfloat16, device=out.device)
+    packed = torch.empty(out.shape, dtype=out.dtype, device=out.device)
     _grouped(a[order], b, rows[order], b_scale, offsets, packed)
     result = torch.empty_like(packed).index_copy_(0, order, packed)
-    out.copy_(torch.where((keys < groups)[:, None], result.to(out.dtype), out))
+    out.copy_(torch.where((keys < groups)[:, None], result, out))
 
 
 def sm90_group_gemm_fp8_nt_groupwise(
@@ -240,14 +244,10 @@ def sm90_ragged_block_scaled_bmm(
 ) -> torch.Tensor:
     """``ragged_block_scaled_bmm`` on SM90 after its requirement check, with the operand
     contract of ``sm8x_ragged_block_scaled_bmm``. e4m3 operands, K a multiple of 128, a
-    bfloat16 or float16 output (DeepGEMM writes BF16)."""
+    bfloat16, float16 or float32 output."""
     out, scales = _ragged_block_operands(
         a, b, a_scale, b_scale, m_indptr, max_m_device, out_dtype, segment_alignment
     )
-    if out.dtype == torch.float32:
-        raise NotImplementedError(
-            "ragged_block_scaled_bmm on SM90 writes bfloat16 or float16 outputs, not float32"
-        )
     if scales is not None:
         _grouped(a, b, *scales, m_indptr, out)
     return out

@@ -204,7 +204,7 @@ def sm90_weight_view(
     if entry == "trtllm":
         _check_dtype(entry, "codes", codes, (torch.uint8,))
         _check_shape(entry, "codes", codes, (experts, rows, k // 2))
-        _check_dtype(entry, "scales", sf, (torch.float8_e4m3fn,))
+        _check_dtype(entry, "scales", sf, _FP8_SF)
         if rows % 32:
             raise ValueError(
                 _err(entry, f"rows {rows} must be a multiple of the 32-row shuffle")

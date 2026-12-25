@@ -1323,6 +1323,8 @@ def _mxfp4_fp8_sm90_moe(
     keep_unrouted: bool,
     tune: int,
     x_fmt: XFmt = XFmt.MXFP8_SWZ128X4,
+    lora: Optional[torch.Tensor] = None,
+    act_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP4 weights x e4m3 activations on SM90's e4m3 wgmma, ``x`` [tokens, K] MXFP8 with its
     128x4-swizzled UE8M0 ``x_sf`` or, with ``x_sf`` None, FP8 per tensor; with ``x_fmt``
@@ -1332,8 +1334,10 @@ def _mxfp4_fp8_sm90_moe(
     to GEMM2's input, GEMM2 and the ordered top-k sum (``sm90_fp4_moe_raw_g2``). GEMM2's input is
     the SM90 build of ``mxfp8_quantize``'s CUDA kernel (the public function does not offer it
     here; SM100 quantizes in its GEMM1 epilogue), with ``q2`` (FP32 per local expert) FP8 per
-    tensor instead: ``clamp(row * q2, -448, 448)`` under unit scales. Returns the expanded rows
-    (expert-sorted) and ``src_permuted``."""
+    tensor instead: ``clamp(row * q2, -448, 448)`` under unit scales. ``lora``: GEMM1's
+    gemm1_lora_delta. ``act_out`` ([tokens * top_k, >= I] of ``y_dtype``): receives GEMM1's
+    activation rows by expanded row. Returns the expanded rows (expert-sorted) and
+    ``src_permuted``."""
     from ...quantization.fp4_quantization import mxfp4_quantize
     from ...quantization.fp8_quantization import get_mxfp8_quantization_sm100_module
     from . import raw
@@ -1348,7 +1352,11 @@ def _mxfp4_fp8_sm90_moe(
         return torch.full((n,), 127, dtype=torch.uint8, device=x.device)
 
     src = torch.empty(tokens * top_k, dtype=torch.int32, device=x.device)
-    rows = torch.empty(tokens * top_k, inter, dtype=y_dtype, device=x.device)
+    rows = (
+        torch.empty(tokens * top_k, inter, dtype=y_dtype, device=x.device)
+        if act_out is None
+        else act_out[:, :inter]
+    )
     raw.sm90_fp4_moe_raw_g1(
         int(act),
         x.view(torch.uint8),
@@ -1368,6 +1376,7 @@ def _mxfp4_fp8_sm90_moe(
         act_params=act_params,
         bias=biases[0],
         alpha_up=alpha_up,
+        lora=lora,
     )
     # expanded (expert-sorted) rows back to flat (token, slot) order; a flat row of no local
     # expert (src -1) reads row 0 and is never read by GEMM2
@@ -1541,13 +1550,10 @@ def trtllm_fp4_sm90_moe(
             f"{' per token' if pt is not None else ''} (set: {unsupported})"
         )
     if fp8 and (
-        a.get("gemm1_lora_delta") is not None
-        or a.get("workspace_buffer") is not None
-        or a.get("tactic", -1) not in (-1, None)
+        a.get("workspace_buffer") is not None or a.get("tactic", -1) not in (-1, None)
     ):
         raise _not_on_sm90(
-            "TRT-LLM MXFP4 x MXFP8 / FP8 per tensor with gemm1_lora_delta, "
-            "workspace_buffer or a tactic"
+            "TRT-LLM MXFP4 x MXFP8 / FP8 per tensor with workspace_buffer or a tactic"
         )
     if "hidden_states_scale_layout" in a:  # SM100's: linear only
         resolve_moe_act_sf_layout(a["hidden_states_scale_layout"])
@@ -1811,11 +1817,13 @@ def trtllm_fp4_sm90_moe(
         fc2 = _per_expert(s1, experts)
         fc2 = fc2 / alpha1 if gated and act != ActivationType.Situ else fc2
     if fp8:
+        # [out] or [y, weights], then src_permuted and the LoRA activation, as SM8x
         if tokens == 0:
             y = torch.empty(0, rh, dtype=torch.bfloat16, device=x.device)
-            if finalize:
-                return [out if out is not None else y]
-            return [y, weights, ids.new_empty(0, top_k)]
+            res = [out if out is not None else y] if finalize else [y, weights]
+            if lora is not None or not finalize:
+                res.append(ids.new_empty(0, top_k))
+            return res + ([] if lora is None else [y.new_empty(0, inter)])
         from ...quantization.fp4_quantization import block_scale_interleave
 
         x_sf = None
@@ -1827,6 +1835,9 @@ def trtllm_fp4_sm90_moe(
             )
         if finalize and out is None:
             out = torch.empty(tokens, rh, dtype=torch.bfloat16, device=x.device)
+        act_out = None
+        if lora is not None:  # zero past GEMM2's K
+            act_out = x.new_zeros(tokens * top_k, inter, dtype=torch.bfloat16)
         y, src = _mxfp4_fp8_sm90_moe(
             act1,
             x[:, :rh].contiguous(),
@@ -1846,8 +1857,13 @@ def trtllm_fp4_sm90_moe(
             y_dtype=torch.bfloat16,
             keep_unrouted=False,
             tune=a["tune_max_num_tokens"],
+            lora=lora,
+            act_out=act_out,
         )
-        return [out] if finalize else [y, weights, src.view(tokens, top_k)]
+        res = [out] if finalize else [y, weights]
+        if lora is not None or not finalize:
+            res.append(src.view(tokens, top_k))
+        return res + ([] if lora is None else [act_out])
     if pt is None:
         epi1 = Sm90EpilogueSpec(
             int(act1),
