@@ -14,27 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from .core import (
-    JitSpec,
-    gen_jit_spec,
-    current_compilation_context,
-    sm90a_nvcc_flags,
-)
+from .core import JitSpec, gen_jit_spec, current_compilation_context
 from .fp4_quantization import software_cvt_nvcc_flags
 from . import env as jit_env
 
 
 def gen_mxfp8_quantization_sm100_module(device_arch: str = "100") -> JitSpec:
-    if device_arch == "100":
-        cuda_flags = current_compilation_context.get_nvcc_flags_list(
-            supported_major_versions=None, map_sm107_to_100f=True
-        )
-    elif device_arch == "90":
-        # for the SM90 MoE driver's own requantization (fused_moe.sm90.driver); the
-        # kernels of quantization.cuh below SM100 need the software conversion
-        cuda_flags = sm90a_nvcc_flags + ["-DFLASHINFER_FP4_SOFTWARE_CVT"]
-    else:
-        cuda_flags = software_cvt_nvcc_flags()
     return gen_jit_spec(
         f"mxfp8_quantization_sm{device_arch}",
         [
@@ -46,7 +31,13 @@ def gen_mxfp8_quantization_sm100_module(device_arch: str = "100") -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "nv_internal/cpp/common/stringUtils.cpp",
             jit_env.FLASHINFER_CSRC_DIR / "nv_internal/cpp/common/tllmException.cpp",
         ],
-        extra_cuda_cflags=cuda_flags
+        extra_cuda_cflags=(
+            current_compilation_context.get_nvcc_flags_list(
+                supported_major_versions=None, map_sm107_to_100f=True
+            )
+            if device_arch == "100"
+            else software_cvt_nvcc_flags(device_arch)
+        )
         + [
             "-DENABLE_BF16",
             "-DENABLE_FP8",
