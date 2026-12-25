@@ -62,6 +62,7 @@ from .pair_fp4 import MXFP4, MXFP4W8A, NVFP4, Fp4Pair
 from .runner import (
     MOE_BF16_ARCHS,
     _PackedInputs,
+    _resolve_output_buffer,
     keep_pick,
     pick_generation,
     routing_term,
@@ -272,6 +273,7 @@ class BatchInvariantFp4Runner(MoERunner):
     # contract; the MX pairs have none and refuse the flag at support
     supports_per_token_scale = True
     supports_expert_parallelism = False
+    requires_max_tokens_ceiling = False
 
     def __init__(self, config, device) -> None:
         super().__init__()
@@ -291,9 +293,6 @@ class BatchInvariantFp4Runner(MoERunner):
         self._method: Optional[S.RoutingMethod] = None
         self._grouped_other: bool = False
         self._logits_refusal: Optional[Tuple[Any, ...]] = None
-        # the intermediate's class (`per_token` / `static`): the bound backend config's field
-        cands = [c for c in config.backend if hasattr(c, "intermediate")]
-        self._intermediate: str = cands[0].intermediate if cands else "per_token"
         # the activation's chain, a function of the configuration: derived once, at the support check
         self._act: Optional[Any] = None
         # the ranked records per shape key, taken at the pick generation `_picks_gen` (`runner.pick_generation`)
@@ -338,6 +337,13 @@ class BatchInvariantFp4Runner(MoERunner):
         from .api_mxfp4w8a import mx_class_of
 
         return mx_class_of(self.device)
+
+    @functools.cached_property
+    def _intermediate(self) -> str:
+        """The intermediate's class (`per_token` / `static`): the bound backend config's field. Derived from the config,
+        so a support check needs no constructed runner."""
+        cands = [c for c in self.config.backend if hasattr(c, "intermediate")]
+        return cands[0].intermediate if cands else "per_token"
 
     def _check_support(self) -> None:
         from ...batch_invariant.support import compute_capability
@@ -725,7 +731,14 @@ class BatchInvariantFp4Runner(MoERunner):
             if wts.dtype != torch.float32:
                 wts = wts.to(torch.float32)
             wts = wts.contiguous()
-        out = torch.empty(T, H, dtype=torch.bfloat16, device=x.device)
+        out = _resolve_output_buffer(
+            act,
+            T,
+            H,
+            x.device,
+            self.config.finalize.do_finalize,
+            type(self).__name__,
+        )
         none = _no_scales(x.device)[1]
 
         def opt(t):
