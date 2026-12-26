@@ -753,12 +753,7 @@ def sm90_mxfp8_runner(
     """The runner of every ``mm_mxfp8`` backend on SM90 (after the backend's requirement
     check): the raw e4m3 wgmma GEMM of ``a`` ``(M, K)`` against the weight ``b`` ``(K, N)``,
     the column-major view of ``(N, K)`` bytes. ``use_shuffled_weight``: ``b`` and its scales
-    in the trtllm backend's row shuffle. Only that backend takes 8x4 activation scales."""
-    if use_8x4_sf_layout and not use_shuffled_weight:
-        raise ValueError(
-            "mm_mxfp8 on SM90 takes 8x4-swizzled activation scales with the 'trtllm' "
-            "backend only; use mxfp8_quantize(..., is_sf_swizzled_layout=True)."
-        )
+    in the trtllm backend's row shuffle. ``use_8x4_sf_layout``: ``a``'s scales only."""
     a_fmt = AFmt.MXFP8_TRTLLM_SHUFFLED if use_shuffled_weight else AFmt.MXFP8_SWZ128X4
     a_layout = "8x4" if use_8x4_sf_layout else "128x4"
     _ones(device)  # the constant alpha exists before any CUDA graph capture
