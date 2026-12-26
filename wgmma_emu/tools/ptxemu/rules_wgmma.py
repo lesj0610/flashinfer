@@ -693,6 +693,22 @@ def _rewrite_mma(stmt: Stmt, ctx: Ctx) -> list[str]:
         ("b32", str(ids)),
         ("b64", pptr),
     ]
+    if ctx.mode == "check":
+        from . import instrument as _ins
+
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            cfl = 0x80000000 | (0x40000000 if ctx.trap else 0)
+            lines += lch + ctx.call(
+                _ins.LIB["chk_wgmma_issue"],
+                [
+                    ("b32", ch),
+                    ("b64", _arg(adesc)),
+                    ("b64", _arg(mm.bdesc)),
+                    ("b32", str(mm.v.encode())),
+                    ("b32", f"0x{cfl:08X}"),
+                ],
+            )
     lines += ctx.call(LIB_MMA, args)
     for i, r in enumerate(mm.d):
         lines.append(f"ld.local.b32 \t{r}, [{dsym}+{4 * i}];")
@@ -721,6 +737,13 @@ def _rewrite_wait(stmt: Stmt, ctx: Ctx) -> list[str]:
     st = _ensure(ctx)
     pptr, dsym, dptr = st["pptr"], st["dsym"], st["dptr"]
     lines = ctx.call(LIB_WAIT, [("b64", pptr), ("b32", str(n))])
+    from . import instrument as _ins
+
+    if _ins.chk_on(ctx):
+        lch, ch = _ins.chk_hdr(ctx)
+        lines += lch + ctx.call(
+            _ins.LIB["chk_wgmma_wait"], [("b32", ch), ("b32", str(n))]
+        )
     if st["acc_ids"] and "fetch_p" not in st:
         st["fetch_p"] = ctx.new_reg("pred")
         st["fetch_r"] = ctx.new_reg("b32")
@@ -761,7 +784,14 @@ def rewrite(stmt: Stmt, ctx: Ctx) -> list[str]:
             return []
         st = _ensure(ctx)
         fn = LIB_FENCE if kind == "fence" else LIB_COMMIT
-        return ctx.call(fn, [("b64", st["pptr"])])
+        out = ctx.call(fn, [("b64", st["pptr"])])
+        if kind == "commit_group":
+            from . import instrument as _ins
+
+            if _ins.chk_on(ctx):
+                lch, ch = _ins.chk_hdr(ctx)
+                out += lch + ctx.call(_ins.LIB["chk_wgmma_commit"], [("b32", ch)])
+        return out
     _fail(ctx, f"unsupported wgmma instruction {stmt.opcode}")
     return []
 

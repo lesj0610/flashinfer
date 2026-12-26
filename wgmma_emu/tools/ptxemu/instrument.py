@@ -43,21 +43,34 @@ AF_CHECK = 0x80000000
 AF_TRAP = 0x40000000
 AF_DL_ALL = 0x1
 
-DL_SMEM_BYTES = 233472
-DL_SLOT_RECORDS = 125184
+DL_SMEM_BYTES = 262144
+DL_SLOT_RECORDS = 139520
 DL_REC_BYTES = 32
 DL_HDR_BYTES = 32
 DL_MAX_RECORDS = 0xFFFE
 DL_HDR_KEY = "async_delay_hdr"
 DL_POOL_KEY = "async_delay_pool"
 
+CHK_HDR_KEY = "chk_hdr"
+CHK_HDR_BYTES = 16
+CHK_POOL_KEY = "chk_pool"
+CHK_SLOTS = 64
+CHK_SLOT_BYTES = 119552
+_CHK_TRIGGERS = (".shared", "wgmma", "cp.async", "mbarrier", "fence.proxy", "membar.proxy")
+
 CNT_KEY = "count_v1"  # symbol __wgemu_global_count_v1 (read by host/shim.c)
-CNT_BYTES = 1088
+CNT_BYTES = 1152
 CNT_BULK = 0
 CNT_TMA = 8
 CNT_CPASYNC = 16
 CNT_LDG = 24
 CNT_MBAR_WAITS = 32
+CNT_STG = 48
+CNT_LDS = 56
+CNT_STS = 64
+CNT_BAR_THREADS = 72
+CNT_MBAR_SPINS = 80
+CNT_WGMMA_WAITS = 88
 
 # wgmma code: bit 0 valid, 1 sparse, 2-10 N, 11-19 K, 20-23 D type, 24-27 A type, 28-31 B type
 # (type = index in WGMMA_TYPES; host/shim.c decodes it with the same table).
@@ -74,8 +87,23 @@ LIB = {
     "dl_cp_wait": "wgemu_dl_cp_wait",
     "dl_cp_mbar_arrive": "wgemu_dl_cp_mbar_arrive",
     "count_add": "wgemu_count_add",
+    "count_wg_add": "wgemu_count_wg_add",
     "count_wgmma": "wgemu_count_wgmma",
     "tma_bytes": "wgemu_tma_bytes",
+    "chk_init": "wgemu_chk_init",
+    "chk_exit": "wgemu_chk_exit",
+    "chk_generic_write": "wgemu_chk_generic_write",
+    "chk_proxy_fence": "wgemu_chk_proxy_fence",
+    "chk_sync_release": "wgemu_chk_sync_release",
+    "chk_async_read": "wgemu_chk_async_read",
+    "chk_bulk_write": "wgemu_chk_bulk_write",
+    "chk_tma_write": "wgemu_chk_tma_write",
+    "chk_tma_read": "wgemu_chk_tma_read",
+    "chk_wgmma_issue": "wgemu_chk_wgmma_issue",
+    "chk_wgmma_commit": "wgemu_chk_wgmma_commit",
+    "chk_wgmma_wait": "wgemu_chk_wgmma_wait",
+    "chk_mbar_arrive": "wgemu_chk_mbar_arrive",
+    "chk_mbar_wait": "wgemu_chk_mbar_wait",
 }
 
 _TYPE_BYTES = {
@@ -128,8 +156,12 @@ def _flags(ctx: Ctx) -> int:
 
 
 def delay_on(ctx: Ctx) -> bool:
-    """E1 applies to this module: --async-delay and the module issues cp.async of some form."""
+    """E1 applies to this module: --async-delay and the module issues cp.async of some form.
+    Functions excluded from E4 (real shared memory under WGEMU_E4_ENTRIES) keep E1 off so
+    they never call the E4-compiled delayed-delivery helpers."""
     if not ctx.async_delay:
+        return False
+    if ctx.func is not None and ctx.func.name in ctx.e4_off:
         return False
     st = ctx.module_state()
     if "_dl_on" not in st:
@@ -140,6 +172,26 @@ def delay_on(ctx: Ctx) -> bool:
 def hdr(ctx: Ctx) -> tuple[list[str], str]:
     """b32 register with the shared address of the E1 per-CTA header."""
     sym = ctx.shared_var(DL_HDR_KEY, DL_HDR_BYTES, 16)
+    r = ctx.new_reg("b32")
+    return [f"mov.u32 \t{r}, {sym};"], r
+
+
+def chk_on(ctx: Ctx) -> bool:
+    """Check-mode proxy 3-state and wgmma-live tracker."""
+    if ctx.mode != "check":
+        return False
+    if ctx.func is not None and ctx.func.name in ctx.e4_off:
+        return False
+    st = ctx.module_state()
+    if "_chk_on" not in st:
+        txt = ctx.module_text or ""
+        st["_chk_on"] = any(k in txt for k in _CHK_TRIGGERS)
+    return bool(st["_chk_on"])
+
+
+def chk_hdr(ctx: Ctx) -> tuple[list[str], str]:
+    """b32 register with the shared address of the check-mode per-CTA header."""
+    sym = ctx.shared_var(CHK_HDR_KEY, CHK_HDR_BYTES, 8)
     r = ctx.new_reg("b32")
     return [f"mov.u32 \t{r}, {sym};"], r
 
@@ -174,7 +226,7 @@ def count_tma(ctx: Ctx, tmap: str, flags: int) -> list[str]:
 
 def after_wait(ctx: Ctx, bar: str, parity: str, ok: str, flags: int) -> list[str]:
     """After an mbarrier test_wait / try_wait with result ``ok`` (b32 0/1) on phase ``parity``:
-    E1 delivery of the copies of an observed phase, E2 count of successful waits."""
+    E1 delivery of the copies of an observed phase, E2 count of successful waits and spins."""
     out: list[str] = []
     if delay_on(ctx):
         lh, h = hdr(ctx)
@@ -188,7 +240,23 @@ def after_wait(ctx: Ctx, bar: str, parity: str, ok: str, flags: int) -> list[str
                 ("b32", _hex(flags)),
             ],
         )
-    return out + count_add(ctx, CNT_MBAR_WAITS, ok)
+    if ctx.count:
+        out += count_add(ctx, CNT_MBAR_WAITS, ok)
+        sp = ctx.new_reg("b32")
+        out += [f"xor.b32 \t{sp}, {ok}, 1;"] + count_add(ctx, CNT_MBAR_SPINS, sp)
+    if chk_on(ctx):
+        lch, ch = chk_hdr(ctx)
+        out += lch + ctx.call(
+            LIB["chk_mbar_wait"],
+            [
+                ("b32", ch),
+                ("b32", bar),
+                ("b32", parity),
+                ("b32", ok),
+                ("b32", _hex(flags)),
+            ],
+        )
+    return out
 
 
 # ---- statement classification ------------------------------------------------------------
@@ -235,6 +303,38 @@ def _ld_global_bytes(toks: list[str]) -> int | None:
     return None if ty is None else vec * ty
 
 
+_SHARED_SPACES = ("shared", "shared::cta", "shared::cluster")
+_MATRIX_BYTES = {"x1": 4, "x2": 8, "x4": 16}
+
+
+def _st_global_bytes(toks: list[str]) -> int | None:
+    if toks[0] != "st" or "global" not in toks:
+        return None
+    vec = next((_VEC[t] for t in toks if t in _VEC), 1)
+    ty = next((_TYPE_BYTES[t] for t in reversed(toks) if t in _TYPE_BYTES), None)
+    return None if ty is None else vec * ty
+
+
+def _ld_shared_bytes(toks: list[str]) -> int | None:
+    if toks[0] == "ldmatrix":
+        return next((_MATRIX_BYTES[t] for t in toks if t in _MATRIX_BYTES), 4)
+    if toks[0] not in ("ld", "ldu") or not any(t in _SHARED_SPACES for t in toks):
+        return None
+    vec = next((_VEC[t] for t in toks if t in _VEC), 1)
+    ty = next((_TYPE_BYTES[t] for t in reversed(toks) if t in _TYPE_BYTES), None)
+    return None if ty is None else vec * ty
+
+
+def _st_shared_bytes(toks: list[str]) -> int | None:
+    if toks[0] == "stmatrix":
+        return next((_MATRIX_BYTES[t] for t in toks if t in _MATRIX_BYTES), 4)
+    if toks[0] != "st" or not any(t in _SHARED_SPACES for t in toks):
+        return None
+    vec = next((_VEC[t] for t in toks if t in _VEC), 1)
+    ty = next((_TYPE_BYTES[t] for t in reversed(toks) if t in _TYPE_BYTES), None)
+    return None if ty is None else vec * ty
+
+
 def _guarded(ctx: Ctx, stmt: Stmt, lines: list[str]) -> list[str]:
     if not lines or not stmt.guard:
         return lines
@@ -246,7 +346,7 @@ def _guarded(ctx: Ctx, stmt: Stmt, lines: list[str]) -> list[str]:
 
 def before(stmt: Stmt, ctx: Ctx) -> list[str]:
     """Lines placed before ``stmt`` whatever rule rewrites it (core calls this when E1 or E2
-    is on): E2 counters of wgmma / ld.global / cp.async, E1 wgemu_dl_exit before exit and
+    is on): E2 counters of wgmma / memory / barriers, E1 wgemu_dl_exit before exit and
     before ret of an entry. Guarded statements get guarded lines."""
     toks = stmt.opcode.split(".")
     out: list[str] = []
@@ -258,18 +358,67 @@ def before(stmt: Stmt, ctx: Ctx) -> list[str]:
             out += lines + ctx.call(
                 LIB["count_wgmma"], [("b64", c), ("b32", _hex(code))]
             )
+        elif toks[:2] == ["wgmma", "wait_group"]:
+            sym = ctx.global_var(CNT_KEY, CNT_BYTES, 16)
+            lines, c = _global_addr(ctx, sym)
+            out += lines + ctx.call(
+                LIB["count_wg_add"], [("b64", c), ("b32", str(CNT_WGMMA_WAITS))]
+            )
         elif _cp_async_kind(stmt) == "copy":
             if len(stmt.operands) < 3:
                 ctx.error(f"{stmt.opcode}: expected [dst], [src], cp-size, ...")
             out += count_add(ctx, CNT_CPASYNC, _hex(parse_int(stmt.operands[2])))
+        elif toks[0] in ("bar", "barrier") and len(toks) > 1 and toks[1] == "sync":
+            out += count_add(ctx, CNT_BAR_THREADS, "1")
         else:
             nb = _ld_global_bytes(toks)
             if nb is not None:
                 out += count_add(ctx, CNT_LDG, str(nb))
+            else:
+                nb = _st_global_bytes(toks)
+                if nb is not None:
+                    out += count_add(ctx, CNT_STG, str(nb))
+                else:
+                    nb = _ld_shared_bytes(toks)
+                    if nb is not None:
+                        out += count_add(ctx, CNT_LDS, str(nb))
+                    else:
+                        nb = _st_shared_bytes(toks)
+                        if nb is not None:
+                            out += count_add(ctx, CNT_STS, str(nb))
     if delay_on(ctx):
         is_entry = ctx.func is not None and ctx.func.is_entry
         if toks[0] == "exit" or (toks[0] == "ret" and is_entry):
             out += _hdr_call(ctx, LIB["dl_exit"], [], _flags(ctx))
+    if chk_on(ctx):
+        is_entry = ctx.func is not None and ctx.func.is_entry
+        if toks[0] == "exit" or (toks[0] == "ret" and is_entry):
+            lch, ch = chk_hdr(ctx)
+            out += lch + ctx.call(LIB["chk_exit"], [("b32", ch)])
+        elif toks[0] in ("bar", "barrier") and len(toks) > 1 and toks[1] == "sync":
+            lch, ch = chk_hdr(ctx)
+            out += lch + ctx.call(LIB["chk_sync_release"], [("b32", ch)])
+        elif (
+            toks[0] in ("st", "atom", "red", "stmatrix")
+            and any(t in _SHARED_SPACES for t in toks[1:])
+            and not any(t in ("async", "bulk") for t in toks[1:])
+        ):
+            idx = 1 if toks[0] == "atom" else 0
+            if len(stmt.operands) > idx:
+                if toks[0] == "stmatrix":
+                    nb = 16
+                else:
+                    vec = next((_VEC[t] for t in toks if t in _VEC), 1)
+                    ty = next((_TYPE_BYTES[t] for t in reversed(toks) if t in _TYPE_BYTES), 4)
+                    nb = vec * ty
+                from . import rules_async as ra
+
+                l1, sm = ra._smem(ctx, stmt.operands[idx], "shared")
+                lch, ch = chk_hdr(ctx)
+                out += l1 + lch + ctx.call(
+                    LIB["chk_generic_write"],
+                    [("b32", ch), ("b32", sm), ("b32", str(nb)), ("b32", _hex(_flags(ctx)))],
+                )
     return _guarded(ctx, stmt, out)
 
 
@@ -283,15 +432,34 @@ def scan(func: Func, ctx: Ctx) -> None:
 
 
 def function_prologue(ctx: Ctx) -> list[str]:
-    """E1: per-CTA header and pool slot, at the start of every entry."""
+    """E1 and check-mode tracker initialization at the start of every entry."""
+    out: list[str] = []
+    if chk_on(ctx) and ctx.func is not None and ctx.func.is_entry:
+        lch, ch = chk_hdr(ctx)
+        lp, pool = _global_addr(
+            ctx, ctx.global_var(CHK_POOL_KEY, CHK_SLOTS * CHK_SLOT_BYTES, 16)
+        )
+        out += [
+            *lch,
+            *lp,
+            *ctx.call(
+                LIB["chk_init"],
+                [
+                    ("b32", ch),
+                    ("b64", pool),
+                    ("b32", str(CHK_SLOTS)),
+                    ("b32", _hex(_flags(ctx))),
+                ],
+            ),
+        ]
     if not delay_on(ctx) or ctx.func is None or not ctx.func.is_entry:
-        return []
+        return out
     slots, records = ctx.dl_shape
     lh, h = hdr(ctx)
     lp, pool = _global_addr(
         ctx, ctx.global_var(DL_POOL_KEY, slots * slot_bytes(records), 16)
     )
-    return [
+    return out + [
         *lh,
         *lp,
         *ctx.call(

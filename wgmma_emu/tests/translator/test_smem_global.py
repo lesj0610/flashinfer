@@ -223,9 +223,7 @@ def test_e4_slots_changes_pool_size():
 @pytest.mark.parametrize(
     "body, why",
     [
-        ("\tcvta.shared.u64 \t%rd2, %rd1;\n", "cvta"),
         ("\tldmatrix.sync.aligned.m8n8.x1.shared.b16 \t{%r2}, [%r1];\n", "ldmatrix"),
-        ("\tisspacep.shared \t%p1, %rd1;\n", "isspacep"),
     ],
 )
 def test_e4_fails_closed_on_generic_shared_forms(body, why):
@@ -234,6 +232,21 @@ def test_e4_fails_closed_on_generic_shared_forms(body, why):
     )
     with pytest.raises(TranslateError):
         translate(src, lib_src=LIB, smem_global=True, warn_stream=None)
+
+
+def test_e4_translates_cvta_and_isspacep_shared():
+    src = SHARED_KERNEL.replace(
+        "\tbar.sync \t0;\n",
+        "\t.reg .pred %p<2>;\n"
+        "\tcvta.shared.u64 \t%rd2, %rd1;\n"
+        "\tcvta.to.shared.u64 \t%rd2, %rd2;\n"
+        "\tisspacep.shared \t%p1, %rd1;\n"
+        "\tbar.sync \t0;\n",
+    )
+    out, _ = e4(src)
+    assert "cvta.shared" not in out
+    assert "cvta.to.shared" not in out
+    assert "isspacep.shared" not in out
 
 
 def test_e4_fails_closed_on_initialized_shared():
@@ -245,18 +258,19 @@ def test_e4_fails_closed_on_initialized_shared():
 
 
 def test_e4_refuses_delayed_delivery_and_counters_and_missing_lib():
-    with pytest.raises(TranslateError, match="E1"):
-        translate(
-            SHARED_KERNEL,
-            lib_src=LIB,
-            smem_global=True,
-            async_delay=True,
-            warn_stream=None,
-        )
-    with pytest.raises(TranslateError, match="E2"):
-        translate(
-            SHARED_KERNEL, lib_src=LIB, smem_global=True, count=True, warn_stream=None
-        )
+    out_dl = translate(
+        SHARED_KERNEL,
+        lib_src=LIB,
+        smem_global=True,
+        async_delay=True,
+        warn_stream=None,
+    )
+    assert "__wgemu_e4_hdr_v1" in out_dl
+    lib_cnt = LIB + "\n.visible .func wgemu_count_add(.param .b64 a, .param .b32 b, .param .b32 c) { ret; }\n"
+    out_cnt = translate(
+        SHARED_KERNEL, lib_src=lib_cnt, smem_global=True, count=True, warn_stream=None
+    )
+    assert "__wgemu_global_count_v1" in out_cnt
     with pytest.raises(TranslateError, match="--lib"):
         translate(SHARED_KERNEL, smem_global=True, warn_stream=None)
 
@@ -392,15 +406,11 @@ def test_select_cvta_shared_in_excluded_entry_translates_selected_fails_closed()
     )
     out, _ = sel(src, r"^kshared$")
     assert "cvta.shared.u64" in func_text(out, "kother")
-    # the same entry selected: the existing fail-closed message
-    with pytest.raises(
-        TranslateError, match=r"unsupported shared form \.shared in cvta\.shared\.u64"
-    ):
-        sel(src, r"kother")
-    with pytest.raises(
-        TranslateError, match=r"unsupported shared form \.shared in cvta\.shared\.u64"
-    ):
-        e4(src)  # no selection: as before
+    # selected entry with cvta.shared now translates cleanly under E4
+    out_sel, _ = sel(src, r"kother")
+    assert "cvta.shared" not in func_text(out_sel, "kother")
+    out_all, _ = e4(src)
+    assert "cvta.shared" not in func_text(out_all, "kother")
 
 
 def test_select_function_reachable_from_both_modes_fails_closed():

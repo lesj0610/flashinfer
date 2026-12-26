@@ -865,7 +865,6 @@ WGEMU_DEV void bulk_g2s_run(uint32_t dst, uint64_t src, uint32_t size, uint32_t 
   }
 }
 
-#ifndef WGEMU_SMEM_GLOBAL  // E1 delayed delivery is not part of the E4 build
 // ==== E1 delayed delivery ========================================================================
 // Header fields (byte offsets from the shared address `hdr`) and slot regions, see
 // "E1 delayed delivery" in async_device.cuh. Every update of records, owner map, shadow, header
@@ -889,11 +888,28 @@ constexpr uint64_t kDlSlotWaitNs = 60000000000ull;
 
 WGEMU_DEV uint32_t sh_atom_add(uint32_t a, uint32_t v) {
   uint32_t old;
+#ifdef WGEMU_SMEM_GLOBAL
+  const uint64_t g = to_global(wgemu::e4::addr(a, 4u));
+  asm volatile("atom.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(g), "r"(v) : "memory");
+#else
   asm volatile("atom.shared::cta.add.u32 %0, [%1], %2;" : "=r"(old) : "r"(a), "r"(v) : "memory");
+#endif
   return old;
 }
 
 WGEMU_DEV void dl_lock(uint32_t hdr) {
+#ifdef WGEMU_SMEM_GLOBAL
+  const uint64_t g = to_global(wgemu::e4::addr(hdr + kHdrLock, 4u));
+  for (;;) {
+    uint32_t old;
+    asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                 : "=r"(old)
+                 : "l"(g), "r"(0u), "r"(1u)
+                 : "memory");
+    if (old == 0u) return;
+    nanosleep_ns(32);
+  }
+#else
   for (;;) {
     uint32_t old;
     asm volatile("atom.acquire.cta.shared::cta.cas.b32 %0, [%1], %2, %3;"
@@ -903,11 +919,17 @@ WGEMU_DEV void dl_lock(uint32_t hdr) {
     if (old == 0u) return;
     nanosleep_ns(32);
   }
+#endif
 }
 
 WGEMU_DEV void dl_unlock(uint32_t hdr) {
+#ifdef WGEMU_SMEM_GLOBAL
+  const uint64_t g = to_global(wgemu::e4::addr(hdr + kHdrLock, 4u));
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(g), "r"(0u) : "memory");
+#else
   asm volatile("st.release.cta.shared::cta.u32 [%0], %1;" ::"r"(hdr + kHdrLock), "r"(0u)
                : "memory");
+#endif
 }
 
 WGEMU_DEV uint32_t hdr_ld(uint32_t hdr, uint32_t f) { return (uint32_t)shared_ld(hdr + f, 4); }
@@ -1024,7 +1046,7 @@ WGEMU_DEV void dl_deliver_phase(uint32_t hdr, uint32_t bar, uint32_t parity, uin
   dl_unlock(hdr);
 }
 
-#endif  // !WGEMU_SMEM_GLOBAL
+// (E1 delayed delivery helpers enabled in both regular and E4 builds)
 
 WGEMU_DEV uint32_t warp_lane() {
   uint32_t l;
@@ -1418,7 +1440,6 @@ __device__ __noinline__ uint32_t wgemu_tmap_query_large(uint64_t tmap) {
   return wgemu_tm_get((uint32_t)gen_ld(tmap + 8, 4), WGEMU_TM_ALLOC_LARGE_SHIFT, 1);
 }
 
-#ifndef WGEMU_SMEM_GLOBAL  // E1 delayed delivery is not part of the E4 build
 // ---- E1 delayed delivery ------------------------------------------------------------------------
 // Entry prologue of every kernel, all threads. Thread 0 claims a pool slot and writes the header.
 __device__ __noinline__ void wgemu_dl_init(uint32_t hdr, uint64_t pool, uint32_t nslots,
@@ -1673,8 +1694,6 @@ __device__ __noinline__ void wgemu_dl_cp_mbar_arrive(uint32_t hdr, uint32_t bar,
   dl_unlock(hdr);
 }
 
-#endif  // !WGEMU_SMEM_GLOBAL
-
 // ---- E2 counters --------------------------------------------------------------------------------
 // counter[off] += sum of v over the active lanes that add to the same counter (one atomic per
 // counter). Diverged lanes can enter together with different offsets, e.g. a bulk copy issuer
@@ -1702,6 +1721,13 @@ __device__ __noinline__ void wgemu_count_wgmma(uint64_t cnt, uint32_t code) {
     }
   }
   atomicAdd(reinterpret_cast<unsigned long long*>(cnt + WGEMU_CNT_WGMMA_OVERFLOW), 1ull);
+}
+
+// One count per warpgroup (its first thread) at counter offset `off`.
+__device__ __noinline__ void wgemu_count_wg_add(uint64_t cnt, uint32_t off) {
+  using namespace wgemu::async;
+  if ((linear_tid() & 127u) != 0u) return;
+  atomicAdd(reinterpret_cast<unsigned long long*>(cnt + off), 1ull);
 }
 
 __device__ __noinline__ uint32_t wgemu_tma_bytes(uint64_t tmap, uint32_t flags) {
@@ -1865,5 +1891,654 @@ __device__ __noinline__ uint32_t wgemu_e4_total_smem() {
   return hdr_ld32<WGEMU_E4_H_WINDOW>() - WGEMU_E4_ORIGIN;
 }
 #endif  // WGEMU_SMEM_GLOBAL
+
+// ---- SM90 regpool check (rules_misc.py, check mode only) ------------------------------------
+WGEMU_DEV uint32_t rp_atom_cas(uint32_t a, uint32_t cmp, uint32_t val) {
+  uint32_t old;
+#ifdef WGEMU_SMEM_GLOBAL
+  using namespace wgemu::async;
+  const uint64_t g = to_global(wgemu::e4::addr(a, 4u));
+  asm volatile("atom.acq_rel.gpu.global.cas.b32 %0, [%1], %2, %3;"
+               : "=r"(old)
+               : "l"(g), "r"(cmp), "r"(val)
+               : "memory");
+#else
+  asm volatile("atom.acq_rel.cta.shared::cta.cas.b32 %0, [%1], %2, %3;"
+               : "=r"(old)
+               : "r"(a), "r"(cmp), "r"(val)
+               : "memory");
+#endif
+  return old;
+}
+
+__device__ __noinline__ void wgemu_regpool_init(uint32_t rp, uint32_t maxnreg,
+                                                uint32_t minnctapersm, uint32_t flags) {
+  using namespace wgemu::async;
+  (void)flags;
+  if (linear_tid() != 0u) return;
+  const uint32_t nt = blockDim.x * blockDim.y * blockDim.z;
+  const uint32_t nwg = (nt + 127u) / 128u;
+  uint32_t init_r = maxnreg;
+  if (init_r == 0u) {
+    const uint32_t ctas = minnctapersm > 0u ? minnctapersm : 1u;
+    const uint32_t per_thr = (65536u / ctas) / (nt > 0u ? nt : 1u);
+    init_r = per_thr & ~7u;
+    if (init_r > 256u) init_r = 256u;
+  }
+  shared_st(rp + WGEMU_RP_FREE, 4, 0u);
+  shared_st(rp + WGEMU_RP_BUDGET, 4, init_r * nt);
+  shared_st(rp + WGEMU_RP_INIT_R, 4, init_r);
+  shared_st(rp + WGEMU_RP_NWG, 4, nwg > 8u ? 8u : nwg);
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    shared_st(rp + WGEMU_RP_WG_REGS + 4u * i, 4, init_r);
+  }
+  shared_st(rp + WGEMU_RP_VIOL, 4, 0u);
+  __threadfence_block();
+  shared_st(rp + WGEMU_RP_MAGIC, 4, WGEMU_RP_MAGIC_VAL);
+}
+
+__device__ __noinline__ void wgemu_regpool_dec(uint32_t rp, uint32_t nreg, uint32_t flags) {
+  using namespace wgemu::async;
+  const uint32_t tid = linear_tid();
+  if ((tid & 127u) != 0u) return;
+  if ((uint32_t)shared_ld(rp + WGEMU_RP_MAGIC, 4) != WGEMU_RP_MAGIC_VAL) return;
+  const uint32_t wg = tid >> 7;
+  if (wg >= 8u) return;
+  const uint32_t cur = (uint32_t)shared_ld(rp + WGEMU_RP_WG_REGS + 4u * wg, 4);
+  if (nreg > cur) {
+    report("setmaxnreg-dec-above-current", nreg, cur, flags);
+    return;
+  }
+  const uint32_t delta = (cur - nreg) * 128u;
+  shared_st(rp + WGEMU_RP_WG_REGS + 4u * wg, 4, nreg);
+  sh_atom_add(rp + WGEMU_RP_FREE, delta);
+}
+
+__device__ __noinline__ void wgemu_regpool_inc(uint32_t rp, uint32_t nreg, uint32_t flags) {
+  using namespace wgemu::async;
+  const uint32_t tid = linear_tid();
+  if ((tid & 127u) != 0u) return;
+  if ((uint32_t)shared_ld(rp + WGEMU_RP_MAGIC, 4) != WGEMU_RP_MAGIC_VAL) return;
+  const uint32_t wg = tid >> 7;
+  if (wg >= 8u) return;
+  const uint32_t cur = (uint32_t)shared_ld(rp + WGEMU_RP_WG_REGS + 4u * wg, 4);
+  if (nreg <= cur) return;
+  const uint32_t need = (nreg - cur) * 128u;
+  const uint64_t t0 = globaltimer();
+  constexpr uint32_t kMaxSpins = 65536u;
+  constexpr uint64_t kMaxWaitNs = 50000000ull;  // 50 ms guard against real SM90 hang
+  for (uint32_t spin = 0u; spin < kMaxSpins; ++spin) {
+    uint32_t avail = (uint32_t)shared_ld(rp + WGEMU_RP_FREE, 4);
+    while (avail >= need) {
+      const uint32_t old = rp_atom_cas(rp + WGEMU_RP_FREE, avail, avail - need);
+      if (old == avail) {
+        shared_st(rp + WGEMU_RP_WG_REGS + 4u * wg, 4, nreg);
+        return;
+      }
+      avail = old;
+    }
+    if ((spin & 63u) == 63u && (globaltimer() - t0) > kMaxWaitNs) break;
+    nanosleep_ns(64);
+  }
+  if (rp_atom_cas(rp + WGEMU_RP_VIOL, 0u, 1u) == 0u) {
+    const uint32_t avail = (uint32_t)shared_ld(rp + WGEMU_RP_FREE, 4);
+    const uint32_t budget = (uint32_t)shared_ld(rp + WGEMU_RP_BUDGET, 4);
+    const uint32_t init_r = (uint32_t)shared_ld(rp + WGEMU_RP_INIT_R, 4);
+    printf(
+        "WGEMU-VIOLATION setmaxnreg-pool-exceeded need=%u pool=%u budget=%u init_r=%u wg=%u "
+        "target=%u cur=%u block=(%u,%u,%u)\n",
+        need, avail, budget, init_r, wg, nreg, cur, blockIdx.x, blockIdx.y, blockIdx.z);
+    if (flags & WGEMU_AF_TRAP) __trap();
+  }
+}
+
+// ---- Check-mode memory-model & wgmma-live tracker (proxy 3-state + fault2) ------------------
+WGEMU_DEV uint64_t chk_slot_get(uint32_t hdr) {
+  using namespace wgemu::async;
+  if ((uint32_t)shared_ld(hdr + 12u, 4) != WGEMU_CHK_MAGIC) return 0ull;
+  return shared_ld(hdr, 8);
+}
+
+WGEMU_DEV void chk_lock(uint64_t slot) {
+  for (;;) {
+    uint32_t old;
+    asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                 : "=r"(old)
+                 : "l"(slot + WGEMU_CHK_S_LOCK), "r"(0u), "r"(1u)
+                 : "memory");
+    if (old == 0u) return;
+    wgemu::async::nanosleep_ns(32);
+  }
+}
+
+WGEMU_DEV void chk_unlock(uint64_t slot) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(slot + WGEMU_CHK_S_LOCK), "r"(0u)
+               : "memory");
+}
+
+WGEMU_DEV uint64_t chk_proxy_ptr(uint64_t slot, uint32_t chunk) {
+  return slot + WGEMU_CHK_S_PROXY + 4ull * chunk;
+}
+
+WGEMU_DEV uint64_t chk_wg_live_ptr(uint64_t slot, uint32_t wg, uint32_t i) {
+  return slot + WGEMU_CHK_S_WG_LIVE + 16ull * (wg * WGEMU_CHK_WG_LIVE_CAP + i);
+}
+
+WGEMU_DEV uint64_t chk_snap_ptr(uint64_t slot, uint32_t i) {
+  return slot + WGEMU_CHK_S_SNAPS + 144ull * i;
+}
+
+WGEMU_DEV uint64_t chk_forbid_ptr(uint64_t slot, uint32_t tid) {
+  return slot + WGEMU_CHK_S_FORBID + 36ull * tid;
+}
+
+WGEMU_DEV uint32_t chk_ld_u16(uint64_t p) {
+  return (uint32_t)wgemu::async::gen_ld(p, 2);
+}
+
+WGEMU_DEV void chk_st_u16(uint64_t p, uint32_t v) {
+  wgemu::async::gen_st(p, 2, v & 0xFFFFu);
+}
+
+WGEMU_DEV bool chk_overlap(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1) {
+  return lo0 < hi1 && lo1 < hi0;
+}
+
+WGEMU_DEV void chk_clear_proxy(uint64_t slot, uint32_t lo, uint32_t hi) {
+  if (hi <= lo || lo >= WGEMU_DL_SMEM_BYTES) return;
+  if (hi > WGEMU_DL_SMEM_BYTES) hi = WGEMU_DL_SMEM_BYTES;
+  const uint32_t c0 = lo >> 4;
+  const uint32_t c1 = (hi + 15u) >> 4;
+  for (uint32_t c = c0; c < c1 && c < WGEMU_CHK_CHUNKS; ++c) {
+    wgemu::async::gen_st(chk_proxy_ptr(slot, c), 4, WGEMU_CHK_ST_VISIBLE);
+  }
+}
+
+WGEMU_DEV void chk_check_write_overlap(uint64_t slot, uint32_t lo, uint32_t hi, uint32_t flags) {
+  using namespace wgemu::async;
+  if (hi <= lo) return;
+  const uint32_t tid = linear_tid();
+  const uint32_t my_wg = tid >> 7;
+  // (a) Check this thread's inherited forbidden ranges from mbarrier.wait
+  if (tid < WGEMU_CHK_MAX_THREADS) {
+    const uint64_t fp = chk_forbid_ptr(slot, tid);
+    const uint32_t cnt = (uint32_t)gen_ld(fp, 4);
+    const uint32_t lim = cnt > WGEMU_CHK_FORBID_CAP ? WGEMU_CHK_FORBID_CAP : cnt;
+    for (uint32_t i = 0u; i < lim; ++i) {
+      const uint32_t flo = (uint32_t)gen_ld(fp + 4ull + 4ull * i, 4);
+      const uint32_t fhi = (uint32_t)gen_ld(fp + 4ull + 4ull * (WGEMU_CHK_FORBID_CAP + i), 4);
+      if (chk_overlap(lo, hi, flo, fhi)) {
+        report("wgmma-smem-released-before-wait", lo, flo, flags);
+        break;
+      }
+    }
+  }
+  // (b) Check other warpgroups' currently live (unwaited) wgmma SMEM ranges
+  for (uint32_t wg = 0u; wg < WGEMU_CHK_WG_MAX; ++wg) {
+    if (wg == my_wg) continue;
+    for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
+      const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
+      if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) continue;
+      const uint32_t rlo = (uint32_t)gen_ld(ep, 4);
+      const uint32_t rhi = (uint32_t)gen_ld(ep + 4ull, 4);
+      if (chk_overlap(lo, hi, rlo, rhi)) {
+        report("wgmma-smem-released-before-wait", lo, rlo, flags);
+        return;
+      }
+    }
+  }
+}
+
+WGEMU_DEV uint32_t chk_smem_addr_desc(uint64_t d, bool mn_major, int elem_bits, int mn, int k) {
+  const uint32_t start = static_cast<uint32_t>(d & 0x3FFFu) << 4;
+  const uint32_t lbo = static_cast<uint32_t>((d >> 16) & 0x3FFFu) << 4;
+  const uint32_t sbo = static_cast<uint32_t>((d >> 32) & 0x3FFFu) << 4;
+  const uint32_t base_off = static_cast<uint32_t>((d >> 49) & 0x7u);
+  const int code = static_cast<int>((d >> 62) & 0x3u);
+  const uint32_t W = code == 0 ? 0u : (code == 1 ? 128u : (code == 2 ? 64u : 32u));
+  const uint32_t eb = static_cast<uint32_t>(elem_bits >> 3);
+  uint32_t off;
+  if (!mn_major) {
+    const uint32_t r0 = static_cast<uint32_t>(mn) & 7u;
+    const uint32_t r1 = static_cast<uint32_t>(mn) >> 3;
+    const uint32_t kb = static_cast<uint32_t>(k) * eb;
+    if (W == 0u) {
+      off = r0 * 16u + r1 * sbo + (kb & 15u) + (kb >> 4) * lbo;
+    } else {
+      off = r0 * W + r1 * sbo + kb;
+    }
+  } else {
+    const uint32_t mb = static_cast<uint32_t>(mn) * eb;
+    const uint32_t k0 = static_cast<uint32_t>(k) & 7u;
+    const uint32_t k1 = static_cast<uint32_t>(k) >> 3;
+    if (W == 0u) {
+      off = (mb & 15u) + (mb >> 4) * sbo + k0 * 16u + k1 * lbo;
+    } else {
+      off = (mb % W) + (mb / W) * lbo + k0 * W + k1 * sbo;
+    }
+  }
+  uint32_t addr = start + off;
+  if (W != 0u) {
+    const int B = W == 32u ? 1 : (W == 64u ? 2 : 3);
+    const uint32_t mask = (1u << B) - 1u;
+    const uint32_t phase = ((addr >> 7) - base_off) & mask;
+    addr ^= (phase << 4);
+  }
+  return addr;
+}
+
+WGEMU_DEV void chk_desc_span(uint64_t desc, bool mn_major, int elem_bits, int mn_cnt, int k_cnt,
+                             uint32_t& out_lo, uint32_t& out_hi) {
+  const int mn_samples[4] = {0, mn_cnt > 8 ? 7 : (mn_cnt - 1), mn_cnt > 8 ? 8 : 0, mn_cnt - 1};
+  const int k_samples[4] = {0, k_cnt > 8 ? 7 : (k_cnt - 1), k_cnt > 8 ? 8 : 0, k_cnt - 1};
+  uint32_t lo = 0xFFFFFFFFu;
+  uint32_t hi = 0u;
+  for (int mi = 0; mi < 4; ++mi) {
+    const int mn = mn_samples[mi];
+    if (mn < 0 || mn >= mn_cnt) continue;
+    for (int ki = 0; ki < 4; ++ki) {
+      const int k = k_samples[ki];
+      if (k < 0 || k >= k_cnt) continue;
+      const uint32_t a = chk_smem_addr_desc(desc, mn_major, elem_bits, mn, k);
+      if (a < lo) lo = a;
+      if (a > hi) hi = a;
+    }
+  }
+  if (lo > hi) {
+    out_lo = 0u;
+    out_hi = 0u;
+    return;
+  }
+  // Align to 128 B swizzle-block boundaries so all swizzled 16 B lines are enclosed.
+  out_lo = lo & ~127u;
+  out_hi = (hi + 128u) & ~127u;
+  if (out_hi > WGEMU_DL_SMEM_BYTES) out_hi = WGEMU_DL_SMEM_BYTES;
+}
+
+WGEMU_DEV void chk_async_read_range(uint64_t slot, uint32_t lo, uint32_t hi, uint32_t flags) {
+  using namespace wgemu::async;
+  if (hi <= lo || lo >= WGEMU_DL_SMEM_BYTES) return;
+  if (hi > WGEMU_DL_SMEM_BYTES) hi = WGEMU_DL_SMEM_BYTES;
+  const uint32_t my_tag = linear_tid() + 1u;
+  const uint32_t c0 = lo >> 4;
+  const uint32_t c1 = (hi + 15u) >> 4;
+  for (uint32_t c = c0; c < c1 && c < WGEMU_CHK_CHUNKS; ++c) {
+    const uint32_t st = (uint32_t)gen_ld(chk_proxy_ptr(slot, c), 4);
+    if (st == WGEMU_CHK_ST_VISIBLE) continue;
+    if (st & WGEMU_CHK_ST_DIRTY) {
+      if ((atomicOr(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_VIOL), 1u) & 1u) == 0u) {
+        report("proxy-fence-missing", c << 4, st, flags);
+      }
+      return;
+    }
+    if ((st & WGEMU_CHK_ST_FENCED) && ((st & 0xFFFFu) != my_tag)) {
+      if ((atomicOr(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_VIOL), 2u) & 2u) == 0u) {
+        report("proxy-fence-after-sync", c << 4, st, flags);
+      }
+      return;
+    }
+  }
+}
+
+__device__ __noinline__ void wgemu_chk_init(uint32_t hdr, uint64_t pool, uint32_t nslots,
+                                            uint32_t flags) {
+  using namespace wgemu::async;
+  const uint32_t tid = linear_tid();
+  const uint32_t nthr = blockDim.x * blockDim.y * blockDim.z;
+  if (tid == 0u) {
+    if (nslots == 0u) nslots = 1u;
+    const uint32_t start =
+        (blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z)) % nslots;
+    const uint64_t t0 = globaltimer();
+    uint64_t slot = 0ull;
+    for (uint32_t k = 0u;; ++k) {
+      const uint64_t cand = pool + (uint64_t)WGEMU_CHK_SLOT_BYTES * ((start + k) % nslots);
+      if (atomicCAS(reinterpret_cast<unsigned int*>(cand), 0u, 1u) == 0u) {
+        __threadfence();
+        slot = cand;
+        break;
+      }
+      if ((k + 1u) % nslots == 0u) {
+        if (globaltimer() - t0 > 30000000000ull) {
+          report("chk-no-slot", nslots, 0u, flags);
+          break;
+        }
+        nanosleep_ns(1000);
+      }
+    }
+    shared_st(hdr, 8, slot);
+    shared_st(hdr + 8u, 4, nthr);
+    shared_st(hdr + 12u, 4, WGEMU_CHK_MAGIC);
+    if (slot != 0ull) {
+      gen_st(slot + WGEMU_CHK_S_LOCK, 4, 0u);
+      gen_st(slot + WGEMU_CHK_S_SNAP_CUR, 4, 0u);
+      gen_st(slot + WGEMU_CHK_S_VIOL, 4, 0u);
+      for (uint32_t wg = 0u; wg < WGEMU_CHK_WG_MAX; ++wg) {
+        gen_st(slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg, 4, 0u);
+      }
+    }
+  }
+  __syncthreads();
+  const uint64_t slot = shared_ld(hdr, 8);
+  if (slot == 0ull) return;
+  for (uint32_t c = tid; c < WGEMU_CHK_CHUNKS; c += nthr) {
+    gen_st(chk_proxy_ptr(slot, c), 4, WGEMU_CHK_ST_VISIBLE);
+  }
+  for (uint32_t t = tid; t < WGEMU_CHK_MAX_THREADS; t += nthr) {
+    chk_st_u16(slot + WGEMU_CHK_S_DMIN + 2ull * t, 0xFFFFu);
+    chk_st_u16(slot + WGEMU_CHK_S_DMAX + 2ull * t, 0u);
+    chk_st_u16(slot + WGEMU_CHK_S_FMIN + 2ull * t, 0xFFFFu);
+    chk_st_u16(slot + WGEMU_CHK_S_FMAX + 2ull * t, 0u);
+    gen_st(chk_forbid_ptr(slot, t), 4, 0u);
+  }
+  for (uint32_t i = tid; i < WGEMU_CHK_WG_MAX * WGEMU_CHK_WG_LIVE_CAP; i += nthr) {
+    gen_st(slot + WGEMU_CHK_S_WG_LIVE + 16ull * i + 12ull, 4, 0u);
+  }
+  for (uint32_t i = tid; i < WGEMU_CHK_MBAR_SNAP_CAP; i += nthr) {
+    gen_st(chk_snap_ptr(slot, i) + 8ull, 4, 0u);
+  }
+  __syncthreads();
+}
+
+__device__ __noinline__ void wgemu_chk_exit(uint32_t hdr) {
+  using namespace wgemu::async;
+  if ((uint32_t)shared_ld(hdr + 12u, 4) != WGEMU_CHK_MAGIC) return;
+  if (sh_atom_add(hdr + 8u, 0xFFFFFFFFu) != 1u) return;
+  const uint64_t slot = shared_ld(hdr, 8);
+  shared_st(hdr, 8, 0ull);
+  shared_st(hdr + 12u, 4, 0u);
+  if (slot == 0ull) return;
+  __threadfence();
+  atomicExch(reinterpret_cast<unsigned int*>(slot), 0u);
+}
+
+__device__ __noinline__ void wgemu_chk_generic_write(uint32_t hdr, uint32_t smem_off,
+                                                     uint32_t width, uint32_t flags) {
+  using namespace wgemu::async;
+  (void)flags;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull || width == 0u || smem_off >= WGEMU_DL_SMEM_BYTES) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  uint32_t hi = smem_off + width;
+  if (hi > WGEMU_DL_SMEM_BYTES) hi = WGEMU_DL_SMEM_BYTES;
+  const uint32_t c0 = smem_off >> 4;
+  const uint32_t c1 = (hi + 15u) >> 4;
+  const uint32_t tag = (tid + 1u) | WGEMU_CHK_ST_DIRTY;
+  for (uint32_t c = c0; c < c1 && c < WGEMU_CHK_CHUNKS; ++c) {
+    gen_st(chk_proxy_ptr(slot, c), 4, tag);
+  }
+  const uint32_t cur_min = chk_ld_u16(slot + WGEMU_CHK_S_DMIN + 2ull * tid);
+  const uint32_t cur_max = chk_ld_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid);
+  if (c0 < cur_min) chk_st_u16(slot + WGEMU_CHK_S_DMIN + 2ull * tid, c0);
+  if (c1 > cur_max) chk_st_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid, c1);
+}
+
+__device__ __noinline__ void wgemu_chk_proxy_fence(uint32_t hdr) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  const uint32_t dmin = chk_ld_u16(slot + WGEMU_CHK_S_DMIN + 2ull * tid);
+  const uint32_t dmax = chk_ld_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid);
+  if (dmin >= dmax) return;
+  const uint32_t dirty_tag = (tid + 1u) | WGEMU_CHK_ST_DIRTY;
+  const uint32_t fenced_tag = (tid + 1u) | WGEMU_CHK_ST_FENCED;
+  for (uint32_t c = dmin; c < dmax && c < WGEMU_CHK_CHUNKS; ++c) {
+    const uint64_t p = chk_proxy_ptr(slot, c);
+    if ((uint32_t)gen_ld(p, 4) == dirty_tag) {
+      gen_st(p, 4, fenced_tag);
+    }
+  }
+  const uint32_t fmin = chk_ld_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid);
+  const uint32_t fmax = chk_ld_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid);
+  if (dmin < fmin) chk_st_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid, dmin);
+  if (dmax > fmax) chk_st_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid, dmax);
+  chk_st_u16(slot + WGEMU_CHK_S_DMIN + 2ull * tid, 0xFFFFu);
+  chk_st_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid, 0u);
+}
+
+__device__ __noinline__ void wgemu_chk_sync_release(uint32_t hdr) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  const uint32_t fmin = chk_ld_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid);
+  const uint32_t fmax = chk_ld_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid);
+  if (fmin >= fmax) return;
+  const uint32_t fenced_tag = (tid + 1u) | WGEMU_CHK_ST_FENCED;
+  for (uint32_t c = fmin; c < fmax && c < WGEMU_CHK_CHUNKS; ++c) {
+    const uint64_t p = chk_proxy_ptr(slot, c);
+    if ((uint32_t)gen_ld(p, 4) == fenced_tag) {
+      gen_st(p, 4, WGEMU_CHK_ST_VISIBLE);
+    }
+  }
+  chk_st_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid, 0xFFFFu);
+  chk_st_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid, 0u);
+}
+
+__device__ __noinline__ void wgemu_chk_async_read(uint32_t hdr, uint32_t smem_off,
+                                                  uint32_t width, uint32_t flags) {
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull || width == 0u) return;
+  chk_async_read_range(slot, smem_off, smem_off + width, flags);
+}
+
+__device__ __noinline__ void wgemu_chk_bulk_write(uint32_t hdr, uint32_t dst, uint32_t size,
+                                                  uint32_t flags) {
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull || size == 0u) return;
+  chk_check_write_overlap(slot, dst, dst + size, flags);
+  chk_clear_proxy(slot, dst, dst + size);
+}
+
+__device__ __noinline__ void wgemu_chk_tma_write(uint32_t hdr, uint32_t dst, uint64_t tmap,
+                                                 uint32_t flags) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  Tmap t;
+  tmap_read(tmap, t);
+  const uint32_t bytes = tensor_box_bytes(t);
+  uint32_t lo = dst, n = bytes;
+  tensor_src_range(dst, bytes, t.swizzle, lo, n);
+  chk_check_write_overlap(slot, lo, lo + n, flags);
+  chk_clear_proxy(slot, lo, lo + n);
+}
+
+__device__ __noinline__ void wgemu_chk_tma_read(uint32_t hdr, uint32_t src, uint64_t tmap,
+                                                uint32_t flags) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  Tmap t;
+  tmap_read(tmap, t);
+  const uint32_t bytes = tensor_box_bytes(t);
+  uint32_t lo = src, n = bytes;
+  tensor_src_range(src, bytes, t.swizzle, lo, n);
+  chk_async_read_range(slot, lo, lo + n, flags);
+}
+
+__device__ __noinline__ void wgemu_chk_wgmma_issue(uint32_t hdr, uint64_t adesc, uint64_t bdesc,
+                                                   uint32_t variant, uint32_t flags) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const int n = int((variant & 0x3Fu) + 1u) * 8;
+  const int at_code = int((variant >> 6) & 0xFu);
+  const int bt_code = int((variant >> 10) & 0xFu);
+  const bool rs = (variant & (1u << 18)) != 0u;
+  const bool sparse = (variant & (1u << 19)) != 0u;
+  const bool trans_a = (variant & (1u << 22)) != 0u;
+  const bool trans_b = (variant & (1u << 23)) != 0u;
+  auto code_bits = [](int c) -> int {
+    if (c == 0 || c == 1) return 16;  // f16, bf16
+    if (c == 2) return 32;            // tf32
+    if (c == 7) return 32;            // b1 word
+    return 8;                         // fp8 / int8
+  };
+  auto code_k = [](int c, bool sp) -> int {
+    if (c == 0 || c == 1) return sp ? 32 : 16;
+    if (c == 2) return sp ? 16 : 8;
+    if (c == 7) return 8;             // 256 bits / 32-bit words
+    return sp ? 64 : 32;
+  };
+  const int k_full = code_k(at_code, sparse);
+  const int ka = sparse && at_code != 7 ? (k_full / 2) : k_full;
+  uint32_t a_lo = 0u, a_hi = 0u, b_lo = 0u, b_hi = 0u;
+  if (!rs) {
+    chk_desc_span(adesc, trans_a, code_bits(at_code), 64, ka, a_lo, a_hi);
+    chk_async_read_range(slot, a_lo, a_hi, flags);
+  }
+  chk_desc_span(bdesc, trans_b, code_bits(bt_code), n, k_full, b_lo, b_hi);
+  chk_async_read_range(slot, b_lo, b_hi, flags);
+  const uint32_t tid = linear_tid();
+  if ((tid & 127u) != 0u) return;
+  const uint32_t wg = tid >> 7;
+  if (wg >= WGEMU_CHK_WG_MAX) return;
+  chk_lock(slot);
+  const uint32_t seq = (uint32_t)gen_ld(slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg, 4);
+  auto push_live = [&](uint32_t lo, uint32_t hi) {
+    if (hi <= lo) return;
+    for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
+      const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
+      if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) {
+        gen_st(ep, 4, lo);
+        gen_st(ep + 4ull, 4, hi);
+        gen_st(ep + 8ull, 4, seq);
+        gen_st(ep + 12ull, 4, 1u);
+        return;
+      }
+    }
+  };
+  if (!rs) push_live(a_lo, a_hi);
+  push_live(b_lo, b_hi);
+  chk_unlock(slot);
+}
+
+__device__ __noinline__ void wgemu_chk_wgmma_commit(uint32_t hdr) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if ((tid & 127u) != 0u) return;
+  const uint32_t wg = tid >> 7;
+  if (wg >= WGEMU_CHK_WG_MAX) return;
+  const uint64_t gp = slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg;
+  gen_st(gp, 4, (uint32_t)gen_ld(gp, 4) + 1u);
+}
+
+__device__ __noinline__ void wgemu_chk_wgmma_wait(uint32_t hdr, uint32_t n) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if ((tid & 127u) != 0u) return;
+  const uint32_t wg = tid >> 7;
+  if (wg >= WGEMU_CHK_WG_MAX) return;
+  chk_lock(slot);
+  const uint32_t cur = (uint32_t)gen_ld(slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg, 4);
+  for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
+    const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
+    if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) continue;
+    const uint32_t seq = (uint32_t)gen_ld(ep + 8ull, 4);
+    if ((uint64_t)seq + (uint64_t)n < (uint64_t)cur) {
+      gen_st(ep + 12ull, 4, 0u);
+    }
+  }
+  chk_unlock(slot);
+}
+
+__device__ __noinline__ void wgemu_chk_mbar_arrive(uint32_t hdr, uint32_t bar, uint32_t state_ret,
+                                                   uint32_t flags) {
+  using namespace wgemu::async;
+  (void)flags;
+  wgemu_chk_sync_release(hdr);
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  const uint32_t wg = tid >> 7;
+  if (wg >= WGEMU_CHK_WG_MAX) return;
+  const uint32_t parity = (state_ret >> 31) & 1u;
+  chk_lock(slot);
+  uint32_t los[WGEMU_CHK_SNAP_RANGE_CAP];
+  uint32_t his[WGEMU_CHK_SNAP_RANGE_CAP];
+  uint32_t cnt = 0u;
+  for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP && cnt < WGEMU_CHK_SNAP_RANGE_CAP; ++i) {
+    const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
+    if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) continue;
+    los[cnt] = (uint32_t)gen_ld(ep, 4);
+    his[cnt] = (uint32_t)gen_ld(ep + 4ull, 4);
+    ++cnt;
+  }
+  uint32_t si = WGEMU_CHK_MBAR_SNAP_CAP;
+  for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP; ++i) {
+    const uint64_t sp = chk_snap_ptr(slot, i);
+    if ((uint32_t)gen_ld(sp + 8ull, 4) > 0u &&
+        (uint32_t)gen_ld(sp, 4) == bar &&
+        (uint32_t)gen_ld(sp + 4ull, 4) == parity &&
+        (uint32_t)gen_ld(sp + 12ull, 4) == wg) {
+      si = i;
+      break;
+    }
+  }
+  if (cnt == 0u) {
+    if (si < WGEMU_CHK_MBAR_SNAP_CAP) {
+      gen_st(chk_snap_ptr(slot, si) + 8ull, 4, 0u);
+    }
+  } else {
+    if (si == WGEMU_CHK_MBAR_SNAP_CAP) {
+      const uint32_t cur = (uint32_t)gen_ld(slot + WGEMU_CHK_S_SNAP_CUR, 4);
+      si = cur % WGEMU_CHK_MBAR_SNAP_CAP;
+      gen_st(slot + WGEMU_CHK_S_SNAP_CUR, 4, cur + 1u);
+    }
+    const uint64_t sp = chk_snap_ptr(slot, si);
+    gen_st(sp, 4, bar);
+    gen_st(sp + 4ull, 4, parity);
+    gen_st(sp + 8ull, 4, cnt);
+    gen_st(sp + 12ull, 4, wg);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+      gen_st(sp + 16ull + 4ull * i, 4, los[i]);
+      gen_st(sp + 16ull + 4ull * (WGEMU_CHK_SNAP_RANGE_CAP + i), 4, his[i]);
+    }
+  }
+  chk_unlock(slot);
+}
+
+__device__ __noinline__ void wgemu_chk_mbar_wait(uint32_t hdr, uint32_t bar, uint32_t parity,
+                                                 uint32_t ok, uint32_t flags) {
+  using namespace wgemu::async;
+  (void)flags;
+  if (!ok) return;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  const uint32_t par = parity & 1u;
+  chk_lock(slot);
+  uint32_t cnt = 0u;
+  uint32_t los[WGEMU_CHK_FORBID_CAP];
+  uint32_t his[WGEMU_CHK_FORBID_CAP];
+  for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP && cnt < WGEMU_CHK_FORBID_CAP; ++i) {
+    const uint64_t sp = chk_snap_ptr(slot, i);
+    const uint32_t sc = (uint32_t)gen_ld(sp + 8ull, 4);
+    if (sc == 0u) continue;
+    if ((uint32_t)gen_ld(sp, 4) != bar || (uint32_t)gen_ld(sp + 4ull, 4) != par) continue;
+    for (uint32_t k = 0u; k < sc && cnt < WGEMU_CHK_FORBID_CAP; ++k) {
+      los[cnt] = (uint32_t)gen_ld(sp + 16ull + 4ull * k, 4);
+      his[cnt] = (uint32_t)gen_ld(sp + 16ull + 4ull * (WGEMU_CHK_SNAP_RANGE_CAP + k), 4);
+      ++cnt;
+    }
+  }
+  chk_unlock(slot);
+  const uint64_t fp = chk_forbid_ptr(slot, tid);
+  gen_st(fp, 4, cnt);
+  for (uint32_t k = 0u; k < cnt; ++k) {
+    gen_st(fp + 4ull + 4ull * k, 4, los[k]);
+    gen_st(fp + 4ull + 4ull * (WGEMU_CHK_FORBID_CAP + k), 4, his[k]);
+  }
+}
 
 }  // extern "C"

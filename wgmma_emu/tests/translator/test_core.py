@@ -204,15 +204,18 @@ def test_ctx_to_shared_u32():
     ctx = make_ctx()
     lines, r = ctx.to_shared_u32("[%rd1+16]", "shared::cta")
     assert lines == [
-        "cvt.u32.u64 \t%wgemu_b32_0, %rd1;",
+        "isspacep.shared \t%wgemu_pred_0, %rd1;",
+        "@%wgemu_pred_0 cvta.to.shared.u64 \t%wgemu_b64_0, %rd1;",
+        "@!%wgemu_pred_0 mov.b64 \t%wgemu_b64_0, %rd1;",
+        "cvt.u32.u64 \t%wgemu_b32_0, %wgemu_b64_0;",
         "add.s32 \t%wgemu_b32_1, %wgemu_b32_0, 16;",
     ]
     assert r == "%wgemu_b32_1"
     assert ctx.to_shared_u32("[%r1]", "shared") == ([], "%r1")
     lines, r = ctx.to_shared_u32("[%rd2]", None)
     assert lines == [
-        "cvta.to.shared.u64 \t%wgemu_b64_0, %rd2;",
-        "cvt.u32.u64 \t%wgemu_b32_2, %wgemu_b64_0;",
+        "cvta.to.shared.u64 \t%wgemu_b64_1, %rd2;",
+        "cvt.u32.u64 \t%wgemu_b32_2, %wgemu_b64_1;",
     ]
     assert r == "%wgemu_b32_2"
     lines, r = ctx.to_shared_u32("[bar+8]", "shared::cluster")

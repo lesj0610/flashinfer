@@ -363,7 +363,16 @@ def _redispatch(stmt: Stmt, opcode: str, operands: list[str], ctx: Ctx) -> list[
 _FN: dict = {"entry": False, "entry_drop": False, "exit_drop": False}
 
 _CBAR_RE = re.compile(r"(?<![\w.$])barrier\.cluster\b")
+_SETMAXNREG_RE = re.compile(r"(?<![\w.$])setmaxnreg\b")
+_MAXNREG_DIR_RE = re.compile(r"\.maxnreg\s+(\d+)")
+_MINNCTAPERSM_DIR_RE = re.compile(r"\.minnctapersm\s+(\d+)")
 _BUILTIN_CALLEES = frozenset({"vprintf", "__assertfail", "malloc", "free"})
+REGPOOL_BYTES = 64
+LIB_REGPOOL_INIT = "wgemu_regpool_init"
+LIB_REGPOOL_DEC = "wgemu_regpool_dec"
+LIB_REGPOOL_INC = "wgemu_regpool_inc"
+_AF_CHECK = 0x80000000
+_AF_TRAP = 0x40000000
 
 
 def _call_target(stmt: Stmt) -> str:
@@ -449,6 +458,47 @@ def scan(func: Func, ctx: Ctx) -> None:
     st["entry_drop"] = entry_drop
     st["exit_drop"] = exit_drop
     _FN.update(entry=func.is_entry, entry_drop=entry_drop, exit_drop=exit_drop)
+    # setmaxnreg register-pool tracking (check mode only)
+    has_smr = any(s.opcode.startswith("setmaxnreg.") for s in stmts)
+    if text is not None:
+        if "need_regpool" not in ms:
+            ms["need_regpool"] = bool(_SETMAXNREG_RE.search(text))
+        need_rp = bool(ms["need_regpool"])
+    else:
+        ms["seen_smr"] = ms.get("seen_smr", False) or has_smr
+        need_rp = bool(ms["seen_smr"])
+    maxnreg = 0
+    minnctapersm = 0
+    for d in getattr(func, "directives", ()):
+        m_r = _MAXNREG_DIR_RE.search(d)
+        if m_r:
+            maxnreg = int(m_r.group(1))
+        m_c = _MINNCTAPERSM_DIR_RE.search(d)
+        if m_c:
+            minnctapersm = int(m_c.group(1))
+    st["maxnreg"] = maxnreg
+    st["minnctapersm"] = minnctapersm
+    st["has_setmaxnreg"] = has_smr
+    st["need_regpool"] = ctx.mode == "check" and need_rp
+
+
+def _regpool(ctx: Ctx) -> dict:
+    st = ctx.func_state()
+    rp = st.get("regpool")
+    if rp is None:
+        rp = {
+            "sym": ctx.shared_var("regpool", REGPOOL_BYTES, 8),
+            "base": ctx.new_reg("b32"),
+        }
+        st["regpool"] = rp
+    return rp
+
+
+def _af_flags(ctx: Ctx) -> str:
+    f = _AF_CHECK if ctx.mode == "check" else 0
+    if ctx.trap:
+        f |= _AF_TRAP
+    return f"0x{f:08X}"
 
 
 def _cbar(ctx: Ctx) -> dict:
@@ -468,7 +518,25 @@ def function_prologue(ctx: Ctx) -> list[str]:
     st = ctx.func_state()
     if st.get("entry_drop"):
         _cbar(ctx)
+    if st.get("need_regpool") and st.get("entry"):
+        _regpool(ctx)
     lines = list(st.get("pro", []))
+    rp = st.get("regpool")
+    if rp is not None:
+        lines.append(f"mov.u32 \t{rp['base']}, {rp['sym']};")
+        if st.get("entry"):
+            lines.extend(
+                ctx.call(
+                    LIB_REGPOOL_INIT,
+                    [
+                        ("b32", rp["base"]),
+                        ("b32", str(st.get("maxnreg", 0))),
+                        ("b32", str(st.get("minnctapersm", 0))),
+                        ("b32", _af_flags(ctx)),
+                    ],
+                )
+            )
+            lines.append("bar.sync \t0;")
     cb = st.get("cbar")
     if cb is None:
         return lines
@@ -717,10 +785,52 @@ def _explicit_cluster(ctx: Ctx) -> bool:
     return True
 
 
+def _norm_shared64_operand(op: str, stmt: Stmt, ctx: Ctx) -> tuple[list[str], str] | None:
+    """In non-E4 mode, normalize 64-bit register addresses on .shared ld/st/atom/red so generic
+    pointers passed inside inline asm do not fault on SM80 (Xid 13). 32-bit addresses are untouched."""
+    if getattr(ctx._m, "e4", False):
+        return None
+    s = op.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return None
+    toks = stmt.opcode.split(".")
+    head = toks[0]
+    if head not in ("ld", "st", "atom", "red"):
+        return None
+    if not any(t in ("shared", "shared::cta", "shared::cluster") for t in toks[1:]):
+        return None
+    if any(t in ("async", "bulk") for t in toks[1:]):
+        return None
+    try:
+        base, off = parse_address(s)
+    except TranslateError:
+        return None
+    if not base.startswith("%"):
+        return None
+    if ctx.reg_bits(base) != 64:
+        return None
+    p = ctx.new_reg("pred")
+    t = ctx.new_reg("b64")
+    r = ctx.new_reg("b32")
+    lines = [
+        f"isspacep.shared \t{p}, {base};",
+        f"@{p} cvta.to.shared.u64 \t{t}, {base};",
+        f"@!{p} mov.b64 \t{t}, {base};",
+        f"cvt.u32.u64 \t{r}, {t};",
+    ]
+    if stmt.guard:
+        g = stmt.guard
+        neg = "@" + g[2:] if g.startswith("@!") else "@!" + g[1:]
+        lab = ctx.new_label("sh64_skip")
+        lines = [f"{neg} bra \t{lab};", *lines, f"{lab}:"]
+    new_addr = f"[{r}+{off}]" if off > 0 else (f"[{r}-{-off}]" if off < 0 else f"[{r}]")
+    return lines, new_addr
+
+
 def rewrite_operand(op: str, stmt: Stmt, ctx: Ctx) -> tuple[list[str], str] | None:
     m = _SREG_RE.match(op.strip())
     if not m:
-        return None
+        return _norm_shared64_operand(op, stmt, ctx)
     name, comp = m.group(1), m.group(2)
     vec = name in _SREG_VEC
     if vec and comp is None:
@@ -1972,16 +2082,35 @@ def _rw_elect(stmt: Stmt, toks: list[str], ctx: Ctx) -> list[str]:
     return lines
 
 
-@_rule(lambda s, t: t[0] in ("setmaxnreg", "griddepcontrol"))
+@_rule(lambda s, t: t[0] == "griddepcontrol")
 def _rw_noop(stmt: Stmt, toks: list[str], ctx: Ctx) -> list[str]:
-    if toks[0] == "griddepcontrol" and toks[1:] not in (
-        ["launch_dependents"],
-        ["wait"],
-    ):
-        ctx.error(f"unsupported {stmt.opcode}")
-    if toks[0] == "setmaxnreg" and (len(toks) < 2 or toks[1] not in ("inc", "dec")):
+    if toks[1:] not in (["launch_dependents"], ["wait"]):
         ctx.error(f"unsupported {stmt.opcode}")
     return []
+
+
+@_rule(lambda s, t: t[0] == "setmaxnreg")
+def _rw_setmaxnreg(stmt: Stmt, toks: list[str], ctx: Ctx) -> list[str]:
+    if toks not in (
+        ["setmaxnreg", "inc", "sync", "aligned", "u32"],
+        ["setmaxnreg", "dec", "sync", "aligned", "u32"],
+    ):
+        ctx.error(f"unsupported {stmt.opcode} (expected setmaxnreg.{{inc,dec}}.sync.aligned.u32)")
+    if len(stmt.operands) != 1:
+        ctx.error(f"{stmt.opcode}: expected 1 immediate operand, got {len(stmt.operands)}")
+    nreg = parse_int(stmt.operands[0])
+    if nreg < 24 or nreg > 256 or (nreg % 8) != 0:
+        ctx.error(
+            f"{stmt.opcode}: register count {nreg} out of range (must be multiple of 8 in [24, 256])"
+        )
+    if ctx.mode != "check":
+        return []
+    rp = _regpool(ctx)
+    fn = LIB_REGPOOL_INC if toks[1] == "inc" else LIB_REGPOOL_DEC
+    return ctx.call(
+        fn,
+        [("b32", rp["base"]), ("b32", str(nreg)), ("b32", _af_flags(ctx))],
+    )
 
 
 # ---------------------------------------------------------------------------------------------

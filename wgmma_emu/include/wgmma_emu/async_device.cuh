@@ -65,6 +65,8 @@
 //     void     wgemu_dl_cp_mbar_arrive(u32 hdr, u32 bar, u32 flags)   flags: _NOINC
 //   E2 counters (translator --count, nvcc_emu WGEMU_COUNT=1; `cnt` is the generic address of the
 //   module counter block __wgemu_global_count_v1, see "E2 counters" below)
+//     void     wgemu_count_add(u64 cnt, u32 off, u32 v)           sums over active lanes
+//     void     wgemu_count_wg_add(u64 cnt, u32 off)               counts once per warpgroup
 //     void     wgemu_count_wgmma(u64 cnt, u32 code)               counts once per warpgroup
 //     u32      wgemu_tma_bytes(u64 tmap, u32 flags)               box bytes of one tensor copy
 //
@@ -174,7 +176,7 @@
 //          u32 lo, u32 span (bytes, whole 4-byte words), u32 bar, u32 info, u32 group, 3 x pad
 //          info: WGEMU_DL_LIVE, _BOUND, _PARITY, _CP, owner thread at WGEMU_DL_OWNER_SHIFT
 //   WGEMU_DL_SLOT_RECORDS + nrec * WGEMU_DL_REC_BYTES   shadow, indexed by shared address
-#define WGEMU_DL_SMEM_BYTES 233472u  // 228 KB of shared-window addresses
+#define WGEMU_DL_SMEM_BYTES 262144u  // 256 KB of shared-window addresses (matches E4 window max)
 #define WGEMU_DL_MAX_THREADS 1024u
 #define WGEMU_DL_HDR_BYTES 32u
 #define WGEMU_DL_MAGIC 0x31454757u  // "WGE1"
@@ -182,7 +184,7 @@
 #define WGEMU_DL_SLOT_TGROUP 64u
 #define WGEMU_DL_SLOT_TCOUNT (WGEMU_DL_SLOT_TGROUP + 4u * WGEMU_DL_MAX_THREADS)
 #define WGEMU_DL_SLOT_OWNER (WGEMU_DL_SLOT_TCOUNT + 4u * WGEMU_DL_MAX_THREADS)
-#define WGEMU_DL_SLOT_RECORDS 125184u  // WGEMU_DL_SLOT_OWNER + SMEM_BYTES / 2, rounded to 256
+#define WGEMU_DL_SLOT_RECORDS 139520u  // WGEMU_DL_SLOT_OWNER + SMEM_BYTES / 2, rounded to 256
 #define WGEMU_DL_REC_BYTES 32u
 #define WGEMU_DL_SLOT_BYTES(nrec) \
   (WGEMU_DL_SLOT_RECORDS + WGEMU_DL_REC_BYTES * (nrec) + WGEMU_DL_SMEM_BYTES)
@@ -199,15 +201,63 @@
 // entries {u32 code, u32 pad, u64 count} of an open-addressing table keyed by the wgmma code
 // (bit 0 valid, 1 sparse, 2-10 N, 11-19 K, 20-23 D type, 24-27 A type, 28-31 B type; type
 // numbers in instrument.WGMMA_TYPES).
-#define WGEMU_CNT_BYTES 1088u
+#define WGEMU_CNT_BYTES 1152u
 #define WGEMU_CNT_BULK 0u
 #define WGEMU_CNT_TMA 8u
 #define WGEMU_CNT_CPASYNC 16u
 #define WGEMU_CNT_LDG 24u
 #define WGEMU_CNT_MBAR_WAITS 32u
 #define WGEMU_CNT_WGMMA_OVERFLOW 40u
-#define WGEMU_CNT_WGMMA_TABLE 64u
+#define WGEMU_CNT_STG 48u
+#define WGEMU_CNT_LDS 56u
+#define WGEMU_CNT_STS 64u
+#define WGEMU_CNT_BAR_THREADS 72u
+#define WGEMU_CNT_MBAR_SPINS 80u
+#define WGEMU_CNT_WGMMA_WAITS 88u
+#define WGEMU_CNT_WGMMA_TABLE 128u
 #define WGEMU_CNT_WGMMA_SLOTS 64u
+
+// ---- SM90 regpool check (rules_misc.py, check mode only) ------------------------------------
+#define WGEMU_RP_BYTES 64u
+#define WGEMU_RP_FREE 0u
+#define WGEMU_RP_BUDGET 4u
+#define WGEMU_RP_INIT_R 8u
+#define WGEMU_RP_NWG 12u
+#define WGEMU_RP_WG_REGS 16u
+#define WGEMU_RP_VIOL 48u
+#define WGEMU_RP_MAGIC 52u
+#define WGEMU_RP_MAGIC_VAL 0x52454750u  // "REGP"
+
+// ---- Check-mode memory-model & wgmma-live tracker (proxy 3-state + fault2) ------------------
+#define WGEMU_CHK_HDR_BYTES 16u
+#define WGEMU_CHK_MAGIC 0x43484B31u  // "CHK1"
+#define WGEMU_CHK_SLOTS_DEFAULT 64u
+#define WGEMU_CHK_MAX_THREADS 1024u
+#define WGEMU_CHK_CHUNKS 16384u  // 256 KiB / 16 B
+#define WGEMU_CHK_WG_MAX 8u
+#define WGEMU_CHK_WG_LIVE_CAP 32u
+#define WGEMU_CHK_MBAR_SNAP_CAP 32u
+#define WGEMU_CHK_SNAP_RANGE_CAP 16u
+#define WGEMU_CHK_FORBID_CAP 8u
+// Proxy state encoding (per 16 B SMEM chunk)
+#define WGEMU_CHK_ST_VISIBLE 0u
+#define WGEMU_CHK_ST_DIRTY 0x10000u
+#define WGEMU_CHK_ST_FENCED 0x20000u
+// Slot byte offsets (global pool)
+#define WGEMU_CHK_S_CLAIMED 0u
+#define WGEMU_CHK_S_LOCK 4u
+#define WGEMU_CHK_S_SNAP_CUR 8u
+#define WGEMU_CHK_S_VIOL 12u         // CTA-wide dedup bitmask (bit0 missing, bit1 after-sync)
+#define WGEMU_CHK_S_WG_GROUP 16u     // 8 * 4 = 32 B -> 48
+#define WGEMU_CHK_S_PROXY 64u        // 16384 * 4 = 65536 B -> 65600
+#define WGEMU_CHK_S_DMIN 65600u      // 1024 * 2 = 2048 B -> 67648
+#define WGEMU_CHK_S_DMAX 67648u      // 1024 * 2 = 2048 B -> 69696
+#define WGEMU_CHK_S_FMIN 69696u      // 1024 * 2 = 2048 B -> 71744
+#define WGEMU_CHK_S_FMAX 71744u      // 1024 * 2 = 2048 B -> 73792
+#define WGEMU_CHK_S_WG_LIVE 73792u   // 8 * 32 * 16 = 4096 B -> 77888
+#define WGEMU_CHK_S_SNAPS 77888u     // 32 * 144 = 4608 B -> 82496
+#define WGEMU_CHK_S_FORBID 82496u    // 1024 * 36 = 36864 B -> 119360
+#define WGEMU_CHK_SLOT_BYTES 119552u // rounded up to 256 B boundary
 
 // mbarrier word layout.
 #define WGEMU_MB_PENDING_MASK 0xFFFFFull

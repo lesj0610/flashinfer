@@ -707,6 +707,7 @@ class _ModuleCtx:
         # E4 shadow shared memory (ptxemu.rules_smem); off: nothing changes.
         self.e4 = e4
         self.e4_slots = e4_slots
+        self.e4_off: frozenset[str] = frozenset()
         self.counters = {"callseq": 0, "label": 0, "skip": 0}
         self.shared: dict[str, list[int]] = {}  # symbol -> [nbytes, align]
         self.globals: dict[str, list[int]] = {}  # symbol -> [nbytes, align]
@@ -826,6 +827,11 @@ class Ctx:
         """E1 pool shape: (slots, records per slot)."""
         return self._m.dl_slots, self._m.dl_records
 
+    @property
+    def e4_off(self) -> frozenset[str]:
+        """Functions kept in real shared memory under E4 entry selection."""
+        return self._m.e4_off
+
     def global_var(self, key: str, nbytes: int, align: int = 16) -> str:
         """Module-scope zero-initialised ``.global`` byte array, one per key.
 
@@ -875,7 +881,17 @@ class Ctx:
                     cur = base
                 elif bits == 64:
                     cur = self.new_reg("b32")
-                    lines.append(f"cvt.u32.u64 \t{cur}, {base};")
+                    if not self._m.e4:
+                        p = self.new_reg("pred")
+                        t = self.new_reg("b64")
+                        lines += [
+                            f"isspacep.shared \t{p}, {base};",
+                            f"@{p} cvta.to.shared.u64 \t{t}, {base};",
+                            f"@!{p} mov.b64 \t{t}, {base};",
+                            f"cvt.u32.u64 \t{cur}, {t};",
+                        ]
+                    else:
+                        lines.append(f"cvt.u32.u64 \t{cur}, {base};")
                 else:
                     self.error(
                         f"to_shared_u32: register {base} has unknown or invalid width {bits}"
@@ -1356,7 +1372,7 @@ def _translate_body(func: Func, rules: RuleList, mctx: _ModuleCtx) -> _FuncPass:
             _call_rule(ctx, name, mod.scan, func, ctx)
     # E1/E2: lines inserted before a statement whatever rule rewrites it (counters, E1 exit hook).
     before = None
-    if mctx.async_delay or mctx.count:
+    if mctx.async_delay or mctx.count or mctx.mode == "check":
         before = next((m for n, m in rules if n == "instrument"), None)
     new_body: list[Stmt | str] = []
     for item in func.body:
@@ -1719,14 +1735,6 @@ def translate(
     if smem_global:
         from . import rules_smem
 
-        if async_delay:
-            raise _located(
-                f"{filename}: E4 shadow shared memory does not support E1 delayed delivery"
-            )
-        if count:
-            raise _located(
-                f"{filename}: E4 shadow shared memory does not support E2 counters"
-            )
         if lib_src is None:
             raise _located(
                 f"{filename}: E4 shadow shared memory needs the emulation library (--lib)"
@@ -1756,6 +1764,10 @@ def translate(
                 allow_cluster=allow_cluster,
                 report=rep,
                 warn_stream=warn_stream,
+                async_delay=async_delay,
+                count=count,
+                dl_slots=dl_slots,
+                dl_records=dl_records,
             )
             rep["e4"] = {
                 "e4_entries": [],
@@ -1826,13 +1838,13 @@ def translate(
     else:
         rule_list = _normalize_rules(rules)
         names = [n for n, _ in rule_list]
-    if async_delay or count:
+    if async_delay or count or mode == "check":
         from . import instrument
 
         instrument.check_shape(dl_slots, dl_records)
         rule_list = [("instrument", instrument), *rule_list]
         names = ["ptxemu.instrument", *names]
-    if smem_global:
+    if smem_global and not async_delay:
         rule_list = [("rules_smem", rules_smem), *rule_list]
         names = ["ptxemu.rules_smem", *names]
     loaded = [n for n, _ in rule_list]
@@ -1848,6 +1860,7 @@ def translate(
     if smem_global:
         # functions kept in real shared memory (entries not selected + what only they reach)
         off = rules_smem.plan_off(module, selector) if selector is not None else set()
+        mctx.e4_off = frozenset(off)
         off_rules = [(n, m) for n, m in rule_list if n != "rules_smem"]
         passes = [
             _translate_body(

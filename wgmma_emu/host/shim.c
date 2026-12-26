@@ -561,8 +561,8 @@ static wg_result filter_attrs(const char* api, const wg_launch_attr* in, unsigne
  * block. WGEMU_COUNT=0 at run time turns this off. Launches during stream capture are not
  * counted (their counts go to the next counted launch of the module; reported once). */
 #define WG_CNT_SYMBOL "__wgemu_global_count_v1"
-#define WG_CNT_WORDS 136u     /* WGEMU_CNT_BYTES / 8 */
-#define WG_CNT_WGMMA_TABLE 8u /* word index of WGEMU_CNT_WGMMA_TABLE */
+#define WG_CNT_WORDS 144u     /* WGEMU_CNT_BYTES / 8 */
+#define WG_CNT_WGMMA_TABLE 16u /* word index of WGEMU_CNT_WGMMA_TABLE */
 #define WG_CNT_WGMMA_SLOTS 64u
 #define WG_CACHE_SLOTS 4096u
 
@@ -665,8 +665,13 @@ static const char* const k_wgmma_types[16] = {"f16", "bf16", "tf32", "f32", "e4m
                                               "s8",  "u8",   "s32",  "b1",  "t10",  "t11",
                                               "t12", "t13",  "t14",  "t15"};
 
-static void count_print(const char* name, unsigned gx, unsigned gy, unsigned gz,
-                        const unsigned long long* c) {
+static int profile_enabled(void) {
+  const char* e = getenv("WGEMU_PROFILE");
+  return e && strcmp(e, "1") == 0;
+}
+
+static void count_print(const char* name, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
+                        unsigned by, unsigned bz, unsigned smem, const unsigned long long* c) {
   unsigned order[WG_CNT_WGMMA_SLOTS];
   unsigned n = 0;
   for (unsigned i = 0; i < WG_CNT_WGMMA_SLOTS; ++i) {
@@ -693,10 +698,32 @@ static void count_print(const char* name, unsigned gx, unsigned gy, unsigned gz,
   if (c[5]) printf(" wgmma_overflow=%llu", c[5]);
   printf(" bulk_bytes=%llu tma_bytes=%llu cpasync_bytes=%llu ldg_bytes=%llu mbar_waits=%llu\n",
          c[0], c[1], c[2], c[3], c[4]);
+  if (profile_enabled()) {
+    const unsigned long long bthr = (unsigned long long)bx * by * bz;
+    const unsigned long long bar_warps = c[9] / 32ull;
+    const unsigned long long bar_ctas = bthr ? (c[9] / bthr) : 0ull;
+    printf("WGEMU-PROFILE kernel=%s grid=%u,%u,%u block=%u,%u,%u smem=%u", name, gx, gy, gz, bx,
+           by, bz, smem);
+    for (unsigned j = 0; j < n; ++j) {
+      const unsigned i = order[j];
+      const unsigned code = (unsigned)(c[WG_CNT_WGMMA_TABLE + 2u * i] & 0xFFFFFFFFull);
+      printf(" wgmma[%sm64n%uk%u.%s.%s.%s]=%llu", (code & 2u) ? "sp." : "", (code >> 2) & 0x1FFu,
+             (code >> 11) & 0x1FFu, k_wgmma_types[(code >> 20) & 15u],
+             k_wgmma_types[(code >> 24) & 15u], k_wgmma_types[(code >> 28) & 15u],
+             c[WG_CNT_WGMMA_TABLE + 2u * i + 1u]);
+    }
+    if (c[5]) printf(" wgmma_overflow=%llu", c[5]);
+    printf(
+        " bulk_bytes=%llu tma_bytes=%llu cpasync_bytes=%llu ldg_bytes=%llu stg_bytes=%llu"
+        " lds_bytes=%llu sts_bytes=%llu mbar_waits=%llu mbar_spins=%llu bar_warps=%llu"
+        " bar_ctas=%llu wgmma_waits=%llu\n",
+        c[0], c[1], c[2], c[3], c[6], c[7], c[8], c[4], c[10], bar_warps, bar_ctas, c[11]);
+  }
   fflush(stdout);
 }
 
-static void count_after(int ptsz, void* f, unsigned gx, unsigned gy, unsigned gz, void* stream) {
+static void count_after(int ptsz, void* f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
+                        unsigned by, unsigned bz, unsigned smem, void* stream) {
   if (!f || !count_enabled()) return;
   wg_count_entry e;
   int found = 0;
@@ -735,7 +762,7 @@ static void count_after(int ptsz, void* f, unsigned gx, unsigned gy, unsigned gz
     fprintf(stderr, "wgemu-shim: WGEMU-COUNT kernel=%s: reading the counters failed\n", e.name);
     return;
   }
-  count_print(e.name, gx, gy, gz, c);
+  count_print(e.name, gx, gy, gz, bx, by, bz, smem, c);
   if (zero(e.dptr, 0, sizeof(c)) != WG_SUCCESS || sync() != WG_SUCCESS) {
     fprintf(stderr, "wgemu-shim: WGEMU-COUNT kernel=%s: zeroing the counters failed\n", e.name);
   }
@@ -1188,7 +1215,7 @@ static wg_result launch(int ptsz, void* f, unsigned gx, unsigned gy, unsigned gz
                 : real(f, gx, gy, gz, bx, by, bz, smem, stream, params, extra);
   e4_done(&e4);
   if (r == WG_SUCCESS) {
-    count_after(ptsz, f, gx, gy, gz, stream);
+    count_after(ptsz, f, gx, gy, gz, bx, by, bz, smem, stream);
     e4_report(ptsz, &e4, gx, gy, gz, stream);
   }
   return r;
@@ -1219,7 +1246,7 @@ static wg_result launch_coop(int ptsz, void* f, unsigned gx, unsigned gy, unsign
                 : real(f, gx, gy, gz, bx, by, bz, smem, stream, params);
   e4_done(&e4);
   if (r == WG_SUCCESS) {
-    count_after(ptsz, f, gx, gy, gz, stream);
+    count_after(ptsz, f, gx, gy, gz, bx, by, bz, smem, stream);
     e4_report(ptsz, &e4, gx, gy, gz, stream);
   }
   return r;
@@ -1277,7 +1304,8 @@ static wg_result launch_ex(int ptsz, const wg_cu_launch_config* cfg, void* f, vo
     r = real(use, f, use_params, extra);
     e4_done(&e4);
     if (r == WG_SUCCESS) {
-      count_after(ptsz, f, cfg->grid_x, cfg->grid_y, cfg->grid_z, cfg->stream);
+      count_after(ptsz, f, cfg->grid_x, cfg->grid_y, cfg->grid_z, cfg->block_x, cfg->block_y,
+                  cfg->block_z, cfg->shared_mem_bytes, cfg->stream);
       e4_report(ptsz, &e4, cfg->grid_x, cfg->grid_y, cfg->grid_z, cfg->stream);
     }
     return r;
@@ -1294,7 +1322,8 @@ static wg_result launch_ex(int ptsz, const wg_cu_launch_config* cfg, void* f, vo
     r = rec(flt.event, cfg->stream, (unsigned)flt.event_flags);
   }
   if (r == WG_SUCCESS) {
-    count_after(ptsz, f, cfg->grid_x, cfg->grid_y, cfg->grid_z, cfg->stream);
+    count_after(ptsz, f, cfg->grid_x, cfg->grid_y, cfg->grid_z, cfg->block_x, cfg->block_y,
+                cfg->block_z, cfg->shared_mem_bytes, cfg->stream);
     e4_report(ptsz, &e4, cfg->grid_x, cfg->grid_y, cfg->grid_z, cfg->stream);
   }
   return r;

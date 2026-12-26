@@ -737,6 +737,16 @@ def _find_ok64(F: _F) -> None:
                         others |= set(_REG_RE.findall(o))
                 if base in used and not (others & defs.keys()) and used == {base}:
                     continue
+            if (
+                head == "cvta"
+                and sh
+                and "to" not in st.opcode.split(".")[1:]
+                and len(st.operands) == 2
+            ):
+                src = st.operands[1].strip()
+                dst = st.operands[0].strip()
+                if src in used and dst not in defs:
+                    continue
             bad |= used
     F.ok64 = set(defs) - bad
     for r, st in defs.items():
@@ -746,6 +756,124 @@ def _find_ok64(F: _F) -> None:
                 f"shared symbol address in 64-bit register {r} is used other than as a shared access address",
                 st,
             )
+
+
+def _rw_cvta_shared(F: _F, st: Stmt, dyn_base: int) -> list[str]:
+    ctx = F.fp.ctx
+    toks = st.opcode.split(".")
+    sh = _shared_toks(st)
+    if len(sh) != 1 or sh[0] not in ("shared", "shared::cta"):
+        _fail(F, f"unsupported shared space .{'.'.join(sh)} in {st.opcode}", st)
+    if len(st.operands) != 2:
+        _fail(F, f"cvta expected 2 operands in {st.opcode}", st)
+    dst = st.operands[0].strip()
+    src = st.operands[1].strip()
+    is_to_shared = "to" in toks[1:]
+    B = _reg_BW(F, "B")
+    W = _reg_BW(F, "W")
+    lines: list[str] = []
+    if is_to_shared:
+        if not src.startswith("%"):
+            _fail(F, f"cvta.to.shared expects a register source in {st.opcode}", st)
+        src_bits = ctx.reg_bits(src)
+        if src_bits != 64:
+            _fail(F, f"cvta.to.shared source {src} must be 64-bit", st)
+        off = ctx.new_reg("b64")
+        p = ctx.new_reg("pred")
+        q = ctx.new_reg("pred")
+        lines += [
+            f"sub.u64 \t{off}, {src}, {B};",
+            f"setp.lt.u64 \t{p}, {off}, {E4_ORIGIN};",
+            f"setp.ge.u64 \t{q}, {off}, {W};",
+            f"or.pred \t{p}, {p}, {q};",
+            f"@{p} trap;",
+        ]
+        dst_bits = ctx.reg_bits(dst)
+        if dst_bits == 32:
+            lines.append(f"cvt.u32.u64 \t{dst}, {off};")
+        elif dst_bits == 64:
+            lines.append(f"mov.b64 \t{dst}, {off};")
+        else:
+            _fail(F, f"cvta.to.shared destination {dst} has invalid width {dst_bits}", st)
+        F.count("cvta_to_shared")
+        return _guarded(F, st, lines)
+    # cvta.shared{.u64} dst, src (shared offset or symbol -> generic shadow address)
+    dst_bits = ctx.reg_bits(dst)
+    if dst_bits != 64:
+        _fail(F, f"cvta.shared destination {dst} must be 64-bit", st)
+    if src.startswith("%"):
+        src_bits = ctx.reg_bits(src)
+        off = ctx.new_reg("b64")
+        if src_bits == 32:
+            lines.append(f"cvt.u64.u32 \t{off}, {src};")
+        elif src_bits == 64:
+            lines.append(f"and.b64 \t{off}, {src}, 0xFFFFFFFF;")
+        else:
+            _fail(F, f"cvta.shared source {src} has invalid width {src_bits}", st)
+        p = ctx.new_reg("pred")
+        q = ctx.new_reg("pred")
+        lines += [
+            f"setp.lt.u64 \t{p}, {off}, {E4_ORIGIN};",
+            f"setp.ge.u64 \t{q}, {off}, {W};",
+            f"or.pred \t{p}, {p}, {q};",
+            f"@{p} trap;",
+            f"add.s64 \t{dst}, {B}, {off};",
+        ]
+        F.count("cvta_shared")
+        return _guarded(F, st, lines)
+    ref = _sym_ref(F, src)
+    if ref is not None:
+        v, extra = ref
+        const = v.off + extra
+    else:
+        try:
+            const = parse_int(src)
+        except TranslateError:
+            _fail(F, f"unsupported cvta.shared source {src!r}", st)
+            raise AssertionError
+    if const < E4_ORIGIN:
+        _fail(
+            F,
+            f"shared address {const:#x} is below the window origin {E4_ORIGIN:#x}",
+            st,
+        )
+    if const + 1 > dyn_base:
+        q = ctx.new_reg("pred")
+        lines += [f"setp.le.u64 \t{q}, {W}, {const};", f"@{q} trap;"]
+        F.count("checks")
+    lines.append(f"add.s64 \t{dst}, {B}, {const};")
+    F.count("cvta_shared")
+    return _guarded(F, st, lines)
+
+
+def _rw_isspacep_shared(F: _F, st: Stmt) -> list[str]:
+    ctx = F.fp.ctx
+    sh = _shared_toks(st)
+    if len(sh) != 1 or sh[0] not in ("shared", "shared::cta"):
+        _fail(F, f"unsupported shared space .{'.'.join(sh)} in {st.opcode}", st)
+    if len(st.operands) != 2:
+        _fail(F, f"isspacep.shared expected 2 operands in {st.opcode}", st)
+    dst = st.operands[0].strip()
+    src = st.operands[1].strip()
+    if ctx.reg_type(dst) != "pred":
+        _fail(F, f"isspacep.shared destination {dst} must be a predicate register", st)
+    if ctx.reg_bits(src) != 64:
+        _fail(F, f"isspacep.shared source {src} must be 64-bit", st)
+    B = _reg_BW(F, "B")
+    W = _reg_BW(F, "W")
+    lo = ctx.new_reg("b64")
+    hi = ctx.new_reg("b64")
+    p = ctx.new_reg("pred")
+    q = ctx.new_reg("pred")
+    lines = [
+        f"add.u64 \t{lo}, {B}, {E4_ORIGIN};",
+        f"add.u64 \t{hi}, {B}, {W};",
+        f"setp.ge.u64 \t{p}, {src}, {lo};",
+        f"setp.lt.u64 \t{q}, {src}, {hi};",
+        f"and.pred \t{dst}, {p}, {q};",
+    ]
+    F.count("isspacep_shared")
+    return _guarded(F, st, lines)
 
 
 def _rw_stmt(F: _F, st: Stmt, dyn_base: int, entry_hooks: bool) -> list:
@@ -784,6 +912,10 @@ def _rw_stmt(F: _F, st: Stmt, dyn_base: int, entry_hooks: bool) -> list:
     if sh:
         if head in ("ld", "st", "atom", "red") and len(sh) == 1:
             return _rw_access(F, st, dyn_base)
+        if head == "cvta" and len(sh) == 1 and sh[0] in ("shared", "shared::cta"):
+            return _rw_cvta_shared(F, st, dyn_base)
+        if head == "isspacep" and len(sh) == 1 and sh[0] in ("shared", "shared::cta"):
+            return _rw_isspacep_shared(F, st)
         what = "cluster shared memory" if "shared::cluster" in sh else "shared form"
         _fail(F, f"unsupported {what} .{'.'.join(sh)} in {st.opcode}", st)
 

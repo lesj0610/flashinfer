@@ -485,6 +485,12 @@ def _rw_mbarrier(stmt: Stmt, ctx: Ctx) -> list[str]:
             [("b32", bar), ("b32", c), ("b32", t), ("b32", _hex(flags))],
             ret=("b32", r),
         )
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out += lch + ctx.call(
+                _ins.LIB["chk_mbar_arrive"],
+                [("b32", ch), ("b32", bar), ("b32", r), ("b32", _hex(flags))],
+            )
         if dest != "_":
             if _reg_bits(ctx, dest, what) != 64:
                 ctx.error(f"{what}: state register {dest} must be 64-bit")
@@ -550,7 +556,7 @@ def _rw_mbarrier(stmt: Stmt, ctx: Ctx) -> list[str]:
         cargs.append(("b32", _hex(flags)))
         r = ctx.new_reg("b32")
         out += ctx.call(fn, cargs, ret=("b32", r))
-        if _ins.delay_on(ctx) or ctx.count:
+        if _ins.delay_on(ctx) or ctx.count or _ins.chk_on(ctx):
             if q["parity"]:
                 par = ph
             elif _is_imm(st):
@@ -785,6 +791,12 @@ def _rw_bulk(stmt: Stmt, ctx: Ctx) -> list[str]:
             ("b32", mask),
             ("b32", _hex(flags)),
         ]
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out += lch + ctx.call(
+                _ins.LIB["chk_bulk_write"],
+                [("b32", ch), ("b32", dst), ("b32", size), ("b32", _hex(flags))],
+            )
         if _ins.delay_on(ctx):
             lh, h = _ins.hdr(ctx)
             out += lh + ctx.call(_ins.LIB["dl_bulk_g2s"], [*args, ("b32", h)])
@@ -798,11 +810,23 @@ def _rw_bulk(stmt: Stmt, ctx: Ctx) -> list[str]:
         l2, src = _smem(ctx, ops[1], "shared::cta")
         l3, size = _val32(ctx, ops[2], what)
         l4, mbar = _smem(ctx, ops[3], "shared::cluster")
+        chk_pre: list[str] = []
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            chk_pre += lch + ctx.call(
+                _ins.LIB["chk_async_read"],
+                [("b32", ch), ("b32", src), ("b32", size), ("b32", _hex(base))],
+            )
+            chk_pre += ctx.call(
+                _ins.LIB["chk_bulk_write"],
+                [("b32", ch), ("b32", dst), ("b32", size), ("b32", _hex(base))],
+            )
         return [
             *l1,
             *l2,
             *l3,
             *l4,
+            *chk_pre,
             *ctx.call(
                 LIB["bulk_s2s"],
                 [
@@ -822,10 +846,18 @@ def _rw_bulk(stmt: Stmt, ctx: Ctx) -> list[str]:
     l1, dst = _gen(ctx, ops[0], "global")
     l2, src = _smem(ctx, ops[1], "shared::cta")
     l3, size = _val32(ctx, ops[2], what)
+    chk_pre2: list[str] = []
+    if _ins.chk_on(ctx):
+        lch, ch = _ins.chk_hdr(ctx)
+        chk_pre2 += lch + ctx.call(
+            _ins.LIB["chk_async_read"],
+            [("b32", ch), ("b32", src), ("b32", size), ("b32", _hex(base))],
+        )
     return [
         *l1,
         *l2,
         *l3,
+        *chk_pre2,
         *ctx.call(
             LIB["bulk_s2g"],
             [
@@ -906,11 +938,23 @@ def _rw_bulk_reduce(stmt: Stmt, ctx: Ctx) -> list[str]:
         l2, src = _smem(ctx, ops[1], "shared::cta")
         l3, size = _val32(ctx, ops[2], what)
         l4, mbar = _smem(ctx, ops[3], "shared::cluster")
+        chk_r1: list[str] = []
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            chk_r1 += lch + ctx.call(
+                _ins.LIB["chk_async_read"],
+                [("b32", ch), ("b32", src), ("b32", size), ("b32", _hex(base))],
+            )
+            chk_r1 += ctx.call(
+                _ins.LIB["chk_bulk_write"],
+                [("b32", ch), ("b32", dst), ("b32", size), ("b32", _hex(base))],
+            )
         return [
             *l1,
             *l2,
             *l3,
             *l4,
+            *chk_r1,
             *ctx.call(
                 LIB["bulk_red_s2s"],
                 [
@@ -931,10 +975,18 @@ def _rw_bulk_reduce(stmt: Stmt, ctx: Ctx) -> list[str]:
     l1, dst = _gen(ctx, ops[0], "global")
     l2, src = _smem(ctx, ops[1], "shared::cta")
     l3, size = _val32(ctx, ops[2], what)
+    chk_r2: list[str] = []
+    if _ins.chk_on(ctx):
+        lch, ch = _ins.chk_hdr(ctx)
+        chk_r2 += lch + ctx.call(
+            _ins.LIB["chk_async_read"],
+            [("b32", ch), ("b32", src), ("b32", size), ("b32", _hex(base))],
+        )
     return [
         *l1,
         *l2,
         *l3,
+        *chk_r2,
         *ctx.call(
             LIB["bulk_red_s2g"],
             [
@@ -1052,6 +1104,12 @@ def _rw_tensor(stmt: Stmt, ctx: Ctx, reduce: bool) -> list[str]:
             + [("b32", o) for o in offs]
             + [("b32", mask), ("b32", _hex(flags))]
         )
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out += lch + ctx.call(
+                _ins.LIB["chk_tma_write"],
+                [("b32", ch), ("b32", dst), ("b64", tmap), ("b32", _hex(flags))],
+            )
         if _ins.delay_on(ctx):
             lh, h = _ins.hdr(ctx)
             out += lh + ctx.call(_ins.LIB["dl_tma_load"], [*args, ("b32", h)])
@@ -1084,10 +1142,18 @@ def _rw_tensor(stmt: Stmt, ctx: Ctx, reduce: bool) -> list[str]:
     l2, cs = _coords(ctx, elems, dim, what)
     l3, src = _smem(ctx, ops[1], "shared::cta")
     fn = LIB["tma_reduce"] if reduce else LIB["tma_store"]
+    chk_tma_pre: list[str] = []
+    if _ins.chk_on(ctx):
+        lch, ch = _ins.chk_hdr(ctx)
+        chk_tma_pre += lch + ctx.call(
+            _ins.LIB["chk_tma_read"],
+            [("b32", ch), ("b32", src), ("b64", tmap), ("b32", _hex(flags))],
+        )
     return [
         *l1,
         *l2,
         *l3,
+        *chk_tma_pre,
         *ctx.call(
             fn,
             [("b64", tmap), ("b32", src)]
@@ -1596,7 +1662,11 @@ def _rw_fence(stmt: Stmt, ctx: Ctx) -> list[str]:
             if (q["sem"], q["restrict"]) not in ok:
                 ctx.error(f"{what}: invalid .{q['sem']} / .{q['restrict']} combination")
             _expect_ops(ctx, stmt, 0, what)
-            return ["fence.acq_rel.cta;"]
+            out = ["fence.acq_rel.cta;"]
+            if q["sem"] == "release" and _ins.chk_on(ctx):
+                lch, ch = _ins.chk_hdr(ctx)
+                out += lch + ctx.call(_ins.LIB["chk_proxy_fence"], [("b32", ch)])
+            return out
         if kind in ("async", "alias"):
             q = _classify(
                 ctx,
@@ -1612,16 +1682,20 @@ def _rw_fence(stmt: Stmt, ctx: Ctx) -> list[str]:
             if kind == "alias" and q["space"] is not None:
                 ctx.error(f"{what}: .alias takes no state space")
             pre = ["fence.proxy.alias;"] if kind == "alias" else []
+            chk_pf: list[str] = []
+            if kind == "async" and _ins.chk_on(ctx):
+                lch, ch = _ins.chk_hdr(ctx)
+                chk_pf = lch + ctx.call(_ins.LIB["chk_proxy_fence"], [("b32", ch)])
             if q["scope"] is not None:
                 sem = "sc" if q["sem"] == "sc" else "acq_rel"
-                return [*pre, f"fence.{sem}.{SCOPE_MAP[q['scope']]};"]
+                return [*pre, f"fence.{sem}.{SCOPE_MAP[q['scope']]};", *chk_pf]
             if q["sem"] is not None:
                 ctx.error(f"{what}: .{q['sem']} needs a scope")
             # Bi-directional async-proxy fence. The async proxy is emulated by generic accesses of
             # the issuing thread, so program order already holds; a CTA (shared) or GPU (global /
             # all spaces) acq_rel fence is kept as a conservative native equivalent.
             sc = "cta" if q["space"] in ("shared::cta", "shared::cluster") else "gpu"
-            return [*pre, f"fence.acq_rel.{sc};"]
+            return [*pre, f"fence.acq_rel.{sc};", *chk_pf]
         ctx.error(f"{what}: unsupported proxy kind .{kind}")
     if toks[0] == "alias":
         # fence.alias.sync_restrict::read.release.sys: releases prior reads across virtual aliases
