@@ -341,7 +341,7 @@ class _Sm8xCutlassGroupedGemmMxfp8RunnerBase(
     w1_scale, w2_scale, fc1_input_scale, fc2_input_scale, hidden_states_scale, out]``
     with token-major ``hidden_states_scale``."""
 
-    _supported_archs = (80, 86, 87, 89)
+    _supported_archs: ClassVar[tuple[int, ...]] = (80, 86, 87, 89)
     _x_dtype = torch.float8_e4m3fn
     _expected_num_inputs = 10
     _block_size = 32

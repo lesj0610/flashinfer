@@ -553,7 +553,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             a_path,
         )
         self.per_token = epi1.fq == Fq.NONE
-        variant = w4a16 is not None
+        variant: bool | str = w4a16 is not None
         if variant and w4a16.generic:
             variant = "f16" if epi2.out_dtype == torch.float16 else "bf16"
         self.module_key = (recipe, exact, int(epi1.act), variant)

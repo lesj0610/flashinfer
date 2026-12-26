@@ -1004,7 +1004,8 @@ def sm90_ragged_scaled_bmm(
         return c
     rows = torch.arange(c.shape[0], device=a.device)
     ids = torch.searchsorted(ip, rows, right=True) - 1  # -1 before ip[0], Q after ip[Q]
-    _sm90_rows_gemm(block_scale_type, a, b, *sf, ids, gs, c, lead_unrouted=True)
+    a_sf, b_sf = sf
+    _sm90_rows_gemm(block_scale_type, a, b, a_sf, b_sf, ids, gs, c, lead_unrouted=True)
     return c
 
 
