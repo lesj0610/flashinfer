@@ -93,7 +93,7 @@ def sm90_gemm_fp8_nt_groupwise(
     a, b, b_scale = a.contiguous(), b.contiguous(), b_scale.contiguous()
     if dst.dtype == torch.bfloat16:
         fp8_blockscale_gemm_sm90(a, b, col, b_scale, out=dst, backend="deepgemm")
-    else:  # fp8_blockscale_gemm_sm90 takes BF16 outputs (and FP16 ones, as BF16 bits)
+    else:  # the CUTLASS runner writes FP16 and FP32 natively
         get_fp8_blockscale_gemm_runner_sm90().run_gemm(a, b, dst, col, b_scale)
     if dst is not out:
         out.copy_(dst)
