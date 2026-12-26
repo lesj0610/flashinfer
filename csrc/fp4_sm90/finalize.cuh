@@ -18,8 +18,8 @@
 // in FP32 from 0, one FMA per slot; slots without a local row (src_permuted -1) are skipped and
 // a null topk_weights is weight 1. Deterministic: the order depends on neither the routing nor
 // the launch. keep_unrouted: a token without a local row keeps its out row (all-to-all).
-// W4A16 reference modules (FP4_SM90_W4A16_REF) follow the split-kernel reference's combine instead: the sum
-// starts at +0 and takes physical slot 0's term as mul.rn(term, w) only if slot 0 is local,
+// W4A16 reference modules (FP4_SM90_W4A16_REF) follow the split-kernel reference's combine instead:
+// the sum starts at +0 and takes physical slot 0's term as mul.rn(term, w) only if slot 0 is local,
 // every later local slot as fma.rn(term, w, sum), explicit non-FTZ roundings (no contraction, no
 // flush: -use_fast_math's fmaf is fma.rn.ftz), so a skipped slot 0 leaves +0 and a -0 term
 // added to it gives +0 as in the reference. Their fused finalize (FinalizeArgs::fused: GEMM2

@@ -309,7 +309,8 @@ __host__ __device__ constexpr int dq_fold_log2_fmt() {
   return dq_fold_log2<sf_kind(AF), F16, (sf_kind(AF) == SfKind::kE4M3 ? DQ : 0)>();
 }
 
-// Byte-SIMD FP16 dequantization of 8 FP4 values (packed in `p`, shared pre-converted f16x2 scale `s`).
+// Byte-SIMD FP16 dequantization of 8 FP4 values (packed in `p`, shared pre-converted f16x2 scale
+// `s`).
 __device__ __forceinline__ void dequant8_f16_bytes(uint32_t p, uint32_t s, uint4& out) {
   const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
   const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);

@@ -22,8 +22,9 @@
 // An MXFP4 input gives code * 2^(e-127) in BF16 (exact; inf past the BF16 range).
 // The global scale stays out of the tiles (the epilogue alpha holds it), the per-token scale goes
 // to tok_scale [tokens] (MoE: the same value written by each of a token's expanded rows; a token
-// without a routed row is not written). Quantization calls the FI quantizer (cvt_warp_fp16_to_fp4) and gives the bits of
-// fp4_quantize / nvfp4_quantize(per_token_activation=True) of the same recipe.
+// without a routed row is not written). Quantization calls the FI quantizer (cvt_warp_fp16_to_fp4)
+// and gives the bits of fp4_quantize / nvfp4_quantize(per_token_activation=True) of the same
+// recipe.
 //
 // x_global:
 //   per_token = 0, quantize = 1: the global (encode) scale of fp4_quantize, one or one per
@@ -60,10 +61,10 @@
 #include "flashinfer/exception.h"
 #include "moe_layout.h"
 #include "params.cuh"
-#include "wgmma.cuh"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/quantization.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
+#include "wgmma.cuh"
 
 #if !defined(FLASHINFER_FP4_SOFTWARE_CVT)
 #error \
@@ -622,8 +623,8 @@ __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParam
         dst[0] = lo;
         dst[1] = hi;
         if (a.zero_out != nullptr) {
-          uint4* const z = reinterpret_cast<uint4*>(
-              static_cast<uint16_t*>(a.zero_out) + int64_t(tok) * a.zero_out_ld + j * 16);
+          uint4* const z = reinterpret_cast<uint4*>(static_cast<uint16_t*>(a.zero_out) +
+                                                    int64_t(tok) * a.zero_out_ld + j * 16);
           uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
           z[0] = zero;
           z[1] = zero;
@@ -845,8 +846,8 @@ template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 inline void launch_tiles(const PrepArgs& a, const TileParams& tp, int grid, cudaStream_t stream) {
   cudaError_t const err = ptx::launch_kernel_pdl(prep_tiles<kMode, TIn, Cfg4o6, kExact>, dim3(grid),
                                                  dim3(kTileThreads), 0, stream, true, a, tp);
-  FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: tile launch failed: ",
-                   cudaGetErrorString(err));
+  FLASHINFER_CHECK(err == cudaSuccess,
+                   "fp4_sm90 prep: tile launch failed: ", cudaGetErrorString(err));
 }
 
 template <class TIn>
@@ -984,10 +985,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
       }
     }
   }
-  FLASHINFER_CHECK(!a.x_flat || (!dense && fp4_in && !mx_in && !a.raw && a.x_tiles != nullptr &&
-                                 !a.tiles_only),
-                   "fp4_sm90 prep: x_flat is an MoE NVFP4 non-raw call with x_tiles and no "
-                   "tiles_only");
+  FLASHINFER_CHECK(
+      !a.x_flat || (!dense && fp4_in && !mx_in && !a.raw && a.x_tiles != nullptr && !a.tiles_only),
+      "fp4_sm90 prep: x_flat is an MoE NVFP4 non-raw call with x_tiles and no "
+      "tiles_only");
   if (a.quantize) dispatch_recipe(a.recipe, [](auto) {});  // recipe check before any launch
 
   if (a.tiles_only) {
@@ -1000,10 +1001,10 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
     if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
       set_smem(prep_route_small, route_smem + kRouteStaticSmem);
-      cudaError_t const err = ptx::launch_kernel_pdl(
-          prep_route_small, dim3(1), dim3(kScanThreads), route_smem, stream, true, a, total);
-      FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: route launch failed: ",
-                       cudaGetErrorString(err));
+      cudaError_t const err = ptx::launch_kernel_pdl(prep_route_small, dim3(1), dim3(kScanThreads),
+                                                     route_smem, stream, true, a, total);
+      FLASHINFER_CHECK(err == cudaSuccess,
+                       "fp4_sm90 prep: route launch failed: ", cudaGetErrorString(err));
     } else {
       if (chunks > 0) {
         set_smem(prep_count, count_smem);
@@ -1016,8 +1017,8 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
         set_smem(prep_scatter, scatter_smem);
         cudaError_t const err = ptx::launch_kernel_pdl(
             prep_scatter, dim3(chunks), dim3(kSortThreads), scatter_smem, stream, true, a, total);
-        FLASHINFER_CHECK(err == cudaSuccess, "fp4_sm90 prep: scatter launch failed: ",
-                         cudaGetErrorString(err));
+        FLASHINFER_CHECK(err == cudaSuccess,
+                         "fp4_sm90 prep: scatter launch failed: ", cudaGetErrorString(err));
       }
     }
     if (cross) {

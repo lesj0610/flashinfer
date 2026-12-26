@@ -193,7 +193,7 @@ struct BSrc {
                   // flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k (tiled == 3)
   int tokens;     // expanded rows (MoE: tokens * top_k after routing) or dense M
   int k;
-  int64_t x_ld;   // elements between rows of x (tiled == 0 or 3), or bytes between rows (tiled == 2)
+  int64_t x_ld;  // elements between rows of x (tiled == 0 or 3), or bytes between rows (tiled == 2)
   uint8_t tiled;  // 0: row-major, 1: SW128 B tiles, 2: on-the-fly NVFP4 MoE gather (sa = x_sf),
                   // 3: flat [tokens, k] FP16/BF16 MoE gather via permuted_src / top_k
   // Cfg::kQ8: log2 correction of the e4m3 embeddings (FP4 operands are embedded as E2M1 * 2^-6,
@@ -211,7 +211,7 @@ struct BSrc {
 };
 
 struct EpiArgs {
-  const float* alpha;      // per expert (MoE) or scalar (dense) fp32: weight global x input global
+  const float* alpha;  // per expert (MoE) or scalar (dense) fp32: weight global x input global
   // gated GEMM1 with alpha1 [E, 2]: per expert fp32 alpha of the linear (up) half, alpha the
   // gate's; null = alpha
   const float* alpha_up;
@@ -534,8 +534,7 @@ struct Cfg {
       kTwoCta ? 96 : ((kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 200 : 232);
 
   static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
-  static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0,
-                "N must be a multiple of 8 in [8, 256]");
+  static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0, "N must be a multiple of 8 in [8, 256]");
   static_assert(!kK256 || (!kTwoCta && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
                            (kCtaM == 128 || kCtaM == 256) && kN <= 32),
                 "kK256 is kN1 FP16 small-N (CTA_M in {128, 256}, N <= 32)");

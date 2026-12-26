@@ -55,9 +55,9 @@
 #include "a_layout.cuh"
 #include "dequant.cuh"
 #include "params.cuh"
-#include "wgmma.cuh"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/common.h"
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
+#include "wgmma.cuh"
 
 namespace flashinfer {
 namespace fp4_sm90 {
@@ -250,8 +250,7 @@ __device__ __forceinline__ float act_gated(int act_rt, float g, float u, ActQ q)
         u = fmaxf(fminf(u, q.z), -q.z);
       }
       // y inf (no linear scale): the linear branch is u
-      const float lin =
-          q.y == __int_as_float(0x7f800000) ? u : tanh_sg(u * (1.f / q.y)) * q.y;
+      const float lin = q.y == __int_as_float(0x7f800000) ? u : tanh_sg(u * (1.f / q.y)) * q.y;
       return (tanh_sg(g * (1.f / q.x)) * sigm(g) * q.x) * lin;
     }
     default:  // not a gated activation: the host rejects it
@@ -644,8 +643,10 @@ struct Epilogue {
           bb[mi][h] = 0.f;
         } else if (ep.bias_trtllm) {
           const int q = kGated ? 2 * c + (h == 0 ? 1 : 0) : c;
-          bb[mi][h] = static_cast<const float*>(bias)[bias0 + trtllm_perm(q)] *
-                      (epi::kBiasOut ? 1.f : kGated && h == 1 ? alpha_up : alpha);
+          bb[mi][h] = static_cast<const float*>(bias)[bias0 + trtllm_perm(q)] * (epi::kBiasOut ? 1.f
+                                                                                 : kGated && h == 1
+                                                                                     ? alpha_up
+                                                                                     : alpha);
         } else {
           const int64_t o = bias0 + (kGated && h == 0 ? int64_t(ncols) + c : int64_t(c));
           bb[mi][h] = ep.bias_f16
@@ -798,10 +799,10 @@ struct Epilogue {
                       const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
                       const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
                       const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
-                      ptx::red_add_bf16x8(
-                          static_cast<T*>(ep.out) + static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
-                              ch * 8,
-                          v);
+                      ptx::red_add_bf16x8(static_cast<T*>(ep.out) +
+                                              static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
+                                              ch * 8,
+                                          v);
                     }
                   }
                 } else {
@@ -813,10 +814,10 @@ struct Epilogue {
                       const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
                       const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
                       const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
-                      ptx::red_add_bf16x8(
-                          static_cast<T*>(ep.out) + static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
-                              ch * 8,
-                          v);
+                      ptx::red_add_bf16x8(static_cast<T*>(ep.out) +
+                                              static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
+                                              ch * 8,
+                                          v);
                     }
                   }
                 }
@@ -841,37 +842,37 @@ struct Epilogue {
       // The fused finalize stores whole warp groups above; a group past ncols has nothing to write.
       if (!g2_done && !fin_red) {
 #pragma unroll
-      for (int j = 0; j < kJ; ++j)
+        for (int j = 0; j < kJ; ++j)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int r = 8 * j + lc + h;
-          const bool pv = n0 + r < p_end;
+          for (int h = 0; h < 2; ++h) {
+            const int r = 8 * j + lc + h;
+            const bool pv = n0 + r < p_end;
 #if defined(FP4_SM90_W4A16_REF)
-          const float rs = pt && pv ? epi::w4::mul(alpha, ep.tok_scale[n0 + r]) : 0.f;
+            const float rs = pt && pv ? epi::w4::mul(alpha, ep.tok_scale[n0 + r]) : 0.f;
 #else
-          const float rs = pt && pv ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
+            const float rs = pt && pv ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
 #endif
 #pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            if constexpr (kGated) {
-              const int c = col0 + 32 * mi;
-              const bool ok = pv && c < ncols;
-              const float y = ok ? gated_value(acc[(mi * kJ + j) * 4 + h],
-                                               acc[(mi * kJ + j) * 4 + 2 + h], rs, mi, r, c)
-                                 : 0.f;
-              put(c, r, ok, y);
-            } else {
-#pragma unroll
-              for (int hh = 0; hh < 2; ++hh) {
-                const int c = col0 + 64 * mi + 8 * hh;
+            for (int mi = 0; mi < kM64; ++mi) {
+              if constexpr (kGated) {
+                const int c = col0 + 32 * mi;
                 const bool ok = pv && c < ncols;
-                const float y =
-                    ok ? plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh) : 0.f;
+                const float y = ok ? gated_value(acc[(mi * kJ + j) * 4 + h],
+                                                 acc[(mi * kJ + j) * 4 + 2 + h], rs, mi, r, c)
+                                   : 0.f;
                 put(c, r, ok, y);
+              } else {
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                  const int c = col0 + 64 * mi + 8 * hh;
+                  const bool ok = pv && c < ncols;
+                  const float y =
+                      ok ? plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh) : 0.f;
+                  put(c, r, ok, y);
+                }
               }
             }
           }
-        }
       }
     } else {
       // Stage kNc tokens of T(y) per chunk, then one thread per (token, 16-column block).

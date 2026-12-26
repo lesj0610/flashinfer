@@ -266,8 +266,8 @@ __device__ __forceinline__ void a_issue_sf_bulk(const ASrc& a, uint32_t dst_sf, 
   const int64_t row_blk_stride = int64_t((a_sf_cols(a, Cfg::kAFmt) + 3) / 4) * 512;
   constexpr uint32_t kDstStep = Cfg::kK256 ? 2048u : 1024u;
   const uint32_t blk_bytes = Cfg::kK256 ? (has_hi ? 2048u : 1024u) : 1024u;
-  const uint8_t* base = a.sf + int64_t(e) * a.sf_expert_stride +
-                        int64_t(kt * (Cfg::kK256 ? 4 : 2)) * 512;
+  const uint8_t* base =
+      a.sf + int64_t(e) * a.sf_expert_stride + int64_t(kt * (Cfg::kK256 ? 4 : 2)) * 512;
   constexpr int kBlks = Cfg::kCtaM / 128;
 #pragma unroll
   for (int mb = 0; mb < kBlks; ++mb) {
@@ -275,8 +275,7 @@ __device__ __forceinline__ void a_issue_sf_bulk(const ASrc& a, uint32_t dst_sf, 
     if constexpr (epi_gated(Cfg::kEpi) && kBlks >= 2) {
       constexpr int kHalfBlks = kBlks / 2;
       if (a.pair == Pair::kUpGateHalves) {
-        const int r_row =
-            (mb < kHalfBlks ? 0 : a.half_rows) + (m0 >> 1) + (mb % kHalfBlks) * 128;
+        const int r_row = (mb < kHalfBlks ? 0 : a.half_rows) + (m0 >> 1) + (mb % kHalfBlks) * 128;
         row_blk = r_row >> 7;
       }
     }

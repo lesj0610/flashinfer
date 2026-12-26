@@ -286,9 +286,9 @@ inline void launch_fp4_sm90_row_quant(const RowQuantArgs& a, cudaStream_t stream
 
 #if defined(FP4_SM90_W4A16)
 // ---------------------------------------------------------------------------------------------
-// W4A16: GEMM2's B tiles from GEMM1's BF16 / FP16 rows, a copy (no quantization, no scales). The same
-// row -> (tile, row, count) mapping and padding as row_quant: the schedule is GEMM2's (n2 rows per
-// tile), rows of the tile past the expert's count and K past cols are 0.
+// W4A16: GEMM2's B tiles from GEMM1's BF16 / FP16 rows, a copy (no quantization, no scales). The
+// same row -> (tile, row, count) mapping and padding as row_quant: the schedule is GEMM2's (n2 rows
+// per tile), rows of the tile past the expert's count and K past cols are 0.
 namespace rq {
 
 // Local expert row p -> (tile, row in the tile, rows of the tile); cnt 0: p is no local row.
@@ -316,7 +316,8 @@ __device__ __forceinline__ void locate_row(const RowQuantArgs& a, int p, int& t,
   }
 }
 
-template <class T>  // BF16 or FP16, copied as bits (a template: this header is in every part of the module)
+template <class T>  // BF16 or FP16, copied as bits (a template: this header is in every part of the
+                    // module)
 __global__ void __launch_bounds__(kThreads) row_copy_kernel(RowQuantArgs a) {
   const int p = blockIdx.x, tid = threadIdx.x;
   const int n = a.n, kp = (a.cols + 127) / 128 * 128, k_tiles = kp / 128;
@@ -345,8 +346,8 @@ __global__ void __launch_bounds__(kThreads) row_copy_kernel(RowQuantArgs a) {
 
 }  // namespace rq
 
-// GEMM2 B tiles (params.cuh layout) from GEMM1's BF16 or FP16 rows (RowQuantArgs: in, in_ld, rows, cols,
-// n, the routing and out_tiles; in_f16 == out_f16, the scale and fq fields are not used).
+// GEMM2 B tiles (params.cuh layout) from GEMM1's BF16 or FP16 rows (RowQuantArgs: in, in_ld, rows,
+// cols, n, the routing and out_tiles; in_f16 == out_f16, the scale and fq fields are not used).
 inline void launch_fp4_sm90_row_copy(const RowQuantArgs& a, cudaStream_t stream) {
   if (a.rows == 0) return;
   FLASHINFER_CHECK(a.rows > 0 && a.cols > 0 && a.cols % 8 == 0,

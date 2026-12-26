@@ -160,8 +160,8 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
     TVM_FFI_CHECK(g.sched.expert_offset == nullptr, ValueError)
         << "SM90 FP4 GEMM: row-major activations take a single expert";
   } else if (b.tiled == 2) {
-    TVM_FFI_CHECK(kFp4Gather<Cfg>, ValueError)
-        << "SM90 FP4 GEMM: on-the-fly NVFP4 gather (tiled == 2) requires kN1 FP16 non-raw non-Q8 GEMM1";
+    TVM_FFI_CHECK(kFp4Gather<Cfg>, ValueError) << "SM90 FP4 GEMM: on-the-fly NVFP4 gather (tiled "
+                                                  "== 2) requires kN1 FP16 non-raw non-Q8 GEMM1";
     TVM_FFI_CHECK(b.sa != nullptr && b.permuted_src != nullptr && b.top_k >= 1 && b.k % 16 == 0 &&
                       b.x_ld >= b.k / 2 && b.x_ld % 8 == 0 && b.x_sf_cols >= b.k / 16 &&
                       b.x_sf_swz <= 1,
