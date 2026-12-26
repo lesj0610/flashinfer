@@ -54,8 +54,8 @@ DL_POOL_KEY = "async_delay_pool"
 CHK_HDR_KEY = "chk_hdr"
 CHK_HDR_BYTES = 16
 CHK_POOL_KEY = "chk_pool"
-CHK_SLOTS = 64
-CHK_SLOT_BYTES = 119552
+CHK_SLOTS = 32
+CHK_SLOT_BYTES = 2223872
 _CHK_TRIGGERS = (".shared", "wgmma", "cp.async", "mbarrier", "fence.proxy", "membar.proxy")
 
 CNT_KEY = "count_v1"  # symbol __wgemu_global_count_v1 (read by host/shim.c)
@@ -95,6 +95,7 @@ LIB = {
     "chk_generic_write": "wgemu_chk_generic_write",
     "chk_proxy_fence": "wgemu_chk_proxy_fence",
     "chk_sync_release": "wgemu_chk_sync_release",
+    "chk_bar_post": "wgemu_chk_bar_post",
     "chk_async_read": "wgemu_chk_async_read",
     "chk_bulk_write": "wgemu_chk_bulk_write",
     "chk_tma_write": "wgemu_chk_tma_write",
@@ -108,6 +109,9 @@ LIB = {
     "chk_tmap_release": "wgemu_chk_tmap_release",
     "chk_tmap_acquire": "wgemu_chk_tmap_acquire",
     "chk_tmap_use": "wgemu_chk_tmap_use",
+    "chk_smem_read": "wgemu_chk_smem_read",
+    "chk_warp_sync": "wgemu_chk_warp_sync",
+    "chk_mbar_tx": "wgemu_chk_mbar_tx",
 }
 
 _TYPE_BYTES = {
@@ -400,8 +404,17 @@ def before(stmt: Stmt, ctx: Ctx) -> list[str]:
             lch, ch = chk_hdr(ctx)
             out += lch + ctx.call(LIB["chk_exit"], [("b32", ch)])
         elif toks[0] in ("bar", "barrier") and len(toks) > 1 and toks[1] == "sync":
+            from . import rules_async as ra
+
+            lbid, bid = (
+                ra._val32(ctx, stmt.operands[0], stmt.opcode)
+                if stmt.operands
+                else ([], "0")
+            )
             lch, ch = chk_hdr(ctx)
-            out += lch + ctx.call(LIB["chk_sync_release"], [("b32", ch)])
+            out += lbid + lch + ctx.call(
+                LIB["chk_sync_release"], [("b32", ch), ("b32", bid)]
+            )
         elif (
             toks[0] in ("st", "atom", "red", "stmatrix")
             and any(t in _SHARED_SPACES for t in toks[1:])
@@ -415,14 +428,61 @@ def before(stmt: Stmt, ctx: Ctx) -> list[str]:
                     vec = next((_VEC[t] for t in toks if t in _VEC), 1)
                     ty = next((_TYPE_BYTES[t] for t in reversed(toks) if t in _TYPE_BYTES), 4)
                     nb = vec * ty
+                # bit 0 of flags_extra: 1 = plain non-atomic write (subject to RAW/WAR/WAW)
+                is_plain_st = (
+                    toks[0] in ("st", "stmatrix")
+                    and not any(t in ("relaxed", "acquire", "release", "volatile") for t in toks[1:])
+                )
+                wflags = _flags(ctx) | (1 if is_plain_st else 0)
                 from . import rules_async as ra
 
                 l1, sm = ra._smem(ctx, stmt.operands[idx], "shared")
                 lch, ch = chk_hdr(ctx)
                 out += l1 + lch + ctx.call(
                     LIB["chk_generic_write"],
-                    [("b32", ch), ("b32", sm), ("b32", str(nb)), ("b32", _hex(_flags(ctx)))],
+                    [("b32", ch), ("b32", sm), ("b32", str(nb)), ("b32", _hex(wflags))],
                 )
+        elif (
+            toks[0] in ("ld", "ldu")
+            and any(t in _SHARED_SPACES for t in toks[1:])
+            and not any(t in ("relaxed", "acquire", "release", "volatile") for t in toks[1:])
+            and len(stmt.operands) > 1
+        ):
+            vec = next((_VEC[t] for t in toks if t in _VEC), 1)
+            ty = next((_TYPE_BYTES[t] for t in reversed(toks) if t in _TYPE_BYTES), 4)
+            nb = vec * ty
+            from . import rules_async as ra
+
+            l1, sm = ra._smem(ctx, stmt.operands[1], "shared")
+            lch, ch = chk_hdr(ctx)
+            out += l1 + lch + ctx.call(
+                LIB["chk_smem_read"],
+                [("b32", ch), ("b32", sm), ("b32", str(nb)), ("b32", _hex(_flags(ctx)))],
+            )
+    return _guarded(ctx, stmt, out)
+
+
+def after(stmt: Stmt, ctx: Ctx) -> list[str]:
+    """Lines placed immediately after ``stmt`` in check mode (post-barrier epoch join)."""
+    if not chk_on(ctx):
+        return []
+    toks = stmt.opcode.split(".")
+    out: list[str] = []
+    if toks[0] in ("bar", "barrier") and len(toks) > 1 and toks[1] == "sync":
+        from . import rules_async as ra
+
+        lbid, bid = (
+            ra._val32(ctx, stmt.operands[0], stmt.opcode)
+            if stmt.operands
+            else ([], "0")
+        )
+        lch, ch = chk_hdr(ctx)
+        out += lbid + lch + ctx.call(
+            LIB["chk_bar_post"], [("b32", ch), ("b32", bid)]
+        )
+    elif toks[:3] == ["bar", "warp", "sync"]:
+        lch, ch = chk_hdr(ctx)
+        out += lch + ctx.call(LIB["chk_warp_sync"], [("b32", ch)])
     return _guarded(ctx, stmt, out)
 
 

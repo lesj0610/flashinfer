@@ -1382,6 +1382,9 @@ def _translate_body(func: Func, rules: RuleList, mctx: _ModuleCtx) -> _FuncPass:
                 res = _call_rule(ctx, "instrument", before.before, item, ctx)
                 new_body.extend(_check_lines(res, "instrument.before"))
             new_body.extend(_translate_stmt(item, rules, ctx))
+            if before is not None and hasattr(before, "after"):
+                res_a = _call_rule(ctx, "instrument", before.after, item, ctx)
+                new_body.extend(_check_lines(res_a, "instrument.after"))
             ctx.stmt = None
         else:
             ctx._track(item)

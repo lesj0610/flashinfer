@@ -103,6 +103,7 @@ def test_check_mode_proxy_and_wgmma_hooks():
         "wgemu_chk_generic_write",
         "wgemu_chk_proxy_fence",
         "wgemu_chk_sync_release",
+        "wgemu_chk_bar_post",
         "wgemu_chk_wgmma_issue",
         "wgemu_chk_wgmma_commit",
         "wgemu_chk_wgmma_wait",
@@ -110,6 +111,34 @@ def test_check_mode_proxy_and_wgmma_hooks():
         "wgemu_chk_mbar_wait",
     ):
         assert fn in out_chk, f"missing {fn} in check-mode output"
+
+
+def test_check_mode_smem_race_hooks():
+    body = """
+    .shared .align 16 .b8 smem[256];
+    .reg .u32 %r<8>;
+    mov.u32 %r0, smem;
+    st.shared.u32 [%r0], %r1;
+    bar.warp.sync 0xffffffff;
+    ld.shared.u32 %r2, [%r0];
+    ld.acquire.cta.shared::cta.u32 %r3, [%r0+4];
+    st.release.cta.shared::cta.u32 [%r0+4], %r3;
+    bar.sync 0;
+"""
+    src = _wrap_entry(body)
+    for m in ("exact", "fast"):
+        out = translate(src, mode=m, warn_stream=None)
+        assert "wgemu_chk_smem_read" not in out
+        assert "wgemu_chk_warp_sync" not in out
+        assert "wgemu_chk_bar_post" not in out
+    out_chk = translate(src, mode="check", warn_stream=None)
+    calls = [ln.strip() for ln in out_chk.splitlines()]
+    assert sum(1 for ln in calls if ln.startswith("wgemu_chk_smem_read,")) == 1
+    assert sum(1 for ln in calls if ln.startswith("wgemu_chk_warp_sync,")) == 1
+    assert sum(1 for ln in calls if ln.startswith("wgemu_chk_bar_post,")) == 1
+    # plain st.shared passes flags|1, release st.shared passes flags (no bit 0)
+    assert "0x80000001" in out_chk
+    assert "0x80000000" in out_chk
 
 
 def test_e4_cvta_and_isspacep_shared_passes_selfcheck():

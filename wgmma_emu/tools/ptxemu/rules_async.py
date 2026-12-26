@@ -435,11 +435,12 @@ def _rw_mbarrier(stmt: Stmt, ctx: Ctx) -> list[str]:
         l1, bar = _smem(ctx, ops[0], q["space"])
         l2, tx = _val32(ctx, ops[1], what)
         fn = LIB["mbar_expect_tx"] if op == "expect_tx" else LIB["mbar_complete_tx"]
-        return [
-            *l1,
-            *l2,
-            *ctx.call(fn, [("b32", bar), ("b32", tx), ("b32", _hex(base))]),
-        ]
+        out = [*l1, *l2]
+        if op == "complete_tx" and _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out += lch + ctx.call(_ins.LIB["chk_mbar_tx"], [("b32", ch), ("b32", bar)])
+        out += ctx.call(fn, [("b32", bar), ("b32", tx), ("b32", _hex(base))])
+        return out
 
     if op in ("arrive", "arrive_drop"):
         q = _mb_quals(ctx, stmt, rest, ("sem", "scope", "space", "type", "sub"))
@@ -480,17 +481,17 @@ def _rw_mbarrier(stmt: Stmt, ctx: Ctx) -> list[str]:
         l3, t = _val32(ctx, tx, what)
         r = ctx.new_reg("b32")
         out = [*l1, *l2, *l3]
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out += lch + ctx.call(
+                _ins.LIB["chk_mbar_arrive"],
+                [("b32", ch), ("b32", bar), ("b32", "0"), ("b32", _hex(flags))],
+            )
         out += ctx.call(
             LIB["mbar_arrive"],
             [("b32", bar), ("b32", c), ("b32", t), ("b32", _hex(flags))],
             ret=("b32", r),
         )
-        if _ins.chk_on(ctx):
-            lch, ch = _ins.chk_hdr(ctx)
-            out += lch + ctx.call(
-                _ins.LIB["chk_mbar_arrive"],
-                [("b32", ch), ("b32", bar), ("b32", r), ("b32", _hex(flags))],
-            )
         if dest != "_":
             if _reg_bits(ctx, dest, what) != 64:
                 ctx.error(f"{what}: state register {dest} must be 64-bit")
@@ -797,6 +798,7 @@ def _rw_bulk(stmt: Stmt, ctx: Ctx) -> list[str]:
                 _ins.LIB["chk_bulk_write"],
                 [("b32", ch), ("b32", dst), ("b32", size), ("b32", _hex(flags))],
             )
+            out += ctx.call(_ins.LIB["chk_mbar_tx"], [("b32", ch), ("b32", mbar)])
         if _ins.delay_on(ctx):
             lh, h = _ins.hdr(ctx)
             out += lh + ctx.call(_ins.LIB["dl_bulk_g2s"], [*args, ("b32", h)])
@@ -1114,6 +1116,7 @@ def _rw_tensor(stmt: Stmt, ctx: Ctx, reduce: bool) -> list[str]:
                 _ins.LIB["chk_tma_write"],
                 [("b32", ch), ("b32", dst), ("b64", tmap), ("b32", _hex(flags))],
             )
+            out += ctx.call(_ins.LIB["chk_mbar_tx"], [("b32", ch), ("b32", mbar)])
         if _ins.delay_on(ctx):
             lh, h = _ins.hdr(ctx)
             out += lh + ctx.call(_ins.LIB["dl_tma_load"], [*args, ("b32", h)])

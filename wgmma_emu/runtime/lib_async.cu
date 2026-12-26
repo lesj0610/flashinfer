@@ -2036,12 +2036,28 @@ WGEMU_DEV uint64_t chk_tmap_ptr(uint64_t slot, uint32_t i) {
   return slot + WGEMU_CHK_S_TMAP + 16ull * i;
 }
 
-WGEMU_DEV void chk_report_once(uint64_t slot, uint32_t bit, const char* kind, uint32_t a,
-                               uint32_t b, uint32_t flags) {
-  const uint32_t mask = 1u << bit;
-  if ((atomicOr(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_VIOL), mask) & mask) == 0u) {
-    wgemu::async::report(kind, a, b, flags);
-  }
+WGEMU_DEV uint64_t chk_tepoch_ptr(uint64_t slot, uint32_t tid) {
+  return slot + WGEMU_CHK_S_TEPOCH + 4ull * tid;
+}
+
+WGEMU_DEV uint64_t chk_wepoch_ptr(uint64_t slot, uint32_t warp) {
+  return slot + WGEMU_CHK_S_WEPOCH + 4ull * warp;
+}
+
+WGEMU_DEV uint64_t chk_mepoch_ptr(uint64_t slot, uint32_t i) {
+  return slot + WGEMU_CHK_S_MEPOCH + 16ull * i;
+}
+
+WGEMU_DEV uint64_t chk_bepoch_ptr(uint64_t slot, uint32_t idx) {
+  return slot + WGEMU_CHK_S_BEPOCH + 4ull * idx;
+}
+
+WGEMU_DEV uint64_t chk_race_w_ptr(uint64_t slot, uint32_t byte_off) {
+  return slot + WGEMU_CHK_S_RACE_W + 4ull * byte_off;
+}
+
+WGEMU_DEV uint64_t chk_race_r_ptr(uint64_t slot, uint32_t byte_off) {
+  return slot + WGEMU_CHK_S_RACE_R + 4ull * byte_off;
 }
 
 WGEMU_DEV uint32_t chk_ld_u16(uint64_t p) {
@@ -2050,6 +2066,149 @@ WGEMU_DEV uint32_t chk_ld_u16(uint64_t p) {
 
 WGEMU_DEV void chk_st_u16(uint64_t p, uint32_t v) {
   wgemu::async::gen_st(p, 2, v & 0xFFFFu);
+}
+
+WGEMU_DEV void chk_report_once(uint64_t slot, uint32_t bit, const char* kind, uint32_t a,
+                               uint32_t b, uint32_t flags) {
+  const uint32_t mask = 1u << bit;
+  if ((atomicOr(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_VIOL), mask) & mask) == 0u) {
+    wgemu::async::report(kind, a, b, flags);
+  }
+}
+
+// 32-bit per-byte race metadata:
+//   [31:16] cta_epoch (1..65535; 0 = empty)
+//   [15:11] warp_gen  (0..31)
+//   [10]    xwarp     (1 = multiple warps read this byte in cta_epoch; __syncwarp cannot clear)
+//   [9:0]   tid       (0..1023)
+WGEMU_DEV bool chk_is_race(uint32_t meta, uint32_t base_ep, uint32_t my_ep, uint32_t my_wg,
+                           uint32_t tid) {
+  const uint32_t prev_ep = meta >> 16;
+  if (prev_ep < base_ep || prev_ep < my_ep) return false;
+  if ((meta & (1u << 10)) != 0u) return true;
+  const uint32_t prev_tid = meta & 0x3FFu;
+  if (prev_tid == tid) return false;
+  if (prev_ep == my_ep && (prev_tid >> 5) == (tid >> 5)) {
+    const uint32_t prev_wg = (meta >> 11) & 0x1Fu;
+    if (prev_wg != my_wg) return false;
+  }
+  return true;
+}
+
+WGEMU_DEV void chk_race_write(uint64_t slot, uint32_t lo, uint32_t width, uint32_t flags) {
+  using namespace wgemu::async;
+  if (width == 0u || lo >= WGEMU_DL_SMEM_BYTES) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  uint32_t hi = lo + width;
+  if (hi > WGEMU_DL_SMEM_BYTES) hi = WGEMU_DL_SMEM_BYTES;
+  const uint32_t base_ep = (uint32_t)gen_ld(slot + WGEMU_CHK_S_EPOCH_BASE, 4);
+  const uint32_t my_ep = (uint32_t)gen_ld(chk_tepoch_ptr(slot, tid), 4);
+  const uint32_t my_wg = (uint32_t)gen_ld(chk_wepoch_ptr(slot, tid >> 5), 4) & 0x1Fu;
+  const uint32_t my_meta = ((my_ep & 0xFFFFu) << 16) | (my_wg << 11) | (tid & 0x3FFu);
+  for (uint32_t b = lo; b < hi; ++b) {
+    const uint32_t prev_w =
+        atomicExch(reinterpret_cast<unsigned int*>(chk_race_w_ptr(slot, b)), my_meta);
+    if (chk_is_race(prev_w, base_ep, my_ep, my_wg, tid)) {
+      chk_report_once(slot, 9u, "smem-waw-race", b, prev_w, flags);
+    }
+  }
+  asm volatile("fence.sc.cta;" ::: "memory");
+  for (uint32_t b = lo; b < hi; ++b) {
+    uint32_t prev_r;
+    asm volatile("ld.relaxed.cta.u32 %0, [%1];"
+                 : "=r"(prev_r)
+                 : "l"(chk_race_r_ptr(slot, b))
+                 : "memory");
+    if (chk_is_race(prev_r, base_ep, my_ep, my_wg, tid)) {
+      chk_report_once(slot, 8u, "smem-war-race", b, prev_r, flags);
+    }
+  }
+}
+
+WGEMU_DEV void chk_race_read(uint64_t slot, uint32_t lo, uint32_t width, uint32_t flags) {
+  using namespace wgemu::async;
+  if (width == 0u || lo >= WGEMU_DL_SMEM_BYTES) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  uint32_t hi = lo + width;
+  if (hi > WGEMU_DL_SMEM_BYTES) hi = WGEMU_DL_SMEM_BYTES;
+  const uint32_t base_ep = (uint32_t)gen_ld(slot + WGEMU_CHK_S_EPOCH_BASE, 4);
+  const uint32_t my_ep = (uint32_t)gen_ld(chk_tepoch_ptr(slot, tid), 4);
+  const uint32_t my_wg = (uint32_t)gen_ld(chk_wepoch_ptr(slot, tid >> 5), 4) & 0x1Fu;
+  const uint32_t my_meta = ((my_ep & 0xFFFFu) << 16) | (my_wg << 11) | (tid & 0x3FFu);
+  for (uint32_t b = lo; b < hi; ++b) {
+    uint32_t prev_r;
+    asm volatile("ld.relaxed.cta.u32 %0, [%1];"
+                 : "=r"(prev_r)
+                 : "l"(chk_race_r_ptr(slot, b))
+                 : "memory");
+    uint32_t new_r = my_meta;
+    if ((prev_r >> 16) == my_ep) {
+      const uint32_t pr_tid = prev_r & 0x3FFu;
+      if ((prev_r & (1u << 10)) != 0u || (pr_tid >> 5) != (tid >> 5)) {
+        new_r = my_meta | (1u << 10);
+      }
+    }
+    atomicExch(reinterpret_cast<unsigned int*>(chk_race_r_ptr(slot, b)), new_r);
+  }
+  asm volatile("fence.sc.cta;" ::: "memory");
+  for (uint32_t b = lo; b < hi; ++b) {
+    uint32_t prev_w;
+    asm volatile("ld.relaxed.cta.u32 %0, [%1];"
+                 : "=r"(prev_w)
+                 : "l"(chk_race_w_ptr(slot, b))
+                 : "memory");
+    if (chk_is_race(prev_w, base_ep, my_ep, my_wg, tid)) {
+      chk_report_once(slot, 7u, "smem-raw-race", b, prev_w, flags);
+    }
+  }
+}
+
+WGEMU_DEV void chk_mepoch_record(uint64_t slot, uint32_t bar, uint32_t parity, uint32_t ep) {
+  using namespace wgemu::async;
+  const uint32_t par = parity & 1u;
+  uint32_t si = WGEMU_CHK_MEPOCH_CAP;
+  for (uint32_t i = 0u; i < WGEMU_CHK_MEPOCH_CAP; ++i) {
+    const uint64_t mp = chk_mepoch_ptr(slot, i);
+    if ((uint32_t)gen_ld(mp + 12ull, 4) != 0u &&
+        (uint32_t)gen_ld(mp, 4) == bar &&
+        (uint32_t)gen_ld(mp + 4ull, 4) == par) {
+      si = i;
+      break;
+    }
+  }
+  if (si == WGEMU_CHK_MEPOCH_CAP) {
+    const uint32_t cur = (uint32_t)gen_ld(slot + WGEMU_CHK_S_MEPOCH_CUR, 4);
+    si = cur % WGEMU_CHK_MEPOCH_CAP;
+    gen_st(slot + WGEMU_CHK_S_MEPOCH_CUR, 4, cur + 1u);
+    const uint64_t mp = chk_mepoch_ptr(slot, si);
+    gen_st(mp, 4, bar);
+    gen_st(mp + 4ull, 4, par);
+    gen_st(mp + 8ull, 4, ep);
+    gen_st(mp + 12ull, 4, 1u);
+  } else {
+    const uint64_t mp = chk_mepoch_ptr(slot, si);
+    const uint32_t old_ep = (uint32_t)gen_ld(mp + 8ull, 4);
+    if (ep > old_ep) gen_st(mp + 8ull, 4, ep);
+  }
+}
+
+WGEMU_DEV void chk_proxy_release_self(uint64_t slot, uint32_t tid) {
+  using namespace wgemu::async;
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  const uint32_t fmin = chk_ld_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid);
+  const uint32_t fmax = chk_ld_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid);
+  if (fmin >= fmax) return;
+  const uint32_t fenced_tag = (tid + 1u) | WGEMU_CHK_ST_FENCED;
+  for (uint32_t c = fmin; c < fmax && c < WGEMU_CHK_CHUNKS; ++c) {
+    const uint64_t p = chk_proxy_ptr(slot, c);
+    if ((uint32_t)gen_ld(p, 4) == fenced_tag) {
+      gen_st(p, 4, WGEMU_CHK_ST_VISIBLE);
+    }
+  }
+  chk_st_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid, 0xFFFFu);
+  chk_st_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid, 0u);
 }
 
 WGEMU_DEV bool chk_overlap(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1) {
@@ -2225,17 +2384,30 @@ __device__ __noinline__ void wgemu_chk_init(uint32_t hdr, uint64_t pool, uint32_
       gen_st(slot + WGEMU_CHK_S_LOCK, 4, 0u);
       gen_st(slot + WGEMU_CHK_S_SNAP_CUR, 4, 0u);
       gen_st(slot + WGEMU_CHK_S_VIOL, 4, 0u);
+      gen_st(slot + WGEMU_CHK_S_MEPOCH_CUR, 4, 0u);
+      const uint32_t prev_max = (uint32_t)gen_ld(slot + WGEMU_CHK_S_EPOCH_MAX, 4);
+      const uint32_t base_ep = (prev_max == 0u || prev_max >= 60000u) ? 1u : (prev_max + 1u);
+      gen_st(slot + WGEMU_CHK_S_EPOCH_BASE, 4, base_ep);
+      gen_st(slot + WGEMU_CHK_S_EPOCH_MAX, 4, base_ep);
       for (uint32_t wg = 0u; wg < WGEMU_CHK_WG_MAX; ++wg) {
         gen_st(slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg, 4, 0u);
       }
       for (uint32_t ti = 0u; ti < WGEMU_CHK_TMAP_CAP; ++ti) {
         gen_st(chk_tmap_ptr(slot, ti) + 8ull, 4, 0u);
       }
+      for (uint32_t wi = 0u; wi < 32u; ++wi) {
+        gen_st(chk_wepoch_ptr(slot, wi), 4, 0u);
+        gen_st(chk_bepoch_ptr(slot, wi), 4, 0u);
+      }
+      for (uint32_t mi = 0u; mi < WGEMU_CHK_MEPOCH_CAP; ++mi) {
+        gen_st(chk_mepoch_ptr(slot, mi) + 12ull, 4, 0u);
+      }
     }
   }
   __syncthreads();
   const uint64_t slot = shared_ld(hdr, 8);
   if (slot == 0ull) return;
+  const uint32_t base_ep = (uint32_t)gen_ld(slot + WGEMU_CHK_S_EPOCH_BASE, 4);
   for (uint32_t c = tid; c < WGEMU_CHK_CHUNKS; c += nthr) {
     gen_st(chk_proxy_ptr(slot, c), 4, WGEMU_CHK_ST_VISIBLE);
   }
@@ -2244,7 +2416,15 @@ __device__ __noinline__ void wgemu_chk_init(uint32_t hdr, uint64_t pool, uint32_
     chk_st_u16(slot + WGEMU_CHK_S_DMAX + 2ull * t, 0u);
     chk_st_u16(slot + WGEMU_CHK_S_FMIN + 2ull * t, 0xFFFFu);
     chk_st_u16(slot + WGEMU_CHK_S_FMAX + 2ull * t, 0u);
+    chk_st_u16(slot + WGEMU_CHK_S_BPAR + 2ull * t, 0u);
     gen_st(chk_forbid_ptr(slot, t), 4, 0u);
+    gen_st(chk_tepoch_ptr(slot, t), 4, base_ep);
+  }
+  if (base_ep == 1u) {
+    for (uint32_t b = tid; b < WGEMU_DL_SMEM_BYTES; b += nthr) {
+      gen_st(chk_race_w_ptr(slot, b), 4, 0u);
+      gen_st(chk_race_r_ptr(slot, b), 4, 0u);
+    }
   }
   for (uint32_t i = tid; i < WGEMU_CHK_WG_MAX * WGEMU_CHK_WG_LIVE_CAP; i += nthr) {
     gen_st(slot + WGEMU_CHK_S_WG_LIVE + 16ull * i + 12ull, 4, 0u);
@@ -2287,6 +2467,9 @@ __device__ __noinline__ void wgemu_chk_generic_write(uint32_t hdr, uint32_t smem
   const uint32_t cur_max = chk_ld_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid);
   if (c0 < cur_min) chk_st_u16(slot + WGEMU_CHK_S_DMIN + 2ull * tid, c0);
   if (c1 > cur_max) chk_st_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid, c1);
+  if (flags & 1u) {
+    chk_race_write(slot, smem_off, width, flags);
+  }
 }
 
 __device__ __noinline__ void wgemu_chk_proxy_fence(uint32_t hdr) {
@@ -2314,24 +2497,69 @@ __device__ __noinline__ void wgemu_chk_proxy_fence(uint32_t hdr) {
   chk_st_u16(slot + WGEMU_CHK_S_DMAX + 2ull * tid, 0u);
 }
 
-__device__ __noinline__ void wgemu_chk_sync_release(uint32_t hdr) {
+__device__ __noinline__ void wgemu_chk_sync_release(uint32_t hdr, uint32_t bar_id) {
   using namespace wgemu::async;
   const uint64_t slot = chk_slot_get(hdr);
   if (slot == 0ull) return;
   const uint32_t tid = linear_tid();
   if (tid >= WGEMU_CHK_MAX_THREADS) return;
-  const uint32_t fmin = chk_ld_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid);
-  const uint32_t fmax = chk_ld_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid);
-  if (fmin >= fmax) return;
-  const uint32_t fenced_tag = (tid + 1u) | WGEMU_CHK_ST_FENCED;
-  for (uint32_t c = fmin; c < fmax && c < WGEMU_CHK_CHUNKS; ++c) {
-    const uint64_t p = chk_proxy_ptr(slot, c);
-    if ((uint32_t)gen_ld(p, 4) == fenced_tag) {
-      gen_st(p, 4, WGEMU_CHK_ST_VISIBLE);
+  chk_proxy_release_self(slot, tid);
+  const uint32_t bid = bar_id & 15u;
+  const uint32_t par = (chk_ld_u16(slot + WGEMU_CHK_S_BPAR + 2ull * tid) >> bid) & 1u;
+  const uint32_t ep = (uint32_t)gen_ld(chk_tepoch_ptr(slot, tid), 4);
+  atomicMax(reinterpret_cast<unsigned int*>(chk_bepoch_ptr(slot, (bid << 1) | par)), ep);
+}
+
+__device__ __noinline__ void wgemu_chk_bar_post(uint32_t hdr, uint32_t bar_id) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  const uint32_t bid = bar_id & 15u;
+  const uint32_t bpar = chk_ld_u16(slot + WGEMU_CHK_S_BPAR + 2ull * tid);
+  const uint32_t par = (bpar >> bid) & 1u;
+  const uint32_t be = (uint32_t)gen_ld(chk_bepoch_ptr(slot, (bid << 1) | par), 4);
+  chk_st_u16(slot + WGEMU_CHK_S_BPAR + 2ull * tid, bpar ^ (1u << bid));
+  const uint32_t next_ep = be < 65535u ? (be + 1u) : 65535u;
+  gen_st(chk_tepoch_ptr(slot, tid), 4, next_ep);
+  atomicMax(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_EPOCH_MAX), next_ep);
+}
+
+__device__ __noinline__ void wgemu_chk_warp_sync(uint32_t hdr) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t m = __activemask();
+  const uint32_t leader = (uint32_t)(__ffs(m) - 1);
+  if (warp_lane() == leader) {
+    const uint32_t w = linear_tid() >> 5;
+    if (w < 32u) {
+      const uint64_t wp = chk_wepoch_ptr(slot, w);
+      gen_st(wp, 4, ((uint32_t)gen_ld(wp, 4) + 1u) & 31u);
     }
   }
-  chk_st_u16(slot + WGEMU_CHK_S_FMIN + 2ull * tid, 0xFFFFu);
-  chk_st_u16(slot + WGEMU_CHK_S_FMAX + 2ull * tid, 0u);
+  __syncwarp(m);
+}
+
+__device__ __noinline__ void wgemu_chk_smem_read(uint32_t hdr, uint32_t smem_off, uint32_t width,
+                                                 uint32_t flags) {
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull || width == 0u) return;
+  chk_race_read(slot, smem_off, width, flags);
+}
+
+__device__ __noinline__ void wgemu_chk_mbar_tx(uint32_t hdr, uint32_t mbar) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  const uint32_t tid = linear_tid();
+  if (tid >= WGEMU_CHK_MAX_THREADS) return;
+  const uint32_t par = mb_phase(mb_load_relaxed(mbar));
+  const uint32_t ep = (uint32_t)gen_ld(chk_tepoch_ptr(slot, tid), 4);
+  chk_lock(slot);
+  chk_mepoch_record(slot, mbar, par, ep);
+  chk_unlock(slot);
 }
 
 __device__ __noinline__ void wgemu_chk_async_read(uint32_t hdr, uint32_t smem_off,
@@ -2347,6 +2575,7 @@ __device__ __noinline__ void wgemu_chk_bulk_write(uint32_t hdr, uint32_t dst, ui
   if (slot == 0ull || size == 0u) return;
   chk_check_write_overlap(slot, dst, dst + size, flags);
   chk_clear_proxy(slot, dst, dst + size);
+  chk_race_write(slot, dst, size, flags);
 }
 
 __device__ __noinline__ void wgemu_chk_tma_write(uint32_t hdr, uint32_t dst, uint64_t tmap,
@@ -2361,6 +2590,7 @@ __device__ __noinline__ void wgemu_chk_tma_write(uint32_t hdr, uint32_t dst, uin
   tensor_src_range(dst, bytes, t.swizzle, lo, n);
   chk_check_write_overlap(slot, lo, lo + n, flags);
   chk_clear_proxy(slot, lo, lo + n);
+  chk_race_write(slot, lo, n, flags);
 }
 
 __device__ __noinline__ void wgemu_chk_tma_read(uint32_t hdr, uint32_t src, uint64_t tmap,
@@ -2470,15 +2700,18 @@ __device__ __noinline__ void wgemu_chk_wgmma_wait(uint32_t hdr, uint32_t n) {
 __device__ __noinline__ void wgemu_chk_mbar_arrive(uint32_t hdr, uint32_t bar, uint32_t state_ret,
                                                    uint32_t flags) {
   using namespace wgemu::async;
-  (void)flags;
-  wgemu_chk_sync_release(hdr);
+  (void)state_ret;
   const uint64_t slot = chk_slot_get(hdr);
   if (slot == 0ull) return;
   const uint32_t tid = linear_tid();
+  chk_proxy_release_self(slot, tid);
   const uint32_t wg = tid >> 7;
   if (wg >= WGEMU_CHK_WG_MAX) return;
-  const uint32_t parity = (state_ret >> 31) & 1u;
+  const uint32_t parity = mb_phase(mb_load_relaxed(bar));
+  const uint32_t my_ep =
+      tid < WGEMU_CHK_MAX_THREADS ? (uint32_t)gen_ld(chk_tepoch_ptr(slot, tid), 4) : 1u;
   chk_lock(slot);
+  chk_mepoch_record(slot, bar, parity, my_ep);
   uint32_t los[WGEMU_CHK_SNAP_RANGE_CAP];
   uint32_t his[WGEMU_CHK_SNAP_RANGE_CAP];
   uint32_t cnt = 0u;
@@ -2557,7 +2790,26 @@ __device__ __noinline__ void wgemu_chk_mbar_wait(uint32_t hdr, uint32_t bar, uin
     }
     if (cnt >= WGEMU_CHK_FORBID_CAP) break;
   }
+  uint32_t mbar_ep = 0u;
+  for (uint32_t i = 0u; i < WGEMU_CHK_MEPOCH_CAP; ++i) {
+    const uint64_t mp = chk_mepoch_ptr(slot, i);
+    if ((uint32_t)gen_ld(mp + 12ull, 4) != 0u &&
+        (uint32_t)gen_ld(mp, 4) == bar &&
+        (uint32_t)gen_ld(mp + 4ull, 4) == par) {
+      mbar_ep = (uint32_t)gen_ld(mp + 8ull, 4);
+      break;
+    }
+  }
   chk_unlock(slot);
+  if (mbar_ep > 0u) {
+    const uint64_t ep_p = chk_tepoch_ptr(slot, tid);
+    const uint32_t cur_ep = (uint32_t)gen_ld(ep_p, 4);
+    const uint32_t next_ep = mbar_ep < 65535u ? (mbar_ep + 1u) : 65535u;
+    if (next_ep > cur_ep) {
+      gen_st(ep_p, 4, next_ep);
+      atomicMax(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_EPOCH_MAX), next_ep);
+    }
+  }
   const uint64_t fp = chk_forbid_ptr(slot, tid);
   gen_st(fp, 4, cnt);
   for (uint32_t k = 0u; k < cnt; ++k) {

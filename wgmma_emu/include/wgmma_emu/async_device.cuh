@@ -228,10 +228,10 @@
 #define WGEMU_RP_MAGIC 52u
 #define WGEMU_RP_MAGIC_VAL 0x52454750u  // "REGP"
 
-// ---- Check-mode memory-model & wgmma-live tracker (proxy 3-state + fault2) ------------------
+// ---- Check-mode memory-model & wgmma-live tracker (proxy 3-state + fault2 + SMEM race) ------
 #define WGEMU_CHK_HDR_BYTES 16u
 #define WGEMU_CHK_MAGIC 0x43484B31u  // "CHK1"
-#define WGEMU_CHK_SLOTS_DEFAULT 64u
+#define WGEMU_CHK_SLOTS_DEFAULT 32u
 #define WGEMU_CHK_MAX_THREADS 1024u
 #define WGEMU_CHK_CHUNKS 16384u  // 256 KiB / 16 B
 #define WGEMU_CHK_WG_MAX 8u
@@ -240,6 +240,7 @@
 #define WGEMU_CHK_SNAP_RANGE_CAP 16u
 #define WGEMU_CHK_FORBID_CAP 8u
 #define WGEMU_CHK_TMAP_CAP 8u
+#define WGEMU_CHK_MEPOCH_CAP 32u
 // Proxy state encoding (per 16 B SMEM chunk)
 #define WGEMU_CHK_ST_VISIBLE 0u
 #define WGEMU_CHK_ST_DIRTY 0x10000u
@@ -248,8 +249,11 @@
 #define WGEMU_CHK_S_CLAIMED 0u
 #define WGEMU_CHK_S_LOCK 4u
 #define WGEMU_CHK_S_SNAP_CUR 8u
-#define WGEMU_CHK_S_VIOL 12u         // CTA-wide dedup bitmask (0:miss 1:after 2..4:ovf 5..6:tmap)
+#define WGEMU_CHK_S_VIOL 12u         // CTA-wide dedup bitmask (0..6:proxy/ovf/tmap, 7:RAW 8:WAR 9:WAW)
 #define WGEMU_CHK_S_WG_GROUP 16u     // 8 * 4 = 32 B -> 48
+#define WGEMU_CHK_S_EPOCH_BASE 48u   // u32 current CTA base epoch (0-us slot reuse)
+#define WGEMU_CHK_S_EPOCH_MAX 52u    // u32 max epoch reached in this CTA
+#define WGEMU_CHK_S_MEPOCH_CUR 56u   // u32 ring cursor for mbar_epoch
 #define WGEMU_CHK_S_PROXY 64u        // 16384 * 4 = 65536 B -> 65600
 #define WGEMU_CHK_S_DMIN 65600u      // 1024 * 2 = 2048 B -> 67648
 #define WGEMU_CHK_S_DMAX 67648u      // 1024 * 2 = 2048 B -> 69696
@@ -259,7 +263,14 @@
 #define WGEMU_CHK_S_SNAPS 77888u     // 32 * 144 = 4608 B -> 82496
 #define WGEMU_CHK_S_FORBID 82496u    // 1024 * 36 = 36864 B -> 119360
 #define WGEMU_CHK_S_TMAP 119360u     // 8 * 16 = 128 B -> 119488 ({u64 addr, u32 state, u32 pad})
-#define WGEMU_CHK_SLOT_BYTES 119552u // rounded up to 256 B boundary
+#define WGEMU_CHK_S_TEPOCH 119552u   // 1024 * 4 = 4096 B -> 123648 (per-thread CTA epoch)
+#define WGEMU_CHK_S_WEPOCH 123648u   // 32 * 4 = 128 B -> 123776 (per-warp syncwarp gen)
+#define WGEMU_CHK_S_MEPOCH 123776u   // 32 * 16 = 512 B -> 124288 ({bar, parity, max_ep, valid})
+#define WGEMU_CHK_S_BEPOCH 124288u   // 16 * 2 * 4 = 128 B -> 124416 (bar.sync id x parity epoch)
+#define WGEMU_CHK_S_BPAR 124416u     // 1024 * 2 = 2048 B -> 126464 (per-thread 16-bit bar parity)
+#define WGEMU_CHK_S_RACE_W 126464u   // 262144 * 4 = 1048576 B -> 1175040 (per-byte write meta)
+#define WGEMU_CHK_S_RACE_R 1175040u  // 262144 * 4 = 1048576 B -> 2223616 (per-byte read meta)
+#define WGEMU_CHK_SLOT_BYTES 2223872u // rounded up to 256 B boundary (~2.12 MiB/slot)
 
 // mbarrier word layout.
 #define WGEMU_MB_PENDING_MASK 0xFFFFFull
