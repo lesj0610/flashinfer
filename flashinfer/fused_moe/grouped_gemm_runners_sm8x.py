@@ -33,6 +33,7 @@ from .runners import (
     _GroupedGemmWorkspace,
     _scatter_rows,
 )
+from .w4a16_moe_sm80 import _is_sm90
 
 _Param = Union[torch.Tensor, float]
 
@@ -291,6 +292,47 @@ class Sm8xCutlassGroupedGemmBf16Runner(
         return [*inputs[1:6], inputs[0]]
 
 
+def _grouped_mm_mxfp8(a: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+    """``sm8x_grouped_mm_mxfp8``; on SM90 the wgmma GEMM with the same signature."""
+    if _is_sm90(a.device):
+        from ..gemm.sm90_fp4_dense import sm90_grouped_mm_mxfp8
+
+        return sm90_grouped_mm_mxfp8(a, *args, **kwargs)
+    return sm8x_grouped_mm_mxfp8(a, *args, **kwargs)
+
+
+def _grouped_mm_trtllm_fp8(
+    a: torch.Tensor, b: torch.Tensor, m_indptr: torch.Tensor
+) -> torch.Tensor:
+    """FP32 grouped product with the per-tensor FP8 TRT-LLM weight (rows shuffled)."""
+    if _is_sm90(a.device):
+        from ..gemm.sm90_fp4_dense import sm90_grouped_mm_trtllm_fp8
+
+        return sm90_grouped_mm_trtllm_fp8(a, b, m_indptr)
+    return sm8x_grouped_mm_fp8(
+        a, b, m_indptr, None, torch.float32, None, use_shuffled_weight=True
+    )
+
+
+def _group_gemm_deepseek_fp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    m_indptr: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Fill the segment rows of ``out``; FP32 scales per 128 elements, ``a_scale``
+    ``(M, K / 128)``. SM90 runs the block-scaled GEMM of
+    ``group_gemm_fp8_nt_groupwise``."""
+    if _is_sm90(a.device):
+        from ..gemm.fp8_gemm_sm90 import _grouped
+
+        _grouped(a, b, a_scale, b_scale, m_indptr, out)
+    else:
+        _run_group_groupwise(a, b, a_scale, b_scale, m_indptr, out, 1)
+
+
 class _Sm8xCutlassGroupedGemmMxfp8RunnerBase(
     _Sm8xCutlassGroupedGemmRunnerBase, _CudnnGroupedGemmBlockScaleRunnerBase
 ):
@@ -299,7 +341,7 @@ class _Sm8xCutlassGroupedGemmMxfp8RunnerBase(
     w1_scale, w2_scale, fc1_input_scale, fc2_input_scale, hidden_states_scale, out]``
     with token-major ``hidden_states_scale``."""
 
-    _supported_archs = (80, 86, 87, 89)
+    _supported_archs: ClassVar[tuple[int, ...]] = (80, 86, 87, 89)
     _x_dtype = torch.float8_e4m3fn
     _expected_num_inputs = 10
     _block_size = 32
@@ -315,18 +357,19 @@ class _Sm8xCutlassGroupedGemmMxfp8RunnerBase(
 
 
 class Sm8xCutlassGroupedGemmMxfp8Runner(_Sm8xCutlassGroupedGemmMxfp8RunnerBase):
-    """``CutlassMxfp8Runner`` on SM8x: E4M3 weights with int32-packed per-expert
-    128x4-swizzled UE8M0 scales; ``fc1_input_scale`` and ``fc2_input_scale`` are the
-    two GEMMs' per-expert alphas."""
+    """``CutlassMxfp8Runner`` on SM8x and SM90: E4M3 weights with int32-packed
+    per-expert 128x4-swizzled UE8M0 scales; ``fc1_input_scale`` and
+    ``fc2_input_scale`` are the two GEMMs' per-expert alphas."""
 
     backend_key = "cutlass_mxfp8"
+    _supported_archs = (80, 86, 87, 89, 90)
     _weight_dtype = torch.float8_e4m3fn
     _gemm1_alpha_input = 7
     _gemm2_alpha_input = 8
 
     def _gemm1(self, inputs, layout, workspace, tactic) -> torch.Tensor:
         assert workspace.permuted_hidden_states_scale is not None
-        acc = sm8x_grouped_mm_mxfp8(
+        acc = _grouped_mm_mxfp8(
             workspace.permuted_hidden_states,
             inputs[3],
             workspace.permuted_hidden_states_scale,
@@ -343,7 +386,7 @@ class Sm8xCutlassGroupedGemmMxfp8Runner(_Sm8xCutlassGroupedGemmMxfp8RunnerBase):
         from .prepare import _quantize_mxfp8_rows
 
         quantized, scale = _quantize_mxfp8_rows(intermediate)
-        acc = sm8x_grouped_mm_mxfp8(
+        acc = _grouped_mm_mxfp8(
             quantized,
             inputs[4],
             scale,
@@ -589,7 +632,7 @@ class _Sm8xTrtllmGroupedGemmFp8RunnerBase(_Sm8xCutlassGroupedGemmRunnerBase):
     ``num_experts + S`` experts of which ``local_num_experts + S`` are local. Inputs:
     ``[hidden, ids, weights, *weights and scales, hidden_states_scale?, out]``."""
 
-    _supported_archs = (80, 86, 87, 89)
+    _supported_archs = (80, 86, 87, 89, 90)
     _x_dtype = torch.float8_e4m3fn
     _weight_dtype = torch.float8_e4m3fn
 
@@ -774,7 +817,7 @@ class Sm8xTrtllmGroupedGemmMxfp8Runner(
 
     def _gemm1(self, inputs, layout, workspace, tactic) -> torch.Tensor:
         assert workspace.permuted_hidden_states_scale is not None
-        return sm8x_grouped_mm_mxfp8(
+        return _grouped_mm_mxfp8(
             workspace.permuted_hidden_states,
             inputs[3],
             workspace.permuted_hidden_states_scale,
@@ -789,7 +832,7 @@ class Sm8xTrtllmGroupedGemmMxfp8Runner(
         from .prepare import _quantize_mxfp8_rows
 
         quantized, scale = _quantize_mxfp8_rows(intermediate)
-        return sm8x_grouped_mm_mxfp8(
+        return _grouped_mm_mxfp8(
             quantized,
             inputs[5],
             scale,
@@ -866,14 +909,13 @@ class Sm8xTrtllmGroupedGemmDeepSeekFp8Runner(_Sm8xTrtllmGroupedGemmFp8RunnerBase
         out = torch.empty(
             rows, self._gemm1_rows, dtype=torch.float32, device=self.device
         )
-        _run_group_groupwise(
+        _group_gemm_deepseek_fp8(
             workspace.permuted_hidden_states,
             inputs[3],
             scale_rows[:rows],
             inputs[4],
             self._segments(layout, rows),
             out,
-            1,
         )
         return out
 
@@ -885,14 +927,13 @@ class Sm8xTrtllmGroupedGemmDeepSeekFp8Runner(_Sm8xTrtllmGroupedGemmFp8RunnerBase
         out = torch.empty(
             rows, inputs[5].shape[1], dtype=torch.bfloat16, device=self.device
         )
-        _run_group_groupwise(
+        _group_gemm_deepseek_fp8(
             quantized,
             inputs[5],
             scale.t(),
             inputs[6],
             self._segments(layout, rows),
             out,
-            1,
         )
         return out
 
@@ -913,6 +954,25 @@ class Sm8xTrtllmGroupedGemmFp8PerTensorRunner(_Sm8xTrtllmGroupedGemmFp8RunnerBas
     _intermediate_dtype = torch.float8_e4m3fn
     _intermediate_alignment = 16  # GEMM2's K
     _interleaved_gemm1 = True
+
+    # SM90's GEMMs read whole 32-element K blocks.
+    def _check_support(self) -> None:
+        super()._check_support()
+        intermediate_size = self.config.experts.intermediate_size
+        if self._device_arch == 90 and intermediate_size % 32:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires intermediate_size divisible by 32 "
+                f"on SM90, got {intermediate_size}."
+            )
+
+    def _validate_hidden_states(self, hidden_states: torch.Tensor) -> tuple[int, int]:
+        num_tokens, hidden_size = super()._validate_hidden_states(hidden_states)
+        if self._device_arch == 90 and hidden_size % 32:
+            raise ValueError(
+                f"{type(self).__name__} requires hidden_size divisible by 32 on SM90, "
+                f"got {hidden_size}."
+            )
+        return num_tokens, hidden_size
 
     def _weight_inputs(self, kwargs, hidden_states_scale) -> List[torch.Tensor]:
         return [
@@ -954,14 +1014,8 @@ class Sm8xTrtllmGroupedGemmFp8PerTensorRunner(_Sm8xTrtllmGroupedGemmFp8RunnerBas
         return torch.ones_like(weights)
 
     def _gemm1(self, inputs, layout, workspace, tactic) -> torch.Tensor:
-        return sm8x_grouped_mm_fp8(
-            workspace.permuted_hidden_states,
-            inputs[3],
-            layout.m_indptr,
-            None,
-            torch.float32,
-            None,
-            use_shuffled_weight=True,
+        return _grouped_mm_trtllm_fp8(
+            workspace.permuted_hidden_states, inputs[3], layout.m_indptr
         )
 
     def _activate(self, gemm1_out, layout, workspace, inputs) -> torch.Tensor:
@@ -999,13 +1053,5 @@ class Sm8xTrtllmGroupedGemmFp8PerTensorRunner(_Sm8xTrtllmGroupedGemmFp8RunnerBas
         return y.mul_(scale).clamp_(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
 
     def _gemm2(self, inputs, layout, workspace, intermediate, tactic) -> torch.Tensor:
-        acc = sm8x_grouped_mm_fp8(
-            intermediate,
-            inputs[4],
-            layout.m_indptr,
-            None,
-            torch.float32,
-            None,
-            use_shuffled_weight=True,
-        )
+        acc = _grouped_mm_trtllm_fp8(intermediate, inputs[4], layout.m_indptr)
         return self._epilogue(acc, self._gemm2_alpha_input, layout, inputs)

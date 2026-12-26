@@ -68,6 +68,7 @@ from .jit.fp4_quantization import (
     gen_fp4_quantization_sm120f_module,
     gen_fp4_quantization_sm121_module,
 )
+from .jit.fp4_dense_sm90 import FP4_DENSE_SM90_A_FMTS, gen_fp4_dense_sm90_module
 from .jit.fp4_kv_dequantization import gen_fp4_kv_dequantization_module
 from .jit.fp4_kv_quantization import gen_fp4_kv_quantization_module
 from .jit.blackwell_msa import (
@@ -119,6 +120,7 @@ from .jit.fused_moe import (
     gen_cutlass_fused_moe_sm100_module,
     gen_cutlass_fused_moe_sm103_module,
     gen_cutlass_fused_moe_sm120_module,
+    gen_fp4_moe_sm90_aot_modules,
     gen_trtllm_gen_fused_moe_sm100_module,
     gen_trtllm_gen_routing_module,
     gen_w4a16_moe_sm80_module,
@@ -1107,14 +1109,38 @@ def gen_all_modules(
             jit_specs.append(gen_w4a16_moe_sm80_module())
             jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
             jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
+        # SM90's TRT-LLM logits routing (flashinfer.fused_moe.sm90); needs CUDA 12.8's E8M0
+        if has_sm90 and get_cuda_version() >= Version("12.8"):
+            jit_specs.append(gen_trtllm_gen_routing_module())
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
             jit_specs.append(gen_fp8_blockscale_gemm_sm90_module())
             # Match the toolkit gate for the enabled stock block-scale op.
+            # The software-conversion modules also need CUDA 12.8's E8M0 type.
             if get_cuda_version() >= Version("12.8"):
                 jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
-            jit_specs.append(gen_fp4_quantization_sm90_module())
+                # FP4 / MXFP8 quantization with software conversions (the public ops and
+                # the SM90 MXFP4 x MXFP8 MoE's requantization)
+                jit_specs.append(gen_fp4_quantization_sm90_module())
+                jit_specs.append(gen_mxfp8_quantization_sm100_module("90"))
+                # wgmma FP4 MoE (flashinfer.fused_moe.sm90)
+                jit_specs.extend(gen_fp4_moe_sm90_aot_modules())
+                # wgmma FP4 dense GEMM (flashinfer.gemm.sm90_fp4_dense)
+                for a_fmt in FP4_DENSE_SM90_A_FMTS:
+                    if a_fmt.startswith("mxfp8"):
+                        # mm_mxfp8's weights: the raw e4m3 module only
+                        jit_specs.append(
+                            gen_fp4_dense_sm90_module(False, a_fmt, raw=True)
+                        )
+                        continue
+                    for f16 in (False, True):
+                        if not (f16 and a_fmt.startswith("mxfp4")):
+                            jit_specs.append(gen_fp4_dense_sm90_module(f16, a_fmt))
+                # the FP32 product of mm_nvfp4_svdquant
+                jit_specs.append(
+                    gen_fp4_dense_sm90_module(True, "nvfp4_swz128x4", f32_out=True)
+                )
             # The generic module only: the device-specific prebuilt-D variants are
             # selected at JIT time and must not follow the build host's GPU.
             jit_specs.append(gen_cutlass_fused_moe_sm90_module(enable_prebuilt_d=False))
@@ -1512,16 +1538,7 @@ def gen_all_modules(
         jit_specs.append(gen_trtllm_utils_module())
         # FP4 KV cache quantization/dequantization
         jit_specs.append(gen_fp4_kv_dequantization_module())
-        if (
-            has_sm80
-            or has_sm100
-            or has_sm103
-            or has_sm107
-            or has_sm110
-            or has_sm120
-            or has_sm121
-        ):
-            jit_specs.append(gen_fp4_kv_quantization_module())
+        jit_specs.append(gen_fp4_kv_quantization_module())
 
     if (
         add_xqa and get_cuda_version() > Version("12.8")

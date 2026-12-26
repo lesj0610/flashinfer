@@ -1629,7 +1629,9 @@ def cutlass_fused_moe(
             - gemm2 weights block scales
             - gemm2 dequant scale
 
-        FP4 on SM8x runs on packed weights passed as the block scales, which hold the codes too, so
+        On SM90 NVFP4 x NVFP4 per-tensor 4over6 and MXFP4 x MXFP8 (W4A8, e4m3 wgmma) run on these
+        SM100 weights (``flashinfer.fused_moe.sm90``); the packed weights below raise there. FP4
+        on SM8x runs on packed weights passed as the block scales, which hold the codes too, so
         the weight tensors give only shapes. NVFP4's weights block scales are the packed weights of
         :func:`prepare_sm80_nvfp4_weights`; the input is BF16, quantized as it is routed, or NVFP4
         with ``input_sf``. Without the two activation global scales the activations stay BF16
@@ -1787,11 +1789,14 @@ def cutlass_fused_moe(
         ``output_dtype=torch.float32`` require the unfused finalize: ``None`` then resolves
         to False and an explicit True raises ``ValueError``. The flag is part of the autotune
         cache key, so pass the same resolved value to :func:`cutlass_fused_moe_workspace_size`.
+        The FP4 and MXFP4 weight paths on SM8x and SM90 always reduce in the separate, ordered
+        finalize: the flag selects nothing on SM8x, and an explicit True raises
+        ``NotImplementedError`` on SM90.
 
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
         the runner's combined tactic list; ``-1`` keeps the default tactic for that GEMM.
-        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject it.
+        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) and SM90's MXFP4 x MXFP8 path reject it.
 
     workspace_buffer : Optional[torch.Tensor]
         Pre-allocated scratch buffer reused across calls to eliminate per-call workspace
@@ -1815,7 +1820,8 @@ def cutlass_fused_moe(
         their own buffer. A buffer sized for the maximum token count is valid for all
         smaller counts on the same call.
 
-        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject a workspace buffer.
+        The SM80 W4A16 kernels on SM8x (see ``quant_scales``) and SM90's MXFP4 x MXFP8 path reject a
+        workspace buffer.
 
     backend : str
         ``"cutlass"`` preserves the existing backend. ``"cake"`` selects the
@@ -1885,6 +1891,7 @@ def cutlass_fused_moe(
     unfused_finalize_required = (
         num_active_tokens is not None or output_dtype == torch.float32
     )
+    fused_finalize_requested = bool(use_fused_finalize)
     if use_fused_finalize is None:
         use_fused_finalize = (
             not unfused_finalize_required
@@ -2021,6 +2028,40 @@ def cutlass_fused_moe(
             output, output_shape, output_dtype, input.device, "output"
         )
 
+    if major == 9:
+        # SM90 runs the SM100 tuples on the native weights (sm90.driver): NVFP4, and MXFP4 with
+        # MXFP8 or FP8 per tensor activations (SM90's e4m3 wgmma). uint8 MXFP4 weights
+        # (W4A16, Humming FP8 x MXFP4) stay on the CUTLASS SM90 kernels below.
+        mxfp4 = (
+            not use_packed_weights
+            and input.dtype == torch.float8_e4m3fn
+            and fc1_expert_weights.dtype == torch.int64
+        )
+        if is_nvfp4 or mxfp4:
+            from .w4a16_moe_sm80 import _reject_packed_on_sm90
+
+            _reject_packed_on_sm90(*(quant_scales or ()))
+            if fused_finalize_requested:
+                raise NotImplementedError(
+                    "cutlass_fused_moe with FP4 or MXFP4 weights on SM90 reduces in the "
+                    "separate, ordered finalize and does not support "
+                    "use_fused_finalize=True; pass None or False."
+                )
+            if is_nvfp4:
+                from .sm90.driver import cutlass_fp4_sm90_moe
+
+                recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+                return [cutlass_fp4_sm90_moe(locals(), recipe)]
+            if input.dtype == torch.float8_e4m3fn and (
+                use_mxfp8_act_scaling or input_sf is None
+            ):
+                from .sm90.driver import cutlass_mxfp4_fp8_sm90_moe
+
+                return [cutlass_mxfp4_fp8_sm90_moe(locals())]
+            raise NotImplementedError(
+                "cutlass_fused_moe MXFP4 weights on SM90 take MXFP8 activations (e4m3 input "
+                "with input_sf and use_mxfp8_act_scaling) or FP8 per tensor ones."
+            )
     if major == 8:
         from .w4a16_moe_sm80 import _cutlass_fused_moe_sm80
 
@@ -2102,8 +2143,8 @@ def cutlass_fused_moe_workspace_size(
     Allocate the returned number of bytes once at model-load time (as a 1-D
     ``torch.uint8`` tensor) and pass the buffer as ``workspace_buffer=`` on
     every :func:`cutlass_fused_moe` call to eliminate the per-call
-    multi-GiB scratch allocation. The SM80 W4A16 kernels on SM8x take no
-    workspace buffer.
+    multi-GiB scratch allocation. The SM80 W4A16 kernels on SM8x and SM90's MXFP4 x MXFP8 path
+    take no workspace buffer.
 
     Parameters
     ----------
@@ -7592,15 +7633,15 @@ def _trtllm_fp4_nvfp4_4over6_code(
     if nvfp4_4over6 is _UNSET:
         return NVFP4_4OVER6_CODE_FROM_ENV
     resolved = resolve_nvfp4_4over6(nvfp4_4over6)
-    # On SM8x the SM80 W4A16 kernels also quantize BF16 hidden states per token.
+    # SM8x and SM90 also quantize BF16 hidden states per token (on NVFP4 weights).
     quantized = hidden_states.dtype == torch.uint8 or (
         hidden_states.dtype == torch.bfloat16
-        and get_compute_capability(hidden_states.device)[0] == 8
+        and get_compute_capability(hidden_states.device)[0] in (8, 9)
     )
     if resolved is not None and (per_token_scale is None or not quantized):
         raise ValueError(
             "nvfp4_4over6 requires per_token_scale with NVFP4 (uint8) "
-            "hidden_states (on SM8x also BF16); no other path has a 4over6 "
+            "hidden_states (on SM8x and SM90 also BF16); no other path has a 4over6 "
             "requantization. Pass None to turn 4over6 off, or omit it to read the "
             "environment."
         )
@@ -7799,7 +7840,8 @@ def trtllm_fp4_block_scale_moe(
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
-    On SM8x NVFP4 runs on packed weights as in
+    SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
+    (``flashinfer.fused_moe.sm90``). On SM8x NVFP4 runs on packed weights as in
     :func:`trtllm_fp4_block_scale_routed_moe`, routed by the TRT-LLM routing kernels.
 
     Parameters
@@ -8104,7 +8146,10 @@ def trtllm_fp4_block_scale_moe(
         top_k,
         num_tokens=hidden_states.shape[0],
     )
-    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] in (
+        8,
+        9,
+    ):
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_sm80
 
         return _trtllm_fp4_block_scale_sm80(locals())
@@ -8217,7 +8262,8 @@ def trtllm_fp4_block_scale_routed_moe(
        ``PackedScoreIdx`` in ``include/flashinfer/trtllm/fused_moe/RoutingKernel.h``).
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
 
-    On SM8x NVFP4 runs on the packed weights of
+    SM90 runs NVFP4 x NVFP4 per-token 4over6 on these SM100 weights
+    (``flashinfer.fused_moe.sm90``). On SM8x NVFP4 runs on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``gemm1_weights_scale`` and
     ``gemm2_weights_scale``; the weights are not read. ``hidden_states`` is NVFP4 as
     below, BF16 quantized as it is routed under an FP32 [1] ``hidden_states_scale`` (per
@@ -8482,7 +8528,10 @@ def trtllm_fp4_block_scale_routed_moe(
         routing_method_type,
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
-    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+    if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] in (
+        8,
+        9,
+    ):
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
         return _trtllm_fp4_block_scale_routed_sm80(locals())

@@ -70,7 +70,7 @@ def _check_mm_bf16_fp4_problem_size(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cudnn_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -107,11 +107,11 @@ def _cudnn_bf16_fp4_requirement(
 
 
 def _cute_dsl_uses_sm100_layout(major: int, minor: int) -> bool:
-    """SM100-family cute-dsl keeps the canonical uint8 weight and a 6-D scale view."""
-    return (major, minor) in ((10, 0), (10, 3), (10, 7))
+    """SM90 and SM100-family cute-dsl keep the canonical uint8 weight and a 6-D scale view."""
+    return (major, minor) in ((9, 0), (10, 0), (10, 3), (10, 7))
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cute_dsl_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -131,7 +131,7 @@ def _cute_dsl_bf16_fp4_requirement(
         if major == 8 or _cute_dsl_uses_sm100_layout(major, minor)
         else torch.int32
     )
-    # SM8x runs its own packed weights or either SM100+ layout
+    # SM8x runs its own packed weights or either SM100+ layout; SM90 runs the SM10x prep (uint8).
     if b.dtype != expected_dtype and not (major == 8 and b.dtype == torch.int32):
         raise ValueError(
             f"cute-dsl bf16 x fp4 on SM{cc} expects the {expected_dtype} weight "
@@ -142,7 +142,7 @@ def _cute_dsl_bf16_fp4_requirement(
     return True
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
 def _blackwell_bf16_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -207,7 +207,8 @@ def prepare_bf16_fp4_weights(
             ``"cute-dsl"``, ``"blackwell-native"``, or
             ``"blackwell-tiled"``. The ``"cute-dsl-native"``
             backend returns the original canonical buffers without preparation.
-            On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
+            On SM90 ``blackwell-tiled`` returns the canonical buffers.
+        On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
             ``(N, ceil(size / N))`` holding them in its first ``size`` bytes, an
             empty ``float8_e4m3fn`` ``b_descale`` and ``alpha`` unchanged.
         block_size: SF block size.  Always 16 for FP4.
@@ -347,6 +348,13 @@ def mm_bf16_fp4(
         from .fp4_dense_sm8x import sm8x_mm_bf16_fp4
 
         return sm8x_mm_bf16_fp4(
+            a, b, b_descale, alpha, backend=backend, out_dtype=out_dtype, out=out
+        )
+    if get_compute_capability(a.device) == (9, 0):
+        # SM90: the cudnn and cute-dsl names run the wgmma GEMM on their prepared weights.
+        from .sm90_fp4_dense import sm90_mm_bf16_fp4
+
+        return sm90_mm_bf16_fp4(
             a, b, b_descale, alpha, backend=backend, out_dtype=out_dtype, out=out
         )
     if backend == "cute-dsl-native":

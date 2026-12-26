@@ -48,7 +48,7 @@ _WEIGHT_KEYS = (
     "fc2_input_scale",
 )
 _TAG = "cudnn_frost-mxfp8-moe-v2"
-_UNSUPPORTED = "cuDNN Frost MXFP8 MoE kernels require SM8x, SM107a or SM120a"
+_UNSUPPORTED = "cuDNN Frost MXFP8 MoE kernels require SM8x, SM90, SM107a or SM120a"
 
 
 @functools.lru_cache(maxsize=None)

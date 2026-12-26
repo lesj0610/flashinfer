@@ -703,7 +703,10 @@ def _prepare_blackwell_bf16_fp4(
         raise ValueError(
             f"source-built BF16 x FP4 preparation requires block_size=16; got {block_size}"
         )
-    _require_blackwell_source_arch(b.device)
+    # SM90's wgmma GEMM takes these backend names too (see the tiled branch below)
+    sm90 = get_compute_capability(b.device) == (9, 0)
+    if not sm90:
+        _require_blackwell_source_arch(b.device)
     if b.device != b_descale.device:
         raise ValueError(
             "b and b_descale must be on the same device; got "
@@ -717,6 +720,9 @@ def _prepare_blackwell_bf16_fp4(
     n = int(b.shape[0])
     k = int(b.shape[1]) * 2
     k_sf = k // block_size
+    if sm90 and backend == "blackwell-tiled" and n % 64 == 0:
+        # SM90 has no tiled reader: its GEMM reads the canonical weight as given
+        return b.contiguous(), b_descale.contiguous(), alpha
     linear_sf = _unswizzle_sf_128x4(b_descale, n, k_sf).contiguous()
 
     if backend == "blackwell-native":
@@ -787,6 +793,32 @@ def _validate_blackwell_bf16_fp4(
         if out_dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
                 f"blackwell-native supports bfloat16 or float16 output; got {out_dtype}"
+            )
+    elif (
+        backend == "blackwell-tiled"
+        and b.dtype == torch.uint8
+        and get_compute_capability(a.device) == (9, 0)
+    ):
+        # SM90 prepares the canonical weight: uint8 [N, K/2] with 128x4 scales
+        tiled = False
+        if b.dim() != 2 or int(b.shape[1]) * 2 != k:
+            raise ValueError(
+                f"a.shape[1]={k} but prepared b {tuple(b.shape)} is not uint8 [N, K/2]"
+            )
+        n = int(b.shape[0])
+        if n % 64 != 0:
+            raise ValueError(
+                f"blackwell-tiled requires N to be a multiple of 64; got N={n}"
+            )
+        sf_bytes = ((n + 127) // 128) * ((k // block_size + 3) // 4) * 512
+        if b_descale.numel() * b_descale.element_size() < sf_bytes:
+            raise ValueError(
+                f"blackwell-tiled on SM90 expects the {sf_bytes}-byte 128x4 E4M3 scales "
+                f"of N={n}, K={k}; got {tuple(b_descale.shape)}"
+            )
+        if out_dtype != torch.bfloat16:
+            raise ValueError(
+                f"blackwell-tiled requires bfloat16 output; got {out_dtype}"
             )
     elif backend == "blackwell-tiled":
         tiled = True

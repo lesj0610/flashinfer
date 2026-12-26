@@ -46,9 +46,9 @@ _FP4_GLOBAL = 448.0 * 6.0
 _EPILOGUE_TILE_M = 128
 
 
-def _skip_unless_sm10x():
-    if get_compute_capability(torch.device("cuda"))[0] != 10:
-        pytest.skip("trtllm-gen NVFP4 MoE needs an SM10x GPU")
+def _skip_unless_sm10x(majors=(9, 10)):
+    if get_compute_capability(torch.device("cuda"))[0] not in majors:
+        pytest.skip(f"trtllm-gen NVFP4 MoE needs an SM major in {majors}")
 
 
 @functools.cache
@@ -343,7 +343,7 @@ def test_localized_routed_and_cuda_graph_gpu():
 @pytest.mark.parametrize("tuned", [False, True])
 @pytest.mark.parametrize("num_tokens", [1, 64, 1024])
 def test_localized_routing_metadata_gpu(num_tokens, tuned):
-    _skip_unless_sm10x()
+    _skip_unless_sm10x(majors=(10,))  # SM90 takes no routing_metadata
     hidden_size, intermediate_size = 1024, 512
     num_experts, top_k = 8, 2
     problem = _make_problem(num_tokens, hidden_size, intermediate_size, num_experts)
@@ -447,7 +447,7 @@ def test_localized_routing_metadata_gpu(num_tokens, tuned):
 def test_localized_routing_metadata_unfinalized_replay_gpu(num_tokens):
     """Unfinalized expert outputs of an EP rank with a nonzero expert offset: a captured
     populate + localized body follows routing that changes in place between replays."""
-    _skip_unless_sm10x()
+    _skip_unless_sm10x(majors=(10,))  # SM90 takes no routing_metadata
     hidden_size, intermediate_size = 1024, 512
     num_experts, num_local, offset, top_k = 16, 8, 8, 4
     problem = _make_problem(num_tokens, hidden_size, intermediate_size, num_local)

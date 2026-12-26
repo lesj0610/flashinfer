@@ -20,7 +20,7 @@ def _skip_unless_sm100():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     cc = get_compute_capability(torch.device("cuda"))
-    if cc not in ((10, 0), (10, 3)) and cc[0] != 8:
+    if cc not in ((10, 0), (10, 3)) and cc[0] not in (8, 9):
         pytest.skip("Fused masked GEMM epilogues require SM100/SM103")
 
 
@@ -382,8 +382,8 @@ def test_nvfp4_output_compiled_kernel_requires_output():
 def test_sm8x_compiled_kernel_rejects_smaller_sm_count():
     _skip_unless_sm100()
     device = torch.device("cuda")
-    if get_compute_capability(device)[0] != 8:
-        pytest.skip("SM8x runs the GEMM on every SM")
+    if get_compute_capability(device)[0] not in (8, 9):
+        pytest.skip("SM8x and SM90 run the GEMM on every SM")
     from flashinfer.cute_dsl.blockscaled_gemm import (
         get_cute_dsl_compiled_masked_gemm_kernel,
     )

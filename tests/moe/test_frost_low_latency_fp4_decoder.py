@@ -11,8 +11,6 @@ def test_fp4_software_decoder_all_words():
     _require_gpu(allow_sm120=True, allow_sm90=True)
     device = torch.device("cuda")
     major, minor = torch.cuda.get_device_capability(device)
-    # sm_90a lacks the E2M1 conversion _fp4_quad lowers to; no SM90 path uses it.
-    check_quad = major != 9
     import cutlass
     from cutlass import cute
     from cutlass.cute.runtime import from_dlpack
@@ -35,10 +33,9 @@ def test_fp4_software_decoder_all_words():
             for j in cutlass.range_constexpr(4):
                 bits[row, j] = raw[j]
                 out[row, j] = values[j].to(cutlass.Float32)
-            if cutlass.const_expr(check_quad):
-                fc2 = _fp4_quad(words[row].to(cutlass.Uint16))
-                for j in cutlass.range_constexpr(4):
-                    quad[row, j] = fc2[j]
+            fc2 = _fp4_quad(words[row].to(cutlass.Uint16))
+            for j in cutlass.range_constexpr(4):
+                quad[row, j] = fc2[j]
 
     @cute.jit
     def launch(words, scales, bits, quad, out, block: cutlass.Constexpr, stream):
@@ -78,7 +75,7 @@ def test_fp4_software_decoder_all_words():
             quad.fill_(float("nan"))
             out.fill_(float("nan"))
             compiled(words, scale, bits, quad, out)
-            for decoded in (bits, quad) if check_quad else (bits,):
+            for decoded in (bits, quad):
                 torch.testing.assert_close(
                     decoded.view(torch.int16), expected_bits, atol=0, rtol=0
                 )

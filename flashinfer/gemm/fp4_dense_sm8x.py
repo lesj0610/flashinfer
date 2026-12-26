@@ -278,6 +278,28 @@ def _format_of(backend: str, b: torch.Tensor) -> str:
     raise ValueError(f"unknown mm_bf16_fp4 backend {backend!r}")
 
 
+def _canonical_of_tiled(
+    b: torch.Tensor, b_descale: torch.Tensor, n: int, k: int, backend: str
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """uint8 ``(N, K/2)`` codes and linear E4M3 ``(N, K/16)`` scale bytes of the int32
+    ``(K/16, 2N)`` weight and S0E5M3 ``(K/16, N)`` scales that ``backend``'s SM100+
+    preparation returns."""
+    k_sf = k // 16
+    if b_descale.dtype != torch.uint8 or tuple(b_descale.shape) != (k_sf, n):
+        raise ValueError(
+            f"{backend} expects S0E5M3 uint8 scales of shape {(k_sf, n)}; got "
+            f"{b_descale.dtype} {tuple(b_descale.shape)}"
+        )
+    # S0E5M3 (FP16 bits 14..7 of the positive E4M3 value) back to E4M3
+    sf = (
+        (b_descale.t().to(torch.int16) << 7)
+        .view(torch.float16)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    return _unpack_tiled(b, n, k), sf.contiguous()
+
+
 def _call_prepared_weight(
     a: torch.Tensor, b: torch.Tensor, b_descale: torch.Tensor, backend: str
 ) -> Tuple[torch.Tensor, int]:
@@ -321,19 +343,7 @@ def _call_prepared_weight(
         return _pack_sm80_weights(b, b_descale.view(torch.uint8)), n
     if fmt == "swz128x4":
         return _pack_sm80_weights(b, _unswizzle(b_descale, n, k_sf)), n
-    if b_descale.dtype != torch.uint8 or tuple(b_descale.shape) != (k_sf, n):
-        raise ValueError(
-            f"{backend} expects S0E5M3 uint8 scales of shape {(k_sf, n)}; got "
-            f"{b_descale.dtype} {tuple(b_descale.shape)}"
-        )
-    # S0E5M3 (FP16 bits 14..7 of the positive E4M3 value) back to E4M3
-    sf = (
-        (b_descale.t().to(torch.int16) << 7)
-        .view(torch.float16)
-        .to(torch.float8_e4m3fn)
-        .view(torch.uint8)
-    )
-    return _pack_sm80_weights(_unpack_tiled(b, n, k), sf), n
+    return _pack_sm80_weights(*_canonical_of_tiled(b, b_descale, n, k, backend)), n
 
 
 def sm8x_prepare_bf16_fp4_weights(
@@ -794,6 +804,23 @@ def _nvfp4_svdquant_tuning() -> TuningConfig:
     )
 
 
+def _svdquant_epilogue(
+    acc: torch.Tensor,
+    d: torch.Tensor,
+    l1: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: torch.Tensor,
+) -> None:
+    """``out = alpha * (acc + d @ l1.T) + bias`` of the FP32 product ``acc``, rounded once
+    (``acc`` is overwritten)."""
+    acc += d.float() @ l1.float().t()
+    acc *= alpha.reshape(1)
+    if bias is not None:
+        acc += bias.float()
+    out.copy_(acc)
+
+
 def sm8x_mm_nvfp4_svdquant(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -824,11 +851,7 @@ def sm8x_mm_nvfp4_svdquant(
         inputs,
     )
     chosen(inputs=inputs, tactic=tactic)
-    acc += d.float() @ l1.float().t()
-    acc *= alpha.reshape(1)
-    if bias is not None:
-        acc += bias.float()
-    out.copy_(acc)
+    _svdquant_epilogue(acc, d, l1, alpha, bias, out)
 
 
 @functools.cache

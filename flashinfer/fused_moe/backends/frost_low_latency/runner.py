@@ -132,10 +132,10 @@ class FrostLowLatencyRunner(MoERunner):
                 "frost_low_latency requires SM80, SM86, SM87, SM89, SM90, SM100, "
                 "SM103, SM107 or SM120"
             )
-        # SM8x takes the SM100-family MX top_k <= E range: FMA routes beyond
+        # SM8x and SM90 take the SM100-family MX top_k <= E range: FMA routes beyond
         # 32 per token run in chunks reduced by the Tensor Core combine.
         wide_mx = (
-            sm8x
+            (sm8x or arch == (9, 0))
             and self.config.quant.activation is QuantFormat.MXFP8
             and self.config.routing.top_k <= self.config.routing.num_experts
         )
@@ -148,20 +148,6 @@ class FrostLowLatencyRunner(MoERunner):
         ):
             raise NotImplementedError(
                 "Frost MX with top_k > num_experts requires top_k <= 32"
-            )
-        if (
-            arch == (9, 0)
-            and not self._fp4_weight_only
-            and self.config.quant.weight
-            not in (
-                QuantFormat.BF16,
-                QuantFormat.FP16,
-                QuantFormat.FP8PerTensor,
-                QuantFormat.DeepSeekFp8,
-            )
-        ):
-            raise NotImplementedError(
-                "Frost SM90 supports BF16, FP16, per-tensor FP8, DeepSeek FP8 and packed-four-bit-weight/16-bit-activation FMA only"
             )
         name, _ = lower_activation(self.config.activation)
         if self.config.quant.weight in (

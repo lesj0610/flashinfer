@@ -454,7 +454,7 @@ def _prepare_cute_dsl(
         return _prepare_cute_dsl_sm12x(b, b_descale, alpha, block_size)
     else:
         raise NotImplementedError(
-            "cute-dsl w4a16 GEMM only supports SM100/103/107 and SM12x; "
+            "cute-dsl w4a16 GEMM only supports SM90, SM100/103/107 and SM12x; "
             f"got {major}.{minor}"
         )
 

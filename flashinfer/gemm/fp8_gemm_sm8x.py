@@ -492,7 +492,7 @@ def _groupwise_tuning_config(gm: int, out_index: int = 4) -> TuningConfig:
     )
 
 
-def sm8x_gemm_fp8_nt_groupwise(
+def _groupwise_operands(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: torch.Tensor,
@@ -502,14 +502,12 @@ def sm8x_gemm_fp8_nt_groupwise(
     mma_sm: int,
     scale_granularity_mnk: Tuple[int, int, int],
     backend: str,
-) -> None:
-    """``gemm_fp8_nt_groupwise`` (``gemm_fp8_nt_blockscaled``) on SM8x after the backend's
-    requirement check, with its SM100+ operand contract: ``cutlass`` reads the scales in
-    ``scale_major_mode`` (K: ``a_scale`` ``(M / gm, K / 128)``, ``b_scale`` ``(N / 128, K /
-    128)``; MN: their transposes), ``trtllm`` the scales' memory as ``(K / 128, M)`` and ``(N /
-    128, K / 128)`` row-major, ``cutile`` K-major scales of exactly those shapes."""
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The SM100+ operand contract of ``gemm_fp8_nt_groupwise`` (``sm8x_gemm_fp8_nt_groupwise``;
+    SM90 shares it): the checks, and the scales as ``(M / gm, K / 128)`` and ``(N / 128, K /
+    128)``."""
     m, k = (int(x) for x in a.shape)
-    n, nka, gm = int(b.shape[0]), -(-k // 128), int(scale_granularity_mnk[0])
+    n, nka = int(b.shape[0]), -(-k // 128)
     _one_device(_DEV_FP8, a, b, a_scale, b_scale, out)
     # cutlass reads b in a's dtype, trtllm and cutile take e4m3
     if (
@@ -561,6 +559,29 @@ def sm8x_gemm_fp8_nt_groupwise(
             raise ValueError(f"Unsupported Scale Major Mode: {scale_major_mode}")
         if scale_major_mode == "MN":
             a_scale, b_scale = a_scale.t(), b_scale.t()
+    return a_scale, b_scale
+
+
+def sm8x_gemm_fp8_nt_groupwise(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor,
+    scale_major_mode: Optional[str],
+    mma_sm: int,
+    scale_granularity_mnk: Tuple[int, int, int],
+    backend: str,
+) -> None:
+    """``gemm_fp8_nt_groupwise`` (``gemm_fp8_nt_blockscaled``) on SM8x after the backend's
+    requirement check, with its SM100+ operand contract: ``cutlass`` reads the scales in
+    ``scale_major_mode`` (K: ``a_scale`` ``(M / gm, K / 128)``, ``b_scale`` ``(N / 128, K /
+    128)``; MN: their transposes), ``trtllm`` the scales' memory as ``(K / 128, M)`` and ``(N /
+    128, K / 128)`` row-major, ``cutile`` K-major scales of exactly those shapes."""
+    a_scale, b_scale = _groupwise_operands(
+        a, b, a_scale, b_scale, out, scale_major_mode, mma_sm, scale_granularity_mnk, backend
+    )  # fmt: skip
+    m, n, gm = int(a.shape[0]), int(b.shape[0]), int(scale_granularity_mnk[0])
     if m == 0 or n == 0:
         return
     runner = Sm8xFp8GroupwiseRunner(gm)
@@ -571,7 +592,7 @@ def sm8x_gemm_fp8_nt_groupwise(
     chosen(inputs=inputs, tactic=tactic)
 
 
-def sm8x_group_gemm_fp8_nt_groupwise(
+def _group_groupwise_operands(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: torch.Tensor,
@@ -581,11 +602,10 @@ def sm8x_group_gemm_fp8_nt_groupwise(
     scale_granularity_mnk: Tuple[int, int, int],
     scale_major_mode: str,
     backend: str,
-) -> None:
-    """``group_gemm_fp8_nt_groupwise`` on SM8x after its problem-size check, with its SM100+
-    operand contract: ``trtllm`` reads the scales in ``scale_major_mode`` (K: ``a_scale``
-    ``(cum_m / gm, K / 128)``, ``b_scale`` ``(batch, N / 128, K / 128)``; MN: their
-    transposes), ``cutile`` K-major e4m3 scales of its granularity's exact shapes."""
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The SM100+ operand contract of ``group_gemm_fp8_nt_groupwise``
+    (``sm8x_group_gemm_fp8_nt_groupwise``; SM90 shares it): the checks, and the scales as
+    ``(cum_m / gm, K / 128)`` and ``(batch, N / 128, K / 128)``."""
     cum_m, k = int(a.shape[0]), int(a.shape[-1])
     groups, n = int(b.shape[0]), int(b.shape[1])
     nka = -(-k // 128)
@@ -648,6 +668,28 @@ def sm8x_group_gemm_fp8_nt_groupwise(
             raise ValueError(f"Unsupported scale granularity: {(gm, n_g, k_g)}")
         if scale_major_mode == "MN":
             a_scale, b_scale = a_scale.t(), b_scale.transpose(1, 2)
+    return a_scale, b_scale
+
+
+def sm8x_group_gemm_fp8_nt_groupwise(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    m_indptr: torch.Tensor,
+    out: torch.Tensor,
+    scale_granularity_mnk: Tuple[int, int, int],
+    scale_major_mode: str,
+    backend: str,
+) -> None:
+    """``group_gemm_fp8_nt_groupwise`` on SM8x after its problem-size check, with its SM100+
+    operand contract: ``trtllm`` reads the scales in ``scale_major_mode`` (K: ``a_scale``
+    ``(cum_m / gm, K / 128)``, ``b_scale`` ``(batch, N / 128, K / 128)``; MN: their
+    transposes), ``cutile`` K-major e4m3 scales of its granularity's exact shapes."""
+    a_scale, b_scale = _group_groupwise_operands(
+        a, b, a_scale, b_scale, m_indptr, out, scale_granularity_mnk, scale_major_mode, backend
+    )  # fmt: skip
+    cum_m, groups, gm = int(a.shape[0]), int(b.shape[0]), int(scale_granularity_mnk[0])
     if cum_m == 0 or groups == 0:
         return
     _run_group_groupwise(a, b, a_scale, b_scale, m_indptr, out, gm)
@@ -695,7 +737,7 @@ def sm8x_grouped_mm_fp8(
     return out
 
 
-def sm8x_ragged_block_scaled_bmm(
+def _ragged_block_operands(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: Optional[torch.Tensor],
@@ -704,11 +746,12 @@ def sm8x_ragged_block_scaled_bmm(
     max_m_device: Optional[torch.Tensor],
     out_dtype: Optional[torch.dtype],
     segment_alignment: int,
-) -> torch.Tensor:
-    """``ragged_block_scaled_bmm`` on SM8x after its requirement check, with the cuTile
-    backend's operand contract: ``a`` ``(total_m, K)``, ``b`` ``(Q, N, K)``, the FP32 block
-    scales ``a_scale`` ``(total_m, K / VEC)`` (or None) and ``b_scale`` ``(Q, N / VEC, K /
-    VEC)``; VEC a multiple of 128 dividing N and K here."""
+) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    """The cuTile operand contract of ``ragged_block_scaled_bmm`` (SM8x and SM90 share it):
+    ``a`` ``(total_m, K)``, ``b`` ``(Q, N, K)``, the FP32 block scales ``a_scale`` ``(total_m,
+    K / VEC)`` (or None) and ``b_scale`` ``(Q, N / VEC, K / VEC)``; VEC a multiple of 128
+    dividing N and K here. Returns the output and the scales per 128 elements (None: nothing
+    to compute)."""
     _contiguous(
         ("A matrix", a), ("B matrix", b), ("A scale matrix", a_scale),
         ("B scale matrix", b_scale), ("m_indptr", m_indptr),
@@ -751,13 +794,13 @@ def sm8x_ragged_block_scaled_bmm(
     _one_device(_DEV_FP8, a, b, *scales)
     if vec % 128 or n % vec or k % vec or out_dtype not in _OUT:
         raise NotImplementedError(
-            "ragged_block_scaled_bmm on SM8x requires block scales of a multiple of 128 "
+            "ragged_block_scaled_bmm on SM8x / SM90 requires block scales of a multiple of 128 "
             f"dividing N and K, a bfloat16, float16 or float32 output; got VEC={vec}, "
             f"N={n}, K={k}, out_dtype={out_dtype}."
         )
     out = torch.empty((total_m, n), dtype=out_dtype, device=a.device)
     if total_m == 0 or q == 0 or n == 0:
-        return out
+        return out, None
     j = vec // 128  # each 128-element step's scale repeated
     if a_scale is None:
         a_scale = _ones(a.device).expand(total_m, k // 128)
@@ -765,7 +808,25 @@ def sm8x_ragged_block_scaled_bmm(
         a_scale = a_scale.repeat_interleave(j, 1)
     if j > 1:
         b_scale = b_scale.repeat_interleave(j, 1).repeat_interleave(j, 2)
-    _run_group_groupwise(a, b, a_scale, b_scale, m_indptr, out, 1)
+    return out, (a_scale, b_scale)
+
+
+def sm8x_ragged_block_scaled_bmm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: Optional[torch.Tensor],
+    b_scale: torch.Tensor,
+    m_indptr: torch.Tensor,
+    max_m_device: Optional[torch.Tensor],
+    out_dtype: Optional[torch.dtype],
+    segment_alignment: int,
+) -> torch.Tensor:
+    """``ragged_block_scaled_bmm`` on SM8x after its requirement check."""
+    out, scales = _ragged_block_operands(
+        a, b, a_scale, b_scale, m_indptr, max_m_device, out_dtype, segment_alignment
+    )
+    if scales is not None:
+        _run_group_groupwise(a, b, *scales, m_indptr, out, 1)
     return out
 
 
@@ -1057,7 +1118,7 @@ def _nt_only(transpose_a: bool, transpose_b: bool) -> None:
         )
 
 
-def sm8x_masked_scaled_bmm(
+def _masked_scaled_operands(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: torch.Tensor,
@@ -1068,9 +1129,10 @@ def sm8x_masked_scaled_bmm(
     transpose_a: bool,
     transpose_b: bool,
     out_dtype: Optional[torch.dtype],
-) -> torch.Tensor:
-    """``masked_scaled_bmm`` on SM8x after the cuTile backend's checks (its module needs
-    ``cuda.tile``): ``c[q, :masked_m[q]] = a[q] @ b[q]^T``, ``c[q]``'s other rows unwritten."""
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """The cuTile operand checks of ``masked_scaled_bmm`` (SM8x and SM90 share them). Returns
+    ``c``, the tensor the GEMM writes (FP32 for an ``out_dtype`` it lacks), ``masked_m`` and the
+    two operands' flat scale bytes."""
     q, m, k_a = (
         a.shape[0],
         a.shape[2 if transpose_a else 1],
@@ -1122,10 +1184,33 @@ def sm8x_masked_scaled_bmm(
                 f"max_m_device must be on {a.device}; got {max_m_device.device}."
             )
     c = torch.empty((q, m, n), device=a.device, dtype=out_dtype)
-    if c.numel() == 0:
-        return c
     t = c if out_dtype in _OUT else torch.empty_like(c, dtype=torch.float32)
     sf = (a_scale.reshape(-1).view(torch.uint8), b_scale.reshape(-1).view(torch.uint8))
+    return c, t, masked_m, sf
+
+
+def sm8x_masked_scaled_bmm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    block_scale_type: str,
+    max_m_device: Optional[torch.Tensor],
+    transpose_a: bool,
+    transpose_b: bool,
+    out_dtype: Optional[torch.dtype],
+) -> torch.Tensor:
+    """``masked_scaled_bmm`` on SM8x after the cuTile backend's checks (its module needs
+    ``cuda.tile``): ``c[q, :masked_m[q]] = a[q] @ b[q]^T``, ``c[q]``'s other rows unwritten."""
+    c, t, masked_m, sf = _masked_scaled_operands(
+        a, b, a_scale, b_scale, masked_m, block_scale_type, max_m_device,
+        transpose_a, transpose_b, out_dtype,
+    )  # fmt: skip
+    if c.numel() == 0:
+        return c
+    q, m, n = c.shape
+    k_a = a.shape[2]
     if block_scale_type == "mxfp8":
         _tuned_mxfp8("masked_scaled_bmm_sm8x", True, [a, b, *sf, masked_m, t])
     else:
@@ -1141,7 +1226,7 @@ def sm8x_masked_scaled_bmm(
     return c
 
 
-def sm8x_ragged_scaled_bmm(
+def _ragged_scaled_operands(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scale: torch.Tensor,
@@ -1153,10 +1238,15 @@ def sm8x_ragged_scaled_bmm(
     swizzled_layout_a: bool,
     a_global_scale: Optional[torch.Tensor],
     b_global_scale: Optional[torch.Tensor],
-) -> torch.Tensor:
-    """``ragged_scaled_bmm`` on SM8x after the cuTile backend's checks (its module needs
-    ``cuda.tile``): FP32 ``c[m_indptr[q] : m_indptr[q + 1]] = (a @ b[q]^T) / (a_global_scale
-    b_global_scale[q])``, the other rows unwritten."""
+) -> Tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[Tuple[torch.Tensor, torch.Tensor]],
+]:
+    """The cuTile operand checks of ``ragged_scaled_bmm`` (SM8x and SM90 share them). Returns
+    ``c``, the nondecreasing segment offsets, each segment's ``1 / (a_global_scale
+    b_global_scale[q])`` and the two operands' flat scale bytes (None: nothing to compute)."""
     total_m, k_a = a.shape
     q, n, k_b = b.shape
     if block_scale_type not in ("nvfp4", "mxfp4", "mxfp8", "mixed"):
@@ -1195,7 +1285,7 @@ def sm8x_ragged_scaled_bmm(
         raise ValueError("incompatible a_scale K dim")
     c = torch.empty((total_m, n), device=a.device, dtype=torch.float32)
     if q == 0 or c.numel() == 0:
-        return c
+        return c, None, None, None
     ip = torch.cummax(m_indptr.clamp(0, total_m).long(), 0).values
     # the cuTile kernel's 1 / (a_gs b_gs)
     gs = torch.ones(q, dtype=torch.float32, device=a.device)
@@ -1208,6 +1298,32 @@ def sm8x_ragged_scaled_bmm(
         bg = _ones(a.device) if b_global_scale is None else b_global_scale.reshape(-1)
         gs = (1.0 / (ag.float() * bg.float())).expand(q).contiguous()
     sf = (a_scale.reshape(-1).view(torch.uint8), b_scale.reshape(-1).view(torch.uint8))
+    return c, ip, gs, sf
+
+
+def sm8x_ragged_scaled_bmm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    m_indptr: torch.Tensor,
+    block_scale_type: str,
+    transpose_a: bool,
+    transpose_b: bool,
+    swizzled_layout_a: bool,
+    a_global_scale: Optional[torch.Tensor],
+    b_global_scale: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """``ragged_scaled_bmm`` on SM8x after the cuTile backend's checks (its module needs
+    ``cuda.tile``): FP32 ``c[m_indptr[q] : m_indptr[q + 1]] = (a @ b[q]^T) / (a_global_scale
+    b_global_scale[q])``, the other rows unwritten."""
+    c, ip, gs, sf = _ragged_scaled_operands(
+        a, b, a_scale, b_scale, m_indptr, block_scale_type, transpose_a,
+        transpose_b, swizzled_layout_a, a_global_scale, b_global_scale,
+    )  # fmt: skip
+    if ip is None:
+        return c
+    total_m, q = c.shape[0], b.shape[0]
     if block_scale_type == "mxfp8":
         seg = torch.searchsorted(ip, torch.arange(total_m, device=a.device), right=True)
         _tuned_mxfp8("ragged_scaled_bmm_sm8x", False, [a, b, *sf, seg - 1, c])
