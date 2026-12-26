@@ -746,8 +746,10 @@ def get_fp4_quantization_module(backend: str = "100"):
         padded_k = round_up(scale_k, 4)
         padded_k_int32 = padded_k // 4
         padded_m = round_up(m, 128)
-        output = torch.empty(l, m, k // 2, device=device, dtype=torch.uint8)
-        output_scales = torch.empty(
+        # The kernel writes the rows of mask only; the SM90 masked GEMM copies whole buffers.
+        alloc = torch.zeros if backend == "90" else torch.empty
+        output = alloc(l, m, k // 2, device=device, dtype=torch.uint8)
+        output_scales = alloc(
             l, padded_m, padded_k_int32, device=device, dtype=torch.int32
         )
 
@@ -839,8 +841,10 @@ def get_fp4_quantization_module(backend: str = "100"):
         padded_k = round_up(scale_k, 4)
         padded_k_int32 = padded_k // 4
         padded_m = round_up(m, 128)
-        output = torch.empty(l, m, k // 2, device=device, dtype=torch.uint8)
-        output_scales = torch.empty(
+        # The kernel writes the rows of mask only; the SM90 masked GEMM copies whole buffers.
+        alloc = torch.zeros if backend == "90" else torch.empty
+        output = alloc(l, m, k // 2, device=device, dtype=torch.uint8)
+        output_scales = alloc(
             l, padded_m, padded_k_int32, device=device, dtype=torch.int32
         )
 
