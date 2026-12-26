@@ -161,10 +161,9 @@ def _keyed(
     keys = torch.where((keys >= 0) & (keys < groups), keys.long(), groups)
     order = torch.argsort(keys, stable=True)
     offsets = torch.searchsorted(keys[order], torch.arange(groups + 1, device=a.device))
-    packed = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+    packed = out[order]
     _grouped(a[order], b, rows[order], b_scale, offsets, packed)
-    result = torch.empty_like(packed).index_copy_(0, order, packed)
-    out.copy_(torch.where((keys < groups)[:, None], result, out))
+    out.index_copy_(0, order, packed)
 
 
 def sm90_group_gemm_fp8_nt_groupwise(

@@ -206,7 +206,8 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
                     "NVFP4 output requires c_tensor_gpu, out_scale_tensor_gpu "
                     "and out_global_scale_tensor_gpu"
                 )
-            c_tensor_gpu = torch.empty(
+            # the SM90 store reads the rows it keeps
+            c_tensor_gpu = (torch.zeros if sm90 else torch.empty)(
                 (l, m, c_n), dtype=c_t, device=a_tensor_gpu.device
             )
         assert enable_dst_signals == (dst_signals_tensor_gpu is not None)
@@ -260,7 +261,8 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         al = None if alpha is None else _at(alpha, alpha_t, (nl,))[sl].float()
 
         def gemm(dst: torch.Tensor, scale: Optional[torch.Tensor]) -> None:
-            """``dst`` (masked rows) ``= scale (tok @ wt^T)``, ``scale`` FP4 only."""
+            """``dst`` (masked rows) ``= scale (tok @ wt^T)``, ``scale`` FP4 only. On SM90 the
+            contiguous ``dst``'s other rows get arbitrary values."""
             if not fp4 and not sm90:
                 st = (
                     _restack(s_tok, l, big, rk, 128, inverse=True)
@@ -298,9 +300,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
                 from ..sm90_fp4_dense import sm90_masked_rows_gemm
 
                 kind = "mxfp8" if not fp4 else "mxfp4" if fmt else "nvfp4"
-                v = torch.empty((l, big, small), dtype=dst.dtype, device=dev)
-                sm90_masked_rows_gemm(kind, x, w, st, s_wt, mm, scale, v)
-                _masked_store(dst, v, keep)
+                sm90_masked_rows_gemm(kind, x, w, st, s_wt, mm, scale, dst)
                 return
             starts = torch.arange(l, device=dev) * big
             asf_off = torch.arange(l, dtype=torch.int32, device=dev) * (
@@ -327,7 +327,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
 
         if not gated:
             if c_t in _OUT:
-                if fp4 or al is None:
+                if not sm90 and (fp4 or al is None):
                     gemm(out, al)
                 else:
                     _masked_store(out, plain(c_t), keep)

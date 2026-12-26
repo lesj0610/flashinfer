@@ -15160,7 +15160,9 @@ def group_deepgemm_fp8_nt_groupwise(
 
     if out is None:
         out_dtype = out_dtype or torch.bfloat16
-        out = torch.empty(a.shape[0], b.shape[1], dtype=out_dtype, device=a.device)
+        # SM90 reads the rows of no group
+        alloc = torch.zeros if get_compute_capability(a.device)[0] == 9 else torch.empty
+        out = alloc(a.shape[0], b.shape[1], dtype=out_dtype, device=a.device)
 
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM
         from .fp8_gemm_sm8x import sm8x_deepgemm_fp8_nt_groupwise
@@ -15703,7 +15705,9 @@ def batch_deepgemm_fp8_nt_groupwise(
 
     if out is None:
         out_dtype = out_dtype or torch.bfloat16
-        out = torch.empty(
+        # SM90 reads the rows past each mask
+        alloc = torch.zeros if get_compute_capability(a.device)[0] == 9 else torch.empty
+        out = alloc(
             a.shape[0], a.shape[1], b.shape[1], dtype=out_dtype, device=a.device
         )
 
