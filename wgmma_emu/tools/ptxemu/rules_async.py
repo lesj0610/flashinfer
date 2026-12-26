@@ -1107,6 +1107,10 @@ def _rw_tensor(stmt: Stmt, ctx: Ctx, reduce: bool) -> list[str]:
         if _ins.chk_on(ctx):
             lch, ch = _ins.chk_hdr(ctx)
             out += lch + ctx.call(
+                _ins.LIB["chk_tmap_use"],
+                [("b32", ch), ("b64", tmap), ("b32", _hex(flags))],
+            )
+            out += ctx.call(
                 _ins.LIB["chk_tma_write"],
                 [("b32", ch), ("b32", dst), ("b64", tmap), ("b32", _hex(flags))],
             )
@@ -1146,6 +1150,10 @@ def _rw_tensor(stmt: Stmt, ctx: Ctx, reduce: bool) -> list[str]:
     if _ins.chk_on(ctx):
         lch, ch = _ins.chk_hdr(ctx)
         chk_tma_pre += lch + ctx.call(
+            _ins.LIB["chk_tmap_use"],
+            [("b32", ch), ("b64", tmap), ("b32", _hex(flags))],
+        )
+        chk_tma_pre += ctx.call(
             _ins.LIB["chk_tma_read"],
             [("b32", ch), ("b32", src), ("b64", tmap), ("b32", _hex(flags))],
         )
@@ -1477,7 +1485,7 @@ def _rw_tensormap(stmt: Stmt, ctx: Ctx) -> list[str]:
         l1, t = _tmap_addr(ctx, ops[0], space, what)
         l2, nv = _val64(ctx, val, what)
         cls = ALLOC_CLASS[alloc] if alloc else 0
-        return [
+        out_rep = [
             *l1,
             *l2,
             *ctx.call(
@@ -1491,6 +1499,12 @@ def _rw_tensormap(stmt: Stmt, ctx: Ctx) -> list[str]:
                 ],
             ),
         ]
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out_rep += lch + ctx.call(
+                _ins.LIB["chk_tmap_dirty"], [("b32", ch), ("b64", t)]
+            )
+        return out_rep
 
     if op == "cp_fenceproxy":
         toks2 = toks[1:]
@@ -1516,12 +1530,16 @@ def _rw_tensormap(stmt: Stmt, ctx: Ctx) -> list[str]:
             ctx.error(f"{what}: size must be the constant 128")
         l1, dst = _gen(ctx, ops[0], "global")
         l2, src = _smem(ctx, ops[1], "shared::cta")
-        return [
+        out_cp = [
             *l1,
             *l2,
             *ctx.call(LIB["tmap_copy"], [("b64", dst), ("b32", src), ("b32", "128")]),
             f"fence.acq_rel.{SCOPE_MAP[q['scope']]};",
         ]
+        if _ins.chk_on(ctx):
+            lch, ch = _ins.chk_hdr(ctx)
+            out_cp += lch + ctx.call(_ins.LIB["chk_tmap_release"], [("b32", ch)])
+        return out_cp
 
     if op == "query":
         q = _classify(
@@ -1634,11 +1652,21 @@ def _rw_fence(stmt: Stmt, ctx: Ctx) -> list[str]:
                 parse_address(ops[0])
                 if not _is_imm(ops[1]) or parse_int(ops[1]) != 128:
                     ctx.error(f"{what}: size must be the constant 128")
+                out_tm = [f"fence.acq_rel.{sc};"]
+                if _ins.chk_on(ctx):
+                    la, tmap_g = _tmap_addr(ctx, ops[0], None, what)
+                    lch, ch = _ins.chk_hdr(ctx)
+                    out_tm += la + lch + ctx.call(
+                        _ins.LIB["chk_tmap_acquire"], [("b32", ch), ("b64", tmap_g)]
+                    )
+                return out_tm
             else:
                 _expect_ops(ctx, stmt, 0, what)
-            # The tensor-map proxy is emulated with generic loads (lib_async.cu tmap_read), so a
-            # generic acq_rel fence at the same scope gives the required ordering.
-            return [f"fence.acq_rel.{sc};"]
+                out_tm = [f"fence.acq_rel.{sc};"]
+                if _ins.chk_on(ctx):
+                    lch, ch = _ins.chk_hdr(ctx)
+                    out_tm += lch + ctx.call(_ins.LIB["chk_tmap_release"], [("b32", ch)])
+                return out_tm
         if kind == "async::generic":
             q = _classify(
                 ctx,

@@ -104,6 +104,10 @@ LIB = {
     "chk_wgmma_wait": "wgemu_chk_wgmma_wait",
     "chk_mbar_arrive": "wgemu_chk_mbar_arrive",
     "chk_mbar_wait": "wgemu_chk_mbar_wait",
+    "chk_tmap_dirty": "wgemu_chk_tmap_dirty",
+    "chk_tmap_release": "wgemu_chk_tmap_release",
+    "chk_tmap_acquire": "wgemu_chk_tmap_acquire",
+    "chk_tmap_use": "wgemu_chk_tmap_use",
 }
 
 _TYPE_BYTES = {

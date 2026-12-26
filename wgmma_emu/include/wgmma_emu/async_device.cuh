@@ -239,6 +239,7 @@
 #define WGEMU_CHK_MBAR_SNAP_CAP 32u
 #define WGEMU_CHK_SNAP_RANGE_CAP 16u
 #define WGEMU_CHK_FORBID_CAP 8u
+#define WGEMU_CHK_TMAP_CAP 8u
 // Proxy state encoding (per 16 B SMEM chunk)
 #define WGEMU_CHK_ST_VISIBLE 0u
 #define WGEMU_CHK_ST_DIRTY 0x10000u
@@ -247,7 +248,7 @@
 #define WGEMU_CHK_S_CLAIMED 0u
 #define WGEMU_CHK_S_LOCK 4u
 #define WGEMU_CHK_S_SNAP_CUR 8u
-#define WGEMU_CHK_S_VIOL 12u         // CTA-wide dedup bitmask (bit0 missing, bit1 after-sync)
+#define WGEMU_CHK_S_VIOL 12u         // CTA-wide dedup bitmask (0:miss 1:after 2..4:ovf 5..6:tmap)
 #define WGEMU_CHK_S_WG_GROUP 16u     // 8 * 4 = 32 B -> 48
 #define WGEMU_CHK_S_PROXY 64u        // 16384 * 4 = 65536 B -> 65600
 #define WGEMU_CHK_S_DMIN 65600u      // 1024 * 2 = 2048 B -> 67648
@@ -257,6 +258,7 @@
 #define WGEMU_CHK_S_WG_LIVE 73792u   // 8 * 32 * 16 = 4096 B -> 77888
 #define WGEMU_CHK_S_SNAPS 77888u     // 32 * 144 = 4608 B -> 82496
 #define WGEMU_CHK_S_FORBID 82496u    // 1024 * 36 = 36864 B -> 119360
+#define WGEMU_CHK_S_TMAP 119360u     // 8 * 16 = 128 B -> 119488 ({u64 addr, u32 state, u32 pad})
 #define WGEMU_CHK_SLOT_BYTES 119552u // rounded up to 256 B boundary
 
 // mbarrier word layout.

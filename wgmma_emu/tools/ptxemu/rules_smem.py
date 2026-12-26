@@ -747,6 +747,13 @@ def _find_ok64(F: _F) -> None:
                 dst = st.operands[0].strip()
                 if src in used and dst not in defs:
                     continue
+            if head == "ldmatrix" and sh and len(st.operands) == 2:
+                try:
+                    base, _ = parse_address(st.operands[1])
+                except TranslateError:
+                    base = None
+                if base in used and used == {base}:
+                    continue
             bad |= used
     F.ok64 = set(defs) - bad
     for r, st in defs.items():
@@ -876,6 +883,112 @@ def _rw_isspacep_shared(F: _F, st: Stmt) -> list[str]:
     return _guarded(F, st, lines)
 
 
+def _rw_ldmatrix_e4(F: _F, st: Stmt, dyn_base: int) -> list[str]:
+    """Lower ldmatrix.sync.aligned.m8n8{.trans}.{x1,x2,x4}{.shared|.shared::cta}.b16 to
+    warp shuffles + bounds-checked global loads from the E4 shadow slot."""
+    ctx = F.fp.ctx
+    toks = st.opcode.split(".")
+    known = {
+        "ldmatrix",
+        "sync",
+        "aligned",
+        "m8n8",
+        "x1",
+        "x2",
+        "x4",
+        "trans",
+        "shared",
+        "shared::cta",
+        "b16",
+    }
+    if not set(toks) <= known or not {"sync", "aligned", "m8n8", "b16"} <= set(toks):
+        _fail(F, f"unsupported ldmatrix form {st.opcode}", st)
+    nums = [t for t in toks if t in ("x1", "x2", "x4")]
+    if len(nums) != 1 or len(st.operands) != 2:
+        _fail(F, f"malformed ldmatrix {st.opcode}", st)
+    num = int(nums[0][1:])
+    dsts = core.parse_vector(st.operands[0])
+    if len(dsts) != num:
+        _fail(F, f"ldmatrix expected {num} destination registers, got {len(dsts)}", st)
+    try:
+        base, off = parse_address(st.operands[1])
+    except TranslateError as e:
+        _fail(F, f"unsupported ldmatrix address {st.operands[1]!r}: {e}", st)
+        raise
+    B = _reg_BW(F, "B")
+    W = _reg_BW(F, "W")
+    n = ctx.new_reg
+    lines: list[str] = []
+    sa = n("b32")
+    if base == "":
+        lines.append(f"mov.u32 \t{sa}, {off};")
+    elif not base.startswith("%"):
+        v = F.vars.get(base)
+        if v is None:
+            _fail(F, f"ldmatrix symbol {base} is not a shared variable", st)
+            raise AssertionError
+        lines.append(f"mov.u32 \t{sa}, {v.off + off};")
+    else:
+        bits = ctx.reg_bits(base)
+        if bits == 32:
+            lines.append(f"mov.b32 \t{sa}, {base};")
+        elif bits == 64:
+            lines.append(f"cvt.u32.u64 \t{sa}, {base};")
+        else:
+            _fail(F, f"ldmatrix address register {base} has invalid width {bits}", st)
+        if off:
+            lines.append(f"add.s32 \t{sa}, {sa}, {off};")
+    ln, g, q = n("b32"), n("b32"), n("b32")
+    lines += [
+        f"mov.u32 \t{ln}, %laneid;",
+        f"shr.u32 \t{g}, {ln}, 2;",
+        f"and.b32 \t{q}, {ln}, 3;",
+    ]
+    def _checked_global_ptr(addr32: str, width: int) -> str:
+        a64, e64, g64 = n("b64"), n("b64"), n("b64")
+        p_lo, p_hi = n("pred"), n("pred")
+        lines.extend([
+            f"cvt.u64.u32 \t{a64}, {addr32};",
+            f"setp.lt.s64 \t{p_lo}, {a64}, {E4_ORIGIN};",
+            f"add.s64 \t{e64}, {a64}, {width};",
+            f"setp.gt.s64 \t{p_hi}, {e64}, {W};",
+            f"or.pred \t{p_lo}, {p_lo}, {p_hi};",
+            f"@{p_lo} trap;",
+            f"add.s64 \t{g64}, {B}, {a64};",
+        ])
+        F.count("checks")
+        return g64
+    if "trans" not in toks:
+        q4 = n("b32")
+        lines.append(f"shl.b32 \t{q4}, {q}, 2;")
+        for i, d in enumerate(dsts):
+            src_lane, ra, ad = n("b32"), n("b32"), n("b32")
+            lines += [
+                f"add.u32 \t{src_lane}, {g}, {8 * i};",
+                f"shfl.sync.idx.b32 \t{ra}, {sa}, {src_lane}, 31, -1;",
+                f"add.u32 \t{ad}, {ra}, {q4};",
+            ]
+            gp = _checked_global_ptr(ad, 4)
+            lines.append(f"ld.global.b32 \t{d}, [{gp}];")
+    else:
+        q2, g2 = n("b32"), n("b32")
+        lines += [f"shl.b32 \t{q2}, {q}, 1;", f"shl.b32 \t{g2}, {g}, 1;"]
+        for i, d in enumerate(dsts):
+            hs = [n("b16"), n("b16")]
+            for k in range(2):
+                src_lane, ra, ad = n("b32"), n("b32"), n("b32")
+                lines += [
+                    f"add.u32 \t{src_lane}, {q2}, {8 * i + k};",
+                    f"shfl.sync.idx.b32 \t{ra}, {sa}, {src_lane}, 31, -1;",
+                    f"add.u32 \t{ad}, {ra}, {g2};",
+                ]
+                gp = _checked_global_ptr(ad, 2)
+                lines.append(f"ld.global.b16 \t{hs[k]}, [{gp}];")
+            lines.append(f"mov.b32 \t{d}, {{{hs[0]}, {hs[1]}}};")
+    F.count("ldmatrix")
+    return _guarded(F, st, lines)
+
+
 def _rw_stmt(F: _F, st: Stmt, dyn_base: int, entry_hooks: bool) -> list:
     ctx = F.fp.ctx
     toks = st.opcode.split(".")
@@ -912,6 +1025,8 @@ def _rw_stmt(F: _F, st: Stmt, dyn_base: int, entry_hooks: bool) -> list:
     if sh:
         if head in ("ld", "st", "atom", "red") and len(sh) == 1:
             return _rw_access(F, st, dyn_base)
+        if head == "ldmatrix" and len(sh) == 1 and sh[0] in ("shared", "shared::cta"):
+            return _rw_ldmatrix_e4(F, st, dyn_base)
         if head == "cvta" and len(sh) == 1 and sh[0] in ("shared", "shared::cta"):
             return _rw_cvta_shared(F, st, dyn_base)
         if head == "isspacep" and len(sh) == 1 and sh[0] in ("shared", "shared::cta"):

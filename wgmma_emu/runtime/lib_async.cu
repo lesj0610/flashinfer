@@ -2032,6 +2032,18 @@ WGEMU_DEV uint64_t chk_forbid_ptr(uint64_t slot, uint32_t tid) {
   return slot + WGEMU_CHK_S_FORBID + 36ull * tid;
 }
 
+WGEMU_DEV uint64_t chk_tmap_ptr(uint64_t slot, uint32_t i) {
+  return slot + WGEMU_CHK_S_TMAP + 16ull * i;
+}
+
+WGEMU_DEV void chk_report_once(uint64_t slot, uint32_t bit, const char* kind, uint32_t a,
+                               uint32_t b, uint32_t flags) {
+  const uint32_t mask = 1u << bit;
+  if ((atomicOr(reinterpret_cast<unsigned int*>(slot + WGEMU_CHK_S_VIOL), mask) & mask) == 0u) {
+    wgemu::async::report(kind, a, b, flags);
+  }
+}
+
 WGEMU_DEV uint32_t chk_ld_u16(uint64_t p) {
   return (uint32_t)wgemu::async::gen_ld(p, 2);
 }
@@ -2215,6 +2227,9 @@ __device__ __noinline__ void wgemu_chk_init(uint32_t hdr, uint64_t pool, uint32_
       gen_st(slot + WGEMU_CHK_S_VIOL, 4, 0u);
       for (uint32_t wg = 0u; wg < WGEMU_CHK_WG_MAX; ++wg) {
         gen_st(slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg, 4, 0u);
+      }
+      for (uint32_t ti = 0u; ti < WGEMU_CHK_TMAP_CAP; ++ti) {
+        gen_st(chk_tmap_ptr(slot, ti) + 8ull, 4, 0u);
       }
     }
   }
@@ -2412,6 +2427,7 @@ __device__ __noinline__ void wgemu_chk_wgmma_issue(uint32_t hdr, uint64_t adesc,
         return;
       }
     }
+    chk_report_once(slot, 2u, "chk-wg-live-overflow", wg, WGEMU_CHK_WG_LIVE_CAP, flags);
   };
   if (!rs) push_live(a_lo, a_hi);
   push_live(b_lo, b_hi);
@@ -2466,9 +2482,13 @@ __device__ __noinline__ void wgemu_chk_mbar_arrive(uint32_t hdr, uint32_t bar, u
   uint32_t los[WGEMU_CHK_SNAP_RANGE_CAP];
   uint32_t his[WGEMU_CHK_SNAP_RANGE_CAP];
   uint32_t cnt = 0u;
-  for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP && cnt < WGEMU_CHK_SNAP_RANGE_CAP; ++i) {
+  for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
     const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
     if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) continue;
+    if (cnt >= WGEMU_CHK_SNAP_RANGE_CAP) {
+      chk_report_once(slot, 3u, "chk-snap-range-overflow", wg, WGEMU_CHK_SNAP_RANGE_CAP, flags);
+      break;
+    }
     los[cnt] = (uint32_t)gen_ld(ep, 4);
     his[cnt] = (uint32_t)gen_ld(ep + 4ull, 4);
     ++cnt;
@@ -2521,16 +2541,21 @@ __device__ __noinline__ void wgemu_chk_mbar_wait(uint32_t hdr, uint32_t bar, uin
   uint32_t cnt = 0u;
   uint32_t los[WGEMU_CHK_FORBID_CAP];
   uint32_t his[WGEMU_CHK_FORBID_CAP];
-  for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP && cnt < WGEMU_CHK_FORBID_CAP; ++i) {
+  for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP; ++i) {
     const uint64_t sp = chk_snap_ptr(slot, i);
     const uint32_t sc = (uint32_t)gen_ld(sp + 8ull, 4);
     if (sc == 0u) continue;
     if ((uint32_t)gen_ld(sp, 4) != bar || (uint32_t)gen_ld(sp + 4ull, 4) != par) continue;
-    for (uint32_t k = 0u; k < sc && cnt < WGEMU_CHK_FORBID_CAP; ++k) {
+    for (uint32_t k = 0u; k < sc; ++k) {
+      if (cnt >= WGEMU_CHK_FORBID_CAP) {
+        chk_report_once(slot, 4u, "chk-forbid-overflow", bar, WGEMU_CHK_FORBID_CAP, flags);
+        break;
+      }
       los[cnt] = (uint32_t)gen_ld(sp + 16ull + 4ull * k, 4);
       his[cnt] = (uint32_t)gen_ld(sp + 16ull + 4ull * (WGEMU_CHK_SNAP_RANGE_CAP + k), 4);
       ++cnt;
     }
+    if (cnt >= WGEMU_CHK_FORBID_CAP) break;
   }
   chk_unlock(slot);
   const uint64_t fp = chk_forbid_ptr(slot, tid);
@@ -2538,6 +2563,83 @@ __device__ __noinline__ void wgemu_chk_mbar_wait(uint32_t hdr, uint32_t bar, uin
   for (uint32_t k = 0u; k < cnt; ++k) {
     gen_st(fp + 4ull + 4ull * k, 4, los[k]);
     gen_st(fp + 4ull + 4ull * (WGEMU_CHK_FORBID_CAP + k), 4, his[k]);
+  }
+}
+
+// ---- tensormap::generic proxy tracking (check mode, 0=clean 1=dirty 2=released) -------------
+__device__ __noinline__ void wgemu_chk_tmap_dirty(uint32_t hdr, uint64_t tmap) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  chk_lock(slot);
+  uint32_t free_i = WGEMU_CHK_TMAP_CAP;
+  for (uint32_t i = 0u; i < WGEMU_CHK_TMAP_CAP; ++i) {
+    const uint64_t tp = chk_tmap_ptr(slot, i);
+    const uint32_t st = (uint32_t)gen_ld(tp + 8ull, 4);
+    if (st != 0u && gen_ld(tp, 8) == tmap) {
+      gen_st(tp + 8ull, 4, 1u);
+      chk_unlock(slot);
+      return;
+    }
+    if (st == 0u && free_i == WGEMU_CHK_TMAP_CAP) free_i = i;
+  }
+  if (free_i < WGEMU_CHK_TMAP_CAP) {
+    const uint64_t tp = chk_tmap_ptr(slot, free_i);
+    gen_st(tp, 8, tmap);
+    gen_st(tp + 8ull, 4, 1u);
+  }
+  chk_unlock(slot);
+}
+
+__device__ __noinline__ void wgemu_chk_tmap_release(uint32_t hdr) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  chk_lock(slot);
+  for (uint32_t i = 0u; i < WGEMU_CHK_TMAP_CAP; ++i) {
+    const uint64_t tp = chk_tmap_ptr(slot, i);
+    if ((uint32_t)gen_ld(tp + 8ull, 4) == 1u) {
+      gen_st(tp + 8ull, 4, 2u);
+    }
+  }
+  chk_unlock(slot);
+}
+
+__device__ __noinline__ void wgemu_chk_tmap_acquire(uint32_t hdr, uint64_t tmap) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  chk_lock(slot);
+  for (uint32_t i = 0u; i < WGEMU_CHK_TMAP_CAP; ++i) {
+    const uint64_t tp = chk_tmap_ptr(slot, i);
+    if ((uint32_t)gen_ld(tp + 8ull, 4) == 2u && gen_ld(tp, 8) == tmap) {
+      gen_st(tp + 8ull, 4, 0u);
+    }
+  }
+  chk_unlock(slot);
+}
+
+__device__ __noinline__ void wgemu_chk_tmap_use(uint32_t hdr, uint64_t tmap, uint32_t flags) {
+  using namespace wgemu::async;
+  const uint64_t slot = chk_slot_get(hdr);
+  if (slot == 0ull) return;
+  uint32_t st = 0u;
+  chk_lock(slot);
+  for (uint32_t i = 0u; i < WGEMU_CHK_TMAP_CAP; ++i) {
+    const uint64_t tp = chk_tmap_ptr(slot, i);
+    const uint32_t s = (uint32_t)gen_ld(tp + 8ull, 4);
+    if (s != 0u && gen_ld(tp, 8) == tmap) {
+      st = s;
+      break;
+    }
+  }
+  chk_unlock(slot);
+  if (st == 1u) {
+    chk_report_once(slot, 5u, "tensormap-proxy-release-missing", (uint32_t)tmap,
+                    (uint32_t)(tmap >> 32), flags);
+  } else if (st == 2u) {
+    chk_report_once(slot, 6u, "tensormap-proxy-acquire-missing", (uint32_t)tmap,
+                    (uint32_t)(tmap >> 32), flags);
   }
 }
 

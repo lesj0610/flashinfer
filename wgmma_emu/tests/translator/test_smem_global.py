@@ -223,7 +223,7 @@ def test_e4_slots_changes_pool_size():
 @pytest.mark.parametrize(
     "body, why",
     [
-        ("\tldmatrix.sync.aligned.m8n8.x1.shared.b16 \t{%r2}, [%r1];\n", "ldmatrix"),
+        ("\tprefetch.shared.L1 \t[%r1];\n", "prefetch"),
     ],
 )
 def test_e4_fails_closed_on_generic_shared_forms(body, why):
@@ -232,6 +232,18 @@ def test_e4_fails_closed_on_generic_shared_forms(body, why):
     )
     with pytest.raises(TranslateError):
         translate(src, lib_src=LIB, smem_global=True, warn_stream=None)
+
+
+def test_e4_translates_ldmatrix_m8n8():
+    src = SHARED_KERNEL.replace(
+        "\tbar.sync \t0;\n",
+        "\tldmatrix.sync.aligned.m8n8.x1.shared.b16 \t{%r2}, [%r1];\n"
+        "\tldmatrix.sync.aligned.m8n8.x1.trans.shared.b16 \t{%r3}, [%r1];\n"
+        "\tbar.sync \t0;\n",
+    )
+    out, _ = e4(src)
+    assert "ldmatrix" not in out
+    assert "shfl.sync.idx.b32" in out
 
 
 def test_e4_translates_cvta_and_isspacep_shared():
