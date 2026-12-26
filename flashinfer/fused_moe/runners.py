@@ -5928,7 +5928,7 @@ class CuteDslRunner(MoERunner):
             tactic=tactic,
             swap_ab=self.swap_ab,
             quant_mode="w4a16" if w4a16 else "w4a4",
-            # SM100's finalize choice (W4A16's; the W4A4 path does not read it)
+            # SM100's finalize choice (W4A4 fuses the finalize for up to 4 tokens)
             use_fused_finalize=self.config.finalize.use_fused_finalize,
             **_cute_dsl_activation_kwargs(self.config.activation),
             **self._forward_kwargs,

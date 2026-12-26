@@ -954,7 +954,7 @@ def sm90_masked_scaled_bmm(
     out_dtype: Optional[torch.dtype],
 ) -> torch.Tensor:
     """``masked_scaled_bmm`` on SM90, as ``sm8x_masked_scaled_bmm``: ``c[q, :masked_m[q]] =
-    a[q] @ b[q]^T``, ``c[q]``'s other rows unwritten."""
+    a[q] @ b[q]^T``; ``c[q]``'s other rows hold arbitrary values."""
     from .fp8_gemm_sm8x import _masked_scaled_operands
 
     c, t, masked_m, sf = _masked_scaled_operands(

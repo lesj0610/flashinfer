@@ -736,7 +736,7 @@ struct Epilogue {
     };
 
     if constexpr (!kFqNvfp4) {
-      constexpr bool kAllowFinRed = kGemm2 && !epi::kW4a16 && std::is_same_v<T, __nv_bfloat16>;
+      constexpr bool kAllowFinRed = kG2VecStore && std::is_same_v<T, __nv_bfloat16>;
       bool fin_red = false;
       if constexpr (kAllowFinRed) fin_red = (ep.out_tiled == 2);
       bool g2_done = false;
@@ -838,7 +838,8 @@ struct Epilogue {
           }
         }
       }
-      if (!g2_done) {
+      // The fused finalize stores whole warp groups above; a group past ncols has nothing to write.
+      if (!g2_done && !fin_red) {
 #pragma unroll
       for (int j = 0; j < kJ; ++j)
 #pragma unroll
