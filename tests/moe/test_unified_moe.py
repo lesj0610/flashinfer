@@ -2263,6 +2263,12 @@ class TestBuiltInRunnerLifecycle:
     ):
         from flashinfer.fused_moe import core
 
+        if (
+            runner_type is TrtllmFp4RoutedRunner
+            and get_compute_capability(torch.device("cuda:0"))[0] == 9
+        ):
+            pytest.skip("SM90 builds its FP4 module per recipe on the first call")
+
         module = object()
         loads = []
 

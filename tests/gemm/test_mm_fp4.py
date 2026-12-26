@@ -947,7 +947,7 @@ def test_mm_fp4_per_token_alpha_auto_misaligned_n_raises():
 @pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
 def test_mm_fp4_per_token_alpha_splitk(m, n, k, res_dtype):
     _skip_unless_per_token_alpha_gpu()
-    if get_compute_capability(torch.device("cuda"))[0] == 8:
+    if get_compute_capability(torch.device("cuda"))[0] in (8, 9):
         pytest.skip("The cluster split-K kernel is SM100/SM103 only.")
     from flashinfer.gemm.gemm_base import _select_sm100_mm_fp4_splitk_tactic
     from flashinfer.utils import get_device_sm_count

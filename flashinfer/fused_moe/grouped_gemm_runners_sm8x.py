@@ -20,7 +20,6 @@ from ..gemm.fp8_gemm_sm8x import (
     sm8x_grouped_mm_fp8,
     sm8x_grouped_mm_mxfp8,
 )
-from ..utils import get_compute_capability
 from .api import ActivationType, MoEConfig, RoutingInputMode, SwiGLUStep
 from .runners import (
     _check_moe_sort_limits,
@@ -34,6 +33,7 @@ from .runners import (
     _GroupedGemmWorkspace,
     _scatter_rows,
 )
+from .w4a16_moe_sm80 import _is_sm90
 
 _Param = Union[torch.Tensor, float]
 
@@ -294,7 +294,7 @@ class Sm8xCutlassGroupedGemmBf16Runner(
 
 def _grouped_mm_mxfp8(a: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
     """``sm8x_grouped_mm_mxfp8``; on SM90 the wgmma GEMM with the same signature."""
-    if get_compute_capability(a.device)[0] == 9:
+    if _is_sm90(a.device):
         from ..gemm.sm90_fp4_dense import sm90_grouped_mm_mxfp8
 
         return sm90_grouped_mm_mxfp8(a, *args, **kwargs)
@@ -305,7 +305,7 @@ def _grouped_mm_trtllm_fp8(
     a: torch.Tensor, b: torch.Tensor, m_indptr: torch.Tensor
 ) -> torch.Tensor:
     """FP32 grouped product with the per-tensor FP8 TRT-LLM weight (rows shuffled)."""
-    if get_compute_capability(a.device)[0] == 9:
+    if _is_sm90(a.device):
         from ..gemm.sm90_fp4_dense import sm90_grouped_mm_trtllm_fp8
 
         return sm90_grouped_mm_trtllm_fp8(a, b, m_indptr)
@@ -325,7 +325,7 @@ def _group_gemm_deepseek_fp8(
     """Fill the segment rows of ``out``; FP32 scales per 128 elements, ``a_scale``
     ``(M, K / 128)``. SM90 runs the block-scaled GEMM of
     ``group_gemm_fp8_nt_groupwise``."""
-    if get_compute_capability(a.device)[0] == 9:
+    if _is_sm90(a.device):
         from ..gemm.fp8_gemm_sm90 import _grouped
 
         _grouped(a, b, a_scale, b_scale, m_indptr, out)

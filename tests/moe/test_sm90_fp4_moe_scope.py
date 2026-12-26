@@ -617,9 +617,7 @@ class TestSm90DispatchByWeightFormat:
     @staticmethod
     def _targets(monkeypatch):
         seen = []
-        monkeypatch.setattr(
-            w4a16_moe_sm80, "get_compute_capability", lambda _device: (9, 0)
-        )
+        monkeypatch.setattr(w4a16_moe_sm80, "_is_sm90", lambda _device: True)
         monkeypatch.setattr(w4a16_moe_sm80, "_check_sm80_device", lambda *_: None)
         monkeypatch.setattr(
             w4a16_moe_sm80,
@@ -755,9 +753,7 @@ class TestSm90CuteDslFlatDispatch:
         seen = []
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
         # the CPU operands stand for SM90 ones
-        monkeypatch.setattr(
-            w4a16_moe_sm80, "get_compute_capability", lambda _device: (9, 0)
-        )
+        monkeypatch.setattr(w4a16_moe_sm80, "_is_sm90", lambda _device: True)
         monkeypatch.setattr(
             driver,
             "cute_dsl_fp4_sm90_moe",

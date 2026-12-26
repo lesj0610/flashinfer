@@ -38,7 +38,7 @@ from ..tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
     RoutingMethodType,
 )
-from ..utils import device_support_pdl, get_compute_capability
+from ..utils import device_support_pdl
 from dataclasses import dataclass, replace
 from typing import Any, List, Optional, Sequence, Tuple
 from .core import (
@@ -815,6 +815,12 @@ def _sm90_native_weights(*tensors) -> bool:
     )
 
 
+def _is_sm90(device: torch.device) -> bool:
+    from ..utils import get_compute_capability
+
+    return get_compute_capability(device)[0] == 9
+
+
 def _reject_packed_on_sm90(*tensors) -> None:
     """SM90 has no SM80 ``mma.sync`` path: the packed weights of ``prepare_sm80_*`` raise."""
     if not _sm90_native_weights(*tensors):
@@ -1073,7 +1079,7 @@ def _trtllm_fp4_block_scale_sm80(a):
         )
     # SM90 runs the SM100 tuples on the native weights (sm90.driver), with the ids; the packed
     # weights of prepare_sm80_* are rejected there.
-    sm90 = get_compute_capability(hidden_states.device)[0] == 9
+    sm90 = _is_sm90(hidden_states.device)
     if sm90:
         _reject_packed_trtllm_on_sm90(a)
     # The SM80 kernels look each slot's expert up as they route, unless the ids are replayed,
@@ -1126,7 +1132,7 @@ def _trtllm_fp4_block_scale_routed_sm80(a):
         shared = (shared + num_experts).to(ids.dtype).expand(ids.shape[0], -1)
         ids = torch.cat((ids, shared), 1)
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
-    if get_compute_capability(hidden_states.device)[0] == 9:
+    if _is_sm90(hidden_states.device):
         # SM90 runs the SM100 tuples on the native weights (sm90.driver).
         _reject_packed_trtllm_on_sm90(a)
         from .sm90.driver import trtllm_fp4_sm90_moe
@@ -1193,7 +1199,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
     w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
     w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
-    sm90 = get_compute_capability(x.device)[0] == 9
+    sm90 = _is_sm90(x.device)
     if sm90:
         _reject_packed_sizes_on_sm90(
             w1_weight_sf,
