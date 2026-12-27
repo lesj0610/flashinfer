@@ -506,6 +506,13 @@ __device__ __forceinline__ uint32_t p_from_rows(const uint4& c0, const uint4& c1
   return ptx::prmt(x, y, 0x5410u);                                             // [B0 B1 B2 B3]
 }
 
+__device__ __forceinline__ uint32_t p_from_half_rows(const uint2& h0, const uint2& h1,
+                                                     uint32_t selq) {
+  const uint32_t x = ptx::prmt(h0.x, h1.x, selq);
+  const uint32_t y = ptx::prmt(h0.y, h1.y, selq);
+  return ptx::prmt(x, y, 0x5410u);
+}
+
 __device__ __forceinline__ uint32_t w8_from_rows(const uint4& c0, const uint4& c1, int i,
                                                  uint32_t selq) {
   return w8_from_bytes(p_from_rows(c0, c1, i, selq));
@@ -530,7 +537,7 @@ template <class Cfg>
 __device__ __forceinline__ AFragRows a_frag_init(Pair pair, int pair_g, int blk, int w, int lane,
                                                  bool sf_bulk = false) {
   constexpr bool kGated = epi_gated(Cfg::kEpi);
-  const int g = lane >> 2, q = lane & 3;
+  const int g = lane >> 2;
   const int r0 = 64 * blk + 16 * w + g, r1 = r0 + 8;
   AFragRows f;
   if constexpr (Cfg::kAPath == APath::kN2) {
@@ -610,6 +617,18 @@ __device__ __forceinline__ void a_load_chunk(uint32_t st, const AFragRows& rows,
   if constexpr (kRecompute) asm volatile("" : "+r"(f.c0), "+r"(f.c1));
   c0 = ptx::lds128(st + a_chunk_offset(f, 0, j));
   c1 = ptx::lds128(st + a_chunk_offset(f, 1, j));
+}
+
+// Per-step 8-byte half-chunk load (reduces live A-code registers from 16 to 4 for register-tight
+// 4-WG CTA_M == 512 N >= 40 and 2-CTA N == 24 tiles).
+template <bool kRecompute = false>
+__device__ __forceinline__ void a_load_half_chunk(uint32_t st, const AFragRows& rows, int s,
+                                                  uint2& h0, uint2& h1) {
+  AFragRows f = rows;
+  if constexpr (kRecompute) asm volatile("" : "+r"(f.c0), "+r"(f.c1));
+  const uint32_t sub = uint32_t(s & 1) * 8u;
+  h0 = ptx::lds64(st + a_chunk_offset(f, 0, s >> 1) + sub);
+  h1 = ptx::lds64(st + a_chunk_offset(f, 1, s >> 1) + sub);
 }
 
 // W8 of k16 step s of one m64 block read without the mainloop's prefetching (tests, same words).

@@ -508,11 +508,19 @@ struct G2StagingN<C, std::void_t<decltype(C::kG2StagingN)>> {
   static constexpr int value = C::kG2StagingN;
 };
 
-// Number of consumer warp groups executing the epilogue (2 for wgmma CTAs, 1 for 128-thread
-// mma.sync decode CTAs). Defaulting to 2 keeps every existing wgmma kernel unchanged.
+// Number of consumer warp groups executing the epilogue (2 or 4 for wgmma CTAs, 1 for 128-thread
+// mma.sync decode CTAs). Falls back to C::kConsumerWarpGroups when present, else 2.
+template <class C, class = void>
+struct EpiWgsDefault {
+  static constexpr int value = 2;
+};
+template <class C>
+struct EpiWgsDefault<C, std::void_t<decltype(C::kConsumerWarpGroups)>> {
+  static constexpr int value = C::kConsumerWarpGroups;
+};
 template <class C, class = void>
 struct EpiWgs {
-  static constexpr int value = 2;
+  static constexpr int value = EpiWgsDefault<C>::value;
 };
 template <class C>
 struct EpiWgs<C, std::void_t<decltype(C::kEpiWgs)>> {
@@ -557,9 +565,10 @@ struct Epilogue {
   // FP32 biases, the per-expert parameterized SwiGLU, gemm1_lora_delta); the NVFP4 W4A16 kernels
   // compile without it.
   static constexpr bool kMxW4 = epi::kW4a16 && Cfg::kAFmt == AFmt::kMxfp4TrtllmShuffled;
+  static constexpr int kEpiWgs = epi::EpiWgs<Cfg>::value;
   // NVFP4 staging: per warp group kNc tokens x kWgCols output columns (16-bit), 16-byte units
   // XOR-swizzled by token.
-  static constexpr int kWgCols = kGated ? kCtaM / 4 : kCtaM / 2;
+  static constexpr int kWgCols = kGated ? kCtaM / (2 * kEpiWgs) : kCtaM / kEpiWgs;
   static constexpr int kUnits = kWgCols / 8;
   static constexpr int kBlocks = kWgCols / 16;
   static constexpr int kNc = kFqNvfp4 ? epi::StagingN<Cfg>::value : 0;
@@ -567,9 +576,9 @@ struct Epilogue {
   static constexpr bool kG2VecStore =
       kGemm2 && !kFqNvfp4 && !epi::kW4a16 && !Cfg::kRaw && !Cfg::kQ8;
   static constexpr int kG2Nc = kG2VecStore ? epi::G2StagingN<Cfg>::value : 0;
-  // CTA staging bytes (both warp groups), 16-byte aligned by the caller.
+  // CTA staging bytes (all consumer warp groups), 16-byte aligned by the caller.
   static constexpr int kStagingBytes =
-      kFqNvfp4 ? 2 * kWgCols * kNc * 2 : (kG2VecStore ? 2 * kWgCols * kG2Nc * 2 : 0);
+      kFqNvfp4 ? kEpiWgs * kWgCols * kNc * 2 : (kG2VecStore ? kEpiWgs * kWgCols * kG2Nc * 2 : 0);
 
   __device__ static void apply(const float (&acc)[Cfg::kAccPerThread], const GemmArgs& args,
                                int expert, int m0, int tile, int n0, int n_valid, int wg, int warp,
@@ -617,8 +626,8 @@ struct Epilogue {
     const int lr = lane >> 2, lc = (lane & 3) * 2;
     const int p_end = n0 + n_valid;
     // Output column of mi = 0 (gated) or mi = 0, row lane / 4 (plain).
-    const int col0 = kGated ? (m0 >> 1) + wg * (kCtaM / 4) + 8 * warp + lr
-                            : m0 + wg * (kCtaM / 2) + 16 * warp + lr;
+    const int col0 = kGated ? (m0 >> 1) + wg * kWgCols + 8 * warp + lr
+                            : m0 + wg * kWgCols + 16 * warp + lr;
     char* const outb = static_cast<char*>(ep.out);
     // Cross n: n2-tile 0 of the expert's list, the n2 shift, and the expert row of this n-tile's
     // first row; output row p = n0 + r is row off of the expert.
@@ -742,7 +751,7 @@ struct Epilogue {
       if constexpr (kAllowFinRed) fin_red = (ep.out_tiled == 2);
       bool g2_done = false;
       if constexpr (kG2VecStore) {
-        const int wcol0 = m0 + wg * (kCtaM / 2);
+        const int wcol0 = m0 + wg * kWgCols;
         const bool g2_vec_ok = (!ep.out_tiled || (kAllowFinRed && fin_red)) &&
                                (wcol0 + kWgCols <= ncols) && (ep.out_ld % 8 == 0) &&
                                ((reinterpret_cast<uintptr_t>(ep.out) & 15) == 0);
@@ -876,7 +885,7 @@ struct Epilogue {
       }
     } else {
       // Stage kNc tokens of T(y) per chunk, then one thread per (token, 16-column block).
-      const int wcol0 = kGated ? (m0 >> 1) + wg * (kCtaM / 4) : m0 + wg * (kCtaM / 2);
+      const int wcol0 = kGated ? (m0 >> 1) + wg * kWgCols : m0 + wg * kWgCols;
       const uint32_t st = staging_smem + wg * (kUnits * 16 * kNc);
       const int tid = warp * 32 + lane;
       // 16 values from column c0 into row n0 + r of a row-major T matrix, cut at ncols.

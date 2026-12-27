@@ -185,6 +185,7 @@ constexpr Shape kShapes[] = {
     {128, 256, 0}, {256, 8, 0},   {256, 16, 0}, {256, 24, 0}, {256, 32, 0}, {256, 40, 0},
     {256, 48, 0},  {256, 64, 0},  {256, 72, 0}, {256, 80, 0}, {256, 88, 0}, {256, 96, 0},
     {256, 112, 0}, {256, 128, 0}, {512, 8, 0},  {512, 16, 0}, {512, 24, 0}, {512, 32, 0},
+    {512, 40, 0},  {512, 48, 0},
     {128, 8, 1},   {128, 16, 1},  {256, 8, 1},  {256, 16, 1}, {256, 24, 1}, {256, 32, 1},
     {256, 8, 2},   {256, 16, 2},  {256, 24, 2}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
@@ -1139,6 +1140,10 @@ void fp4_moe_sm90_run(
       cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, x.device().device_id),
       cudaSuccess)
       << "cudaDeviceGetAttribute(SM count)";
+  int l2_bytes_attr = 0;
+  cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, x.device().device_id);
+  const size_t l2_flat_budget =
+      l2_bytes_attr > 0 ? (size_t(l2_bytes_attr) * 4 / 5) : (size_t(40) * 1024 * 1024);
   TVM_FFI_ICHECK(!localized || (loc_stream[0] != loc_stream[1] && loc_stream[0] != stream &&
                                 loc_stream[1] != stream))
       << "localized streams must be distinct and differ from the current stream";
@@ -1191,12 +1196,17 @@ void fp4_moe_sm90_run(
   prep.num_tiles = reinterpret_cast<int32_t*>(at(l.num_tiles));
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
-  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16) && kModuleF16 && !kModuleRaw &&
-                             !kModuleQ8 && !quantize && fp4_x;
-  // L2-resident flat FP4 dequant (<= 2 MiB flat activation buffer, CTA_M >= 256)
-  const bool g1_fp4_flat = (ap == APath::kN1 && n1 > 16 && cta_m1 >= 256) && kModuleF16 &&
-                           !kModuleRaw && !kModuleQ8 && !quantize && fp4_x &&
-                           (size_t(tokens) * size_t(hidden) * 2 <= size_t(2) * 1024 * 1024);
+  // Ultra-small batches (tokens <= 4): on-the-fly FP4 gather skips the prep_tiles launch.
+  // Larger batches up to 4/5 of L2 cache (e.g. 40 MiB on H100, covering M = 16..8192):
+  // dequantize once into L2-warm flat [tokens, hidden] FP16 and gather via cp.async, avoiding
+  // both redundant per-m-tile dequant (M = 16..128) and top_k-x expanded HBM writes (M = 1024..8192).
+  const size_t flat_bytes = size_t(tokens) * size_t(hidden) * 2;
+  const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16 && tokens <= 4) && kModuleF16 &&
+                             !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
+  const bool g1_fp4_flat =
+      !g1_fp4_gather && (ap == APath::kN1 && cta_m1 >= 256) && kModuleF16 && !kModuleRaw &&
+      !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
+      (moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)) >= flat_bytes);
   const bool g2_fused_fin = tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
                             !localized && fused_finalize && out.has_value() && !keep_unrouted &&
                             out.value().dtype() == dl_bfloat16 && out.value().size(1) == hidden &&
@@ -1204,13 +1214,13 @@ void fp4_moe_sm90_run(
                             (out.value().stride(0) % 8) == 0 &&
                             ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) &&
                             (out.value().data_ptr() != x.data_ptr());
-  if (g1_fp4_flat) {
-    TVM_FFI_ICHECK_GE(moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)),
-                      size_t(tokens) * size_t(hidden) * 2)
-        << "x_tiles workspace too small for flat FP16 activations";
-  }
   prep.x_tiles = g1_fp4_gather ? nullptr : at(l.x_tiles);
   prep.x_flat = g1_fp4_flat ? 1 : 0;
+  const bool enable_sk = !localized && !cross && !kModuleRaw && !kModuleQ8 && l.sk_buf_bytes > 0;
+  if (enable_sk) {
+    prep.sk_locks = reinterpret_cast<int32_t*>(at(l.sk_locks));
+    prep.sk_max_locks = moe_layout::kMaxSkLocks;
+  }
   const size_t route_smem =
       size_t(num_local_experts) * (2 + prep_detail::kRouteWarps) * sizeof(int);
   const bool will_route_small = rows <= prep_detail::kRouteSmallMax && (n1 == n2) &&
@@ -1376,6 +1386,14 @@ void fp4_moe_sm90_run(
     g1.cross.expert_tile_base2 = prep.expert_tile_base2;
     g1.cross.n2_shift = __builtin_ctz(static_cast<unsigned>(n2));
   }
+  if (enable_sk) {
+    const size_t tile_bytes = size_t(cta_m1) * size_t(n1) * sizeof(float);
+    const int cap = static_cast<int>(l.sk_buf_bytes / tile_bytes);
+    const int half_locks = moe_layout::kMaxSkLocks / 2;
+    g1.sk.partials = reinterpret_cast<float*>(at(l.sk_buf));
+    g1.sk.locks = reinterpret_cast<int32_t*>(at(l.sk_locks));
+    g1.sk.max_sk_tiles = cap < half_locks ? cap : half_locks;
+  }
   gemm(v1, cross, mode1, cta_m1, n1, g1, "GEMM1", [&](int d, GemmArgs& g) {
     g.a = loc1[d];
     // GEMM2's B tiles (n2 rows each) from K tile d I / 256 (out_ld keeps their K)
@@ -1455,6 +1473,14 @@ void fp4_moe_sm90_run(
   g2.epi.fq = static_cast<uint8_t>(Fq::kNone);
   g2.epi.recipe = 0;
   g2.sched = sched2;
+  if (enable_sk) {
+    const size_t tile_bytes = size_t(cta_m2) * size_t(n2) * sizeof(float);
+    const int cap = static_cast<int>(l.sk_buf_bytes / tile_bytes);
+    const int half_locks = moe_layout::kMaxSkLocks / 2;
+    g2.sk.partials = reinterpret_cast<float*>(at(l.sk_buf));
+    g2.sk.locks = reinterpret_cast<int32_t*>(at(l.sk_locks)) + half_locks;
+    g2.sk.max_sk_tiles = cap < half_locks ? cap : half_locks;
+  }
   gemm(v2, false, mode2, cta_m2, n2, g2, "GEMM2", [&](int d, GemmArgs& g) {
     g.a = loc2[d];
     g.epi.out = static_cast<char*>(y.data_ptr()) + int64_t(d) * (hidden / 2) * 2;  // 16-bit y

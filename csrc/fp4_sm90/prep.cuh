@@ -222,6 +222,9 @@ __global__ void __launch_bounds__(kScanThreads) prep_scan(PrepArgs a, int total,
     if (a.tile_expert) a.tile_expert[t] = e;
     if (a.tile_n0) a.tile_n0[t] = row0 + (t - base) * n;
   }
+  if (a.sk_locks != nullptr) {
+    for (int i = threadIdx.x; i < a.sk_max_locks; i += kScanThreads) a.sk_locks[i] = 0;
+  }
 }
 
 // GEMM2's n-tile list when its n (a.n2) differs from n: the same experts and rows (expert_offset
@@ -441,6 +444,9 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
         *reinterpret_cast<uint4*>(z + tok * a.zero_out_ld + c) = zero;
       }
     }
+  }
+  if (a.sk_locks != nullptr) {
+    for (int i = threadIdx.x; i < a.sk_max_locks; i += kScanThreads) a.sk_locks[i] = 0;
   }
   ptx::pdl_launch_dependents();
 }

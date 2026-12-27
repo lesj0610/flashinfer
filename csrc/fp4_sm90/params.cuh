@@ -337,6 +337,13 @@ struct CrossN {
   int n2_shift;                      // log2(n2)
 };
 
+// Stream-K partial-accumulator scratch and turnstile locks (zeroed by prep; null: Stream-K off).
+struct StreamK {
+  float* partials;   // [max_sk_tiles, kCtaM * kN] FP32 partial accumulators
+  int32_t* locks;    // [max_sk_tiles] turnstile locks holding next expected kt_start
+  int max_sk_tiles;  // capacity in split tiles
+};
+
 struct GemmArgs {
   ASrc a;
   BSrc b;
@@ -344,6 +351,7 @@ struct GemmArgs {
   Sched sched;
   // Last, so that no other member and no later kernel parameter (the tensor maps) moves.
   CrossN cross;
+  StreamK sk;
 };
 // The kernels' tensor maps start at the 64-byte boundary at or past sizeof(GemmArgs).
 static_assert(sizeof(GemmArgs) <= 384, "GemmArgs must keep the offset of the kernels' tensor maps");
@@ -419,6 +427,9 @@ struct PrepArgs {
   // prep_route_small or prep_tiles<kFp4Flat> for GEMM2 fused BF16x8 finalize reduction.
   void* zero_out;
   int64_t zero_out_ld;
+  // Non-null: zero [sk_max_locks] Stream-K turnstile locks inside prep_route_small / prep_scan.
+  int32_t* sk_locks;
+  int sk_max_locks;
 };
 
 // Token-wise quantization of the GEMM2 input after the GEMM1 epilogue (K3 row_quant.cuh).
@@ -515,23 +526,33 @@ struct Cfg {
   static constexpr bool kWideRow = kK256 || afmt_fp8(AF_);
 
   static constexpr int kTileK = kK256 ? 256 : 128;
-  static constexpr int kConsumerWarpGroups = 2;
-  static constexpr int kThreads = 128 * (1 + kConsumerWarpGroups);  // 384
+  static constexpr int kConsumerWarpGroups = (kCtaM == 512) ? 4 : 2;
+  // kTwoCta uses a non-warp-specialized 256-thread CTA (2 consumer WGs, 128 regs/thread, 2 CTA/SM)
+  // so every thread computes wgmma and participates in cp.async B gather without producer warp/reg
+  // overhead. CTA_M == 512 uses 1 producer + 4 consumer WGs (640 threads, kM64 = 2).
+  static constexpr int kProducerWarpGroups = kTwoCta ? 0 : 1;
+  static constexpr int kThreads = 128 * (kProducerWarpGroups + kConsumerWarpGroups);
+  static constexpr int kConsumerThreads = 128 * kConsumerWarpGroups;
   static constexpr int kMinBlocks = kTwoCta ? 2 : 1;
   // Dynamic shared memory of one CTA. 2 CTAs: 2 * (kSmemBudget + 1024 reserved) = 228 KiB.
   static constexpr int kSmemBudget = kTwoCta ? (kSmemLimit + 1024) / 2 - 1024 : kSmemLimit;
-  static constexpr int kM64PerWarpGroup = kCtaM / 128;
+  static constexpr int kM64PerWarpGroup = (kCtaM / 64) / kConsumerWarpGroups;
   static constexpr int kAccPerThread = kM64PerWarpGroup * kN / 2;
   static constexpr int kSfBlock = sf_block(AF_);
-  // Register split of the 168 x 384 launch allocation. Tiles with N <= 32 and at most 32
-  // accumulators (plus CTA_M == 512 with N <= 32, whose 8-entry ASfRows table needs >48 producer
-  // regs and whose single-buffered consumer fits in 200 regs) use 56 / 200; all others keep
-  // 40 / 232 unchanged (128x64 stays 40 / 232). 2 CTAs: 48 / 96 of the 80 x 384 launch allocation
-  // of one CTA. setmaxnreg.inc draws from the pool of its own CTA only and blocks until it fits.
+  // Register split:
+  //  - kTwoCta (256 thr, 2 CTA/SM): no setmaxnreg; __launch_bounds__(256, 2) gives 128 regs/thr.
+  //  - CTA_M == 512 (640 thr, 1 CTA/SM, 96 init regs): 32 prod / 112 cons (exact H100 640-thr
+  //    register pool: (96-32)*128 = 8192 == (112-96)*512 = 8192).
+  //  - CTA_M <= 256 (384 thr, 1 CTA/SM, 168 init regs): 80/200 (K256), 56/200 (N <= 32, acc <= 32),
+  //    40/232 otherwise.
   static constexpr int kProducerRegs =
-      kTwoCta ? 48 : (kK256 ? 80 : ((kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 56 : 40));
+      kTwoCta ? 0
+              : (kCtaM == 512 ? 32
+                              : (kK256 ? 80 : ((kN <= 32 && kAccPerThread <= 32) ? 56 : 40)));
   static constexpr int kConsumerRegs =
-      kTwoCta ? 96 : ((kN <= 32 && (kAccPerThread <= 32 || kCtaM == 512)) ? 200 : 232);
+      kTwoCta ? 128
+              : (kCtaM == 512 ? 112
+                              : ((kN <= 32 && kAccPerThread <= 32) ? 200 : 232));
 
   static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
   static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0, "N must be a multiple of 8 in [8, 256]");
@@ -551,9 +572,12 @@ struct Cfg {
                 "the raw path is FP16 with E4M3 weight scales or e4m3 with UE8M0 weight scales "
                 "(kQ8), n >= 16 and at most 64 accumulators (the partial takes as many registers "
                 "again)");
-  static_assert(kTwoCta ? kProducerRegs * 128 + kConsumerRegs * 256 <= 80 * 384
-                        : (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
-                           kConsumerRegs >= 168),
+  static_assert(kTwoCta ? (kThreads == 256 && kConsumerRegs * kThreads * kMinBlocks <= 65536)
+                : kCtaM == 512
+                    ? (kProducerRegs * 128 + kConsumerRegs * 512 <= 96 * 640 &&
+                       kConsumerRegs >= 96)
+                    : (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
+                       kConsumerRegs >= 168),
                 "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");
 };
 

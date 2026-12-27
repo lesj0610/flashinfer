@@ -1324,6 +1324,25 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 #endif
 }
 
+// Named barrier across consumer threads (bar id 5; 0 = CTA, 1..4 = per-WG epilogue).
+template <int kThreads>
+__device__ __forceinline__ void bar_sync_consumers() {
+  asm volatile("bar.sync 5, %0;" ::"n"(kThreads) : "memory");
+}
+
+// GPU-scope acquire load / release store for Stream-K turnstile locks.
+__device__ __forceinline__ int32_t ld_acquire_gpu_s32(const int32_t* ptr) {
+  int32_t v;
+  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
+__device__ __forceinline__ void st_release_gpu_s32(int32_t* ptr, int32_t v) {
+  asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(ptr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void nanosleep_64() { asm volatile("nanosleep.u32 64;"); }
+
 inline bool launch_pdl_supported(int dev) {
   thread_local int cached_dev = -1;
   thread_local bool cached_ok = false;

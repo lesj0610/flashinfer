@@ -55,7 +55,6 @@ template <class Cfg>
 __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
     fp4_sm90_gemm(const __grid_constant__ GemmArgs args, const __grid_constant__ CUtensorMap map0,
                   const __grid_constant__ CUtensorMap map1) {
-  static_assert(Cfg::kThreads == 384, "one producer and two consumer warp groups");
   static_assert(fp4_sm90_gemm_smem_bytes<Cfg>() <= size_t(Cfg::kSmemBudget), "shared memory");
   extern __shared__ __align__(1024) uint8_t fp4_sm90_smem[];
   const uint32_t smem = (ptx::smem_u32(fp4_sm90_smem) + 1023u) & ~1023u;
@@ -64,28 +63,55 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
   constexpr int kStaging = epi_staging_bytes<Cfg>();
   const uint32_t bar0 = smem + uint32_t(P::kStagingOff + kStaging);
   const Bars bars{bar0, bar0 + 8u * Cfg::kStages, bar0 + 16u * Cfg::kStages};
-  if (tid == 0) {
-    // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4
-    // gather stores).
-    const bool need_sts_arrive = (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
-                                 (kFp4Gather<Cfg> && args.b.tiled == 2);
-    const uint32_t full_count = 129u + (need_sts_arrive ? 128u : 0u);
+  if constexpr (Cfg::kTwoCta) {
+    static_assert(Cfg::kThreads == 256, "non-WS 2-CTA kernel uses 256 threads (2 consumer WGs)");
+    if (tid == 0) {
+      constexpr bool kGated = epi_gated(Cfg::kEpi);
+      constexpr bool kCanSfBulk = (Cfg::kAPath == APath::kN1) && !Cfg::kQ8 && !Cfg::kRaw &&
+                                  (Cfg::kAFmt == AFmt::kNvfp4Swz128x4);
+      const bool a_is_tma = a_code_load_is_tma(a_code_load(args.a, Cfg::kAFmt, kGated));
+      const bool sf_bulk =
+          kCanSfBulk && a_is_tma && a_sf_bulk_ok(args.a, Cfg::kAFmt, kGated, Cfg::kCtaM);
+      const bool b_bulk = (args.b.tiled == 1);
+      const bool b_fp4 = kFp4Gather<Cfg> && (args.b.tiled == 2);
+      const bool need_cp = !a_is_tma || !sf_bulk || !b_bulk;
+      const bool need_sts = (!sf_bulk && a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || b_fp4;
+      const uint32_t full_count = 1u + (need_cp ? 256u : 0u) + (need_sts ? 256u : 0u);
 #pragma unroll 1
-    for (int s = 0; s < Cfg::kStages; ++s) {
-      ptx::mbar_init(bars.full + 8u * s, full_count);
-      ptx::mbar_init(bars.empty + 8u * s, 8u);  // one arrival per consumer warp
-      if constexpr (P::kN2) ptx::mbar_init(bars.full2 + 8u * s, 128u);
+      for (int s = 0; s < Cfg::kStages; ++s) {
+        ptx::mbar_init(bars.full + 8u * s, full_count);
+      }
+      ptx::fence_mbar_init();
     }
-    ptx::fence_mbar_init();
-  }
-  __syncthreads();
-  if (tid < 128) {
-    ptx::setmaxnreg_dec<Cfg::kProducerRegs>();
-    producer_loop<Cfg>(args, &map0, &map1, smem, bars, tid);
+    __syncthreads();
+    nonws_two_cta_loop<Cfg>(args, &map0, &map1, smem, bars, tid);
   } else {
-    ptx::setmaxnreg_inc<Cfg::kConsumerRegs>();
-    const int ct = tid - 128;
-    consumer_loop<Cfg>(args, smem, bars, ct >> 7, (ct >> 5) & 3, ct & 31);
+    static_assert(Cfg::kThreads == 384 || Cfg::kThreads == 640,
+                  "one producer and two or four consumer warp groups");
+    if (tid == 0) {
+      // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4
+      // gather stores).
+      const bool need_sts_arrive = (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
+                                   (kFp4Gather<Cfg> && args.b.tiled == 2);
+      const uint32_t full_count = 129u + (need_sts_arrive ? 128u : 0u);
+#pragma unroll 1
+      for (int s = 0; s < Cfg::kStages; ++s) {
+        ptx::mbar_init(bars.full + 8u * s, full_count);
+        // one arrival per consumer warp (8 for 2 WGs, 16 for 4 WGs)
+        ptx::mbar_init(bars.empty + 8u * s, uint32_t(Cfg::kConsumerWarpGroups * 4));
+        if constexpr (P::kN2) ptx::mbar_init(bars.full2 + 8u * s, 128u);
+      }
+      ptx::fence_mbar_init();
+    }
+    __syncthreads();
+    if (tid < 128) {
+      ptx::setmaxnreg_dec<Cfg::kProducerRegs>();
+      producer_loop<Cfg>(args, &map0, &map1, smem, bars, tid);
+    } else {
+      ptx::setmaxnreg_inc<Cfg::kConsumerRegs>();
+      const int ct = tid - 128;
+      consumer_loop<Cfg>(args, smem, bars, ct >> 7, (ct >> 5) & 3, ct & 31);
+    }
   }
 }
 
@@ -241,7 +267,15 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = int64_t(num_sms) * Cfg::kMinBlocks;
-  const int grid = int(tiles < max_grid ? tiles : max_grid);
+  // When Stream-K is armed, launch up to max_grid resident CTAs even when tiles < max_grid so all
+  // SMs participate in K-splitting (bounded by tiles * k_units so no empty CTAs launch needlessly).
+  int64_t work = tiles;
+  if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_tiles > 0) {
+    const int k_tiles = (args.a.k + 127) / 128;
+    const int k_units = Cfg::kK256 ? ((k_tiles & 1) == 0 ? (k_tiles >> 1) : 1) : k_tiles;
+    if (k_units >= 2) work = tiles * int64_t(k_units);
+  }
+  const int grid = int(work < max_grid ? work : max_grid);
   err = ptx::launch_kernel_pdl(kernel, dim3(grid), dim3(Cfg::kThreads), kSmem, stream, true, args,
                                map0, map1);
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)

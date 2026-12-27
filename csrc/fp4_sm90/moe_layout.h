@@ -27,6 +27,7 @@ namespace moe_layout {
 
 constexpr size_t kAlign = 256;
 constexpr int kPrepChunk = 1024;  // routing entries per prep sort CTA
+constexpr int kMaxSkLocks = 1024;  // 512 locks for GEMM1 + 512 locks for GEMM2 (4 KiB total)
 // Bytes a query adds so that a 128 B aligned buffer holds the scratch from a kAlign boundary.
 constexpr size_t kQueryLead = 128;
 constexpr int kMinN = 8, kMaxN = 256;  // n: powers of two in [kMinN, kMaxN]
@@ -57,8 +58,25 @@ struct Layout {
   size_t expert_offset, expert_tile_base, permuted_src, tile_expert, tile_n0, num_tiles;
   size_t tok1, tok2, x_tiles, act, x2_tiles, prep;
   size_t expert_tile_base2, tile_expert2, tile_n02, num_tiles2;
+  size_t sk_locks, sk_buf, sk_buf_bytes;
   size_t total;
 };
+
+// Stream-K partial-accumulator scratch bytes: covers up to 264 split tiles (132 SM x 2 CTA)
+// bounded by the routing tile bound, capped at 20 MiB (fits 160 split tiles of 256 x 128 FP32).
+inline size_t sk_partials_bytes(int max_tiles, int max_tiles2, int hidden, int inter, int n1,
+                                int n2) {
+  const int mt = max_tiles > max_tiles2 ? max_tiles : max_tiles2;
+  if (mt <= 0) return 0;
+  const int max_m = (2 * inter > hidden ? 2 * inter : hidden);
+  const size_t max_m_tiles = size_t((max_m + 127) / 128);
+  const size_t bound_tiles = size_t(mt) * max_m_tiles;
+  const size_t sk_tiles = bound_tiles < size_t(264) ? bound_tiles : size_t(264);
+  const size_t max_n = size_t(n1 > n2 ? n1 : n2);
+  const size_t raw = sk_tiles * size_t(256) * max_n * sizeof(float);
+  constexpr size_t kCap = size_t(20) * 1024 * 1024;
+  return raw < kCap ? raw : kCap;
+}
 
 // n1 / n2: the n of GEMM1 / GEMM2. x_tiles are n1 tiles, act and x2_tiles (GEMM2's B tiles) n2
 // tiles.
@@ -105,6 +123,9 @@ inline Layout make_layout(int64_t tokens_, int64_t top_k_, int64_t num_local_exp
   l.tile_expert2 = take(cross ? size_t(max_tiles2) * 4 : 0);
   l.tile_n02 = take(cross ? size_t(max_tiles2) * 4 : 0);
   l.num_tiles2 = take(cross ? 4 : 0);
+  l.sk_locks = take(tokens > 0 ? size_t(kMaxSkLocks) * sizeof(int32_t) : 0);
+  l.sk_buf_bytes = tokens > 0 ? sk_partials_bytes(max_tiles, max_tiles2, k, inter, n, n2) : 0;
+  l.sk_buf = take(l.sk_buf_bytes);
   l.total = at;
   return l;
 }
