@@ -430,7 +430,8 @@ struct PrepArgs {
   // prep_route_small or prep_tiles<kFp4Flat> for GEMM2 fused BF16x8 finalize reduction.
   void* zero_out;
   int64_t zero_out_ld;
-  // Non-null: zero [sk_max_locks] wait-free Stream-K arrival counters inside prep_route_small / prep_scan.
+  // Non-null: zero [sk_max_locks] wait-free Stream-K arrival counters inside
+  // prep_route_small / prep_scan.
   int32_t* sk_locks;
   int sk_max_locks;
 };

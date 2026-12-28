@@ -85,11 +85,33 @@ Sm90GemmTactics = Tuple[SM90_TACTIC, SM90_TACTIC]
 #: Tactic shapes (cta_m, n, stages); stages 0 = the most that fit shared memory, as built.
 #: ``Sm90Fp4MoeRunner.get_valid_tactics`` reports the built stage counts and drops shapes
 #: whose kernels hold fewer than two stages.
-SM90_FP4_TACTICS: Tuple[SM90_TACTIC, ...] = tuple(
-    (cta_m, n, 0)
-    for cta_m in (128, 256)
-    for n in (8, 16, 32, 64, 128, 256)
-    if (cta_m // 128) * n // 2 <= 128
+SM90_FP4_TACTICS: Tuple[SM90_TACTIC, ...] = (
+    (128, 8, 0),
+    (128, 16, 0),
+    (128, 32, 0),
+    (128, 64, 0),
+    (128, 128, 0),
+    (128, 256, 0),
+    (256, 8, 0),
+    (256, 16, 0),
+    (256, 24, 0),
+    (256, 32, 0),
+    (256, 40, 0),
+    (256, 48, 0),
+    (256, 64, 0),
+    (256, 72, 0),
+    (256, 80, 0),
+    (256, 88, 0),
+    (256, 96, 0),
+    (256, 112, 0),
+    (256, 128, 0),
+    (512, 8, 0),
+    (512, 16, 0),
+    (512, 24, 0),
+    (512, 32, 0),
+    (512, 40, 0),
+    (512, 48, 0),
+    (512, 64, 0),
 )
 
 #: Activations of the ``fp4_sm90`` GEMM1 epilogue: ``cutlass_fused_moe``'s (gate/up pairing
