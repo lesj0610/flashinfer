@@ -38,6 +38,7 @@
 
 #include "flashinfer/exception.h"
 #include "params.cuh"
+#include "wgmma.cuh"
 
 namespace flashinfer {
 namespace fp4_sm90 {
@@ -48,6 +49,9 @@ constexpr int kThreads = 256;
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
 __device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat162float(*p); }
 __device__ __forceinline__ float ld1(const half* p) { return __half2float(*p); }
+__device__ __forceinline__ float ldg1(const float* p) { return __ldg(p); }
+__device__ __forceinline__ float ldg1(const __nv_bfloat16* p) { return __bfloat162float(__ldg(p)); }
+__device__ __forceinline__ float ldg1(const half* p) { return __half2float(__ldg(p)); }
 
 __device__ __forceinline__ void ld8(const float* p, float (&f)[8]) {
   const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
@@ -133,10 +137,13 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
   OT* out = static_cast<OT*>(a.out);
   const int hv = (a.hidden + V - 1) / V;
   const int64_t total = static_cast<int64_t>(a.tokens) * hv;
+  const bool one_cta_per_tok = (hv == kThreads);
   using Seg = std::conditional_t<V == 8, Seg8<YT>, YT>;
+  ptx::pdl_wait();
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; i < total;
        i += static_cast<int64_t>(gridDim.x) * kThreads) {
-    const int t = static_cast<int>(i / hv), c0 = static_cast<int>(i % hv) * V;
+    const int t = one_cta_per_tok ? static_cast<int>(i >> 8) : static_cast<int>(i / hv);
+    const int c0 = one_cta_per_tok ? static_cast<int>(threadIdx.x) * V : static_cast<int>(i % hv) * V;
     const int64_t slot0 = static_cast<int64_t>(t) * a.top_k;
     float acc[V];
 #pragma unroll
@@ -144,10 +151,10 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
     bool routed = false;
     if constexpr (S == 1) {
       for (int k = 0; k < a.top_k; ++k) {
-        const int row = a.src_permuted[slot0 + k];
+        const int row = __ldg(a.src_permuted + slot0 + k);
         if (row < 0) continue;
         routed = true;
-        const float wk = w != nullptr ? ld1(w + slot0 + k) : 1.f;
+        const float wk = w != nullptr ? ldg1(w + slot0 + k) : 1.f;
         const YT* src = y + static_cast<int64_t>(row) * a.y_ld + c0;
         float f[V];
         if constexpr (V == 8) {
@@ -175,8 +182,8 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
 #pragma unroll
         for (int j = 0; j < S; ++j) {
           const bool in = k0 + j < a.top_k;
-          row[j] = in ? a.src_permuted[slot0 + k0 + j] : -1;
-          wk[j] = in && w != nullptr ? ld1(w + slot0 + k0 + j) : 1.f;
+          row[j] = in ? __ldg(a.src_permuted + slot0 + k0 + j) : -1;
+          wk[j] = in && w != nullptr ? ldg1(w + slot0 + k0 + j) : 1.f;
         }
         Seg seg[S];
 #pragma unroll
@@ -226,6 +233,7 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
       st1(dst, acc[0]);
     }
   }
+  if (threadIdx.x == 0) ptx::pdl_launch_dependents();
 }
 
 // Blocks one wave of the chunked kernel holds on the current device, cached per thread.
@@ -258,16 +266,21 @@ void launch_v(const FinalizeArgs& a, bool vec, cudaStream_t stream) {
   // so it reads the slots of a token in chunks; a larger grid keeps the registers for residency.
   if (vec) {
     if (grid <= one_wave_blocks<YT, WT, OT, 8>())
-      finalize_kernel<YT, WT, OT, 8, kSlots><<<grid, kThreads, 0, stream>>>(a);
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, kSlots>, dim3(grid), dim3(kThreads), 0,
+                             stream, true, a);
     else if (a.top_k >= 4)
-      finalize_kernel<YT, WT, OT, 8, 4><<<grid, kThreads, 0, stream>>>(a);
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 4>, dim3(grid), dim3(kThreads), 0,
+                             stream, true, a);
     else
-      finalize_kernel<YT, WT, OT, 8, 1><<<grid, kThreads, 0, stream>>>(a);
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 1>, dim3(grid), dim3(kThreads), 0,
+                             stream, true, a);
   } else {
     if (grid <= one_wave_blocks<YT, WT, OT, 1>())
-      finalize_kernel<YT, WT, OT, 1, kSlots><<<grid, kThreads, 0, stream>>>(a);
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 1, kSlots>, dim3(grid), dim3(kThreads), 0,
+                             stream, true, a);
     else
-      finalize_kernel<YT, WT, OT, 1, 1><<<grid, kThreads, 0, stream>>>(a);
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 1, 1>, dim3(grid), dim3(kThreads), 0,
+                             stream, true, a);
   }
 }
 

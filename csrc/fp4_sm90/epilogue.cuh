@@ -761,40 +761,45 @@ struct Epilogue {
           const int tid = warp * 32 + lane;
           constexpr int kChunks = kWgCols / 8;
           constexpr int kJPerBlk = kG2Nc / 8;
+          constexpr int kG2Chunks = (kN + kG2Nc - 1) / kG2Nc;
 #pragma unroll
-          for (int jb = 0; jb < kJ / kJPerBlk; ++jb) {
+          for (int jb = 0; jb < kG2Chunks; ++jb) {
             epi::wg_bar(1 + wg);
 #pragma unroll
             for (int jj = 0; jj < kJPerBlk; ++jj) {
               const int j = jb * kJPerBlk + jj;
+              if (j < kJ) {
 #pragma unroll
-              for (int h = 0; h < 2; ++h) {
-                const int tl = 8 * jj + lc + h;
-                const int r = 8 * j + tl - 8 * jj;
-                const bool pv = n0 + r < p_end;
-                const float rs = (pt && pv) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
-                float wk = 1.f;
-                if constexpr (kAllowFinRed) {
-                  if (fin_red && pv) {
-                    wk = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype, __ldg(ep.fin_perm + n0 + r));
-                  }
-                }
-                const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
-#pragma unroll
-                for (int mi = 0; mi < kM64; ++mi)
-#pragma unroll
-                  for (int hh = 0; hh < 2; ++hh) {
-                    const int lcol = 64 * mi + 16 * warp + lr + 8 * hh;
-                    float y = plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh);
-                    if constexpr (kAllowFinRed) {
-                      if (fin_red) y *= wk;
+                for (int h = 0; h < 2; ++h) {
+                  const int tl = 8 * jj + lc + h;
+                  const int r = 8 * j + tl - 8 * jj;
+                  const bool pv = n0 + r < p_end;
+                  const float rs = (pt && pv) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
+                  float wk = 1.f;
+                  if constexpr (kAllowFinRed) {
+                    if (fin_red && pv) {
+                      wk = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                         __ldg(ep.fin_perm + n0 + r));
                     }
-                    epi::sts16(row + (((lcol >> 3) ^ (tl & 7)) << 4) + (lcol & 7) * 2,
-                               epi::bits(epi::from_f<T>(scaled(y))));
                   }
+                  const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+#pragma unroll
+                  for (int mi = 0; mi < kM64; ++mi)
+#pragma unroll
+                    for (int hh = 0; hh < 2; ++hh) {
+                      const int lcol = 64 * mi + 16 * warp + lr + 8 * hh;
+                      float y = plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh);
+                      if constexpr (kAllowFinRed) {
+                        if (fin_red) y *= wk;
+                      }
+                      epi::sts16(row + (((lcol >> 3) ^ (tl & 7)) << 4) + (lcol & 7) * 2,
+                                 epi::bits(epi::from_f<T>(scaled(y))));
+                    }
+                }
               }
             }
             epi::wg_bar(1 + wg);
+            const int ch_rows = (jb + 1) * kG2Nc <= kN ? kG2Nc : (kN - jb * kG2Nc);
             if constexpr (kAllowFinRed) {
               if (fin_red) {
                 if constexpr (128 % kChunks == 0) {
@@ -802,7 +807,7 @@ struct Epilogue {
                   const int tl0 = tid / kChunks;
                   const int ch = tid % kChunks;
 #pragma unroll 1
-                  for (int tl = tl0; tl < kG2Nc; tl += kRowsPerPass) {
+                  for (int tl = tl0; tl < ch_rows; tl += kRowsPerPass) {
                     const int r = jb * kG2Nc + tl;
                     if (n0 + r < p_end) {
                       const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
@@ -816,7 +821,7 @@ struct Epilogue {
                   }
                 } else {
 #pragma unroll 1
-                  for (int it = tid; it < kG2Nc * kChunks; it += 128) {
+                  for (int it = tid; it < ch_rows * kChunks; it += 128) {
                     const int tl = it / kChunks, ch = it % kChunks;
                     const int r = jb * kG2Nc + tl;
                     if (n0 + r < p_end) {
@@ -834,7 +839,7 @@ struct Epilogue {
               }
             }
 #pragma unroll 1
-            for (int it = tid; it < kG2Nc * kChunks; it += 128) {
+            for (int it = tid; it < ch_rows * kChunks; it += 128) {
               const int tl = it / kChunks, ch = it % kChunks;
               const int r = jb * kG2Nc + tl;
               if (n0 + r < p_end) {

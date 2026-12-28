@@ -103,11 +103,10 @@ struct EpiCfg : C {
     constexpr int kWgCols = C::kCtaM / kWgs;
     constexpr long kLimit = long(C::kSmemBudget);
     for (int nc = (C::kCtaM <= 256 ? 32 : 16); nc >= 16; nc /= 2) {
-      if (C::kN % nc == 0) {
-        const long bytes = 1024L + long(C::kStages) * SmemPlan<C>::kStageBytes +
-                           long(kWgs) * kWgCols * nc * 2 + SmemPlan<C>::kBarBytes;
-        if (bytes <= kLimit) return nc;
-      }
+      const int m = nc < C::kN ? nc : C::kN;
+      const long bytes = 1024L + long(C::kStages) * SmemPlan<C>::kStageBytes +
+                         long(kWgs) * kWgCols * m * 2 + SmemPlan<C>::kBarBytes;
+      if (bytes <= kLimit) return m;
     }
     return 8;
   }
@@ -537,6 +536,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
       }
     }
     ptx::cp_async_wait_all();
+    if (tid == 0) ptx::pdl_launch_dependents();
   } else {
     const uint32_t tx = (a_tma ? uint32_t(ASmem<Cfg>::kCodeBytes) : 0u) +
                         (kSfBulk ? uint32_t(ASmem<Cfg>::kSfBytes) : 0u) +
@@ -639,6 +639,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
       }
     }
     ptx::cp_async_wait_all();
+    if (tid == 0) ptx::pdl_launch_dependents();
   }
 }
 
