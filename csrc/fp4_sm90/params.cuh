@@ -337,11 +337,14 @@ struct CrossN {
   int n2_shift;                      // log2(n2)
 };
 
-// Stream-K partial-accumulator scratch and turnstile locks (zeroed by prep; null: Stream-K off).
+// Wait-free Stream-K partial-accumulator scratch and atomic arrival counters (zeroed by prep;
+// null: Stream-K off). Each partial slice (bid, sk_idx) owns private slot (bid + sk_idx); the
+// last-arriving CTA resets locks[sk_idx] = 0 and reduces [b_first .. b_last] in ascending K order.
 struct StreamK {
-  float* partials;   // [max_sk_tiles, kCtaM * kN] FP32 partial accumulators
-  int32_t* locks;    // [max_sk_tiles] turnstile locks holding next expected kt_start
-  int max_sk_tiles;  // capacity in split tiles
+  float* partials;   // [max_sk_slots, kCtaM * kN] FP32 partial accumulators
+  int32_t* locks;    // [max_sk_locks] atomic arrival counters (0-initialized, self-resetting)
+  int max_sk_slots;  // capacity in private partial slice slots
+  int max_sk_locks;  // capacity in split tiles
 };
 
 struct GemmArgs {

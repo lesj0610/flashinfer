@@ -267,10 +267,11 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = int64_t(num_sms) * Cfg::kMinBlocks;
-  // When Stream-K is armed, launch up to max_grid resident CTAs even when tiles < max_grid so all
-  // SMs participate in K-splitting (bounded by tiles * k_units so no empty CTAs launch needlessly).
+  // When wait-free Stream-K is armed, launch up to max_grid CTAs even when tiles < max_grid so
+  // all SMs can participate in K-splitting (bounded by tiles * k_units and max_sk_slots).
   int64_t work = tiles;
-  if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_tiles > 0) {
+  if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_slots > 0 &&
+      args.sk.max_sk_locks > 0) {
     const int k_tiles = (args.a.k + 127) / 128;
     const int k_units = Cfg::kK256 ? ((k_tiles & 1) == 0 ? (k_tiles >> 1) : 1) : k_tiles;
     if (k_units >= 2) work = tiles * int64_t(k_units);

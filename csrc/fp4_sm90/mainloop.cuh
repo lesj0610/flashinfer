@@ -67,7 +67,7 @@ struct SmemPlan {
   static constexpr int kStageBytes = (kBOff + kBBytes + kSaBytes + 1023) / 1024 * 1024;
   static constexpr int kStagingOff = Cfg::kStages * kStageBytes;
   static constexpr int kBarsPerStage = Cfg::kTwoCta ? 1 : (kN2 ? 3 : 2);
-  static constexpr int kBarBytes = Cfg::kStages * kBarsPerStage * 8;
+  static constexpr int kBarBytes = Cfg::kStages * kBarsPerStage * 8 + 8;
   // (n2) re-staging lag in iterations (see above).
   static constexpr int kLag = Cfg::kStages >= 3 ? Cfg::kStages - 2 : 0;
 };
@@ -117,7 +117,7 @@ struct EpiCfg : C {
 // Epilogue staging bytes, or -1 when the epilogue has no staging chunk at this stage count (the
 // configuration does not fit; Epilogue<> is not instantiated then).
 template <class Cfg>
-constexpr int epi_staging_bytes() {
+__host__ __device__ constexpr int epi_staging_bytes() {
   using E = EpiCfg<Cfg>;
   if constexpr (epi_fq(Cfg::kEpi) == Fq::kNvfp4 && epi::StagingN<E>::value == 0) {
     return -1;
@@ -169,10 +169,14 @@ __device__ __forceinline__ TileInfo tile_info(const GemmArgs& g, int tile, int m
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stream-K scheduling: full data-parallel waves first, then K-split across the tail wave.
+// Wait-free Stream-K scheduling: full data-parallel waves first, then K-split across the tail wave.
 // Both producer and consumer compute the identical SkPlan and iterate identical SkTasks.
-// Lock value equals the next expected kt_start (0 -> kt1 -> ... -> 0 on last slice), so K-order
-// FP32 accumulation is deterministic, deadlock-free (blockIdx.x monotonic in k), and self-resetting.
+// Every partial slice (bid, sk_idx) writes its own private buffer slot (bid + sk_idx) — strictly
+// injective over all overlapping (bid, sk_idx) pairs — and atomically increments locks[sk_idx]
+// with GPU-scope acq_rel semantics. Zero spin-waiting: progress is unconditionally guaranteed under
+// any CUDA CTA scheduling order (including serialized 1-CTA-at-a-time execution). The last-arriving
+// CTA resets locks[sk_idx] = 0, reduces [b_first .. b_last] in deterministic ascending K order,
+// and executes Epilogue::apply.
 // ---------------------------------------------------------------------------------------------
 struct SkPlan {
   int dp_tiles;    // number of full DP tiles (= sk_first_tile)
@@ -187,30 +191,42 @@ struct SkTask {
   int kt_end;    // in k_units (exclusive)
 };
 
+__device__ __forceinline__ int sk_cta_of_k(int k, int base, int extra) {
+  const int split = extra * (base + 1);
+  if (k < split) return k / (base + 1);
+  return extra + (k - split) / base;
+}
+
 __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const StreamK& sk,
                                                bool allow_sk = true) {
   SkPlan p{total, 0, 0};
   const int g = gridDim.x;
   const int bid = blockIdx.x;
-  if (!allow_sk || sk.partials == nullptr || sk.locks == nullptr || sk.max_sk_tiles <= 0 ||
-      total <= 0 || k_units < 2 || g <= 1) {
+  if (!allow_sk || sk.partials == nullptr || sk.locks == nullptr || sk.max_sk_slots <= 0 ||
+      sk.max_sk_locks <= 0 || total <= 0 || k_units < 2 || g <= 1) {
     return p;
   }
   const int rem = total % g;
   if (rem == 0) return p;
+  auto fits = [&](int st) {
+    if (st <= 0 || st > sk.max_sk_locks) return false;
+    const int sk_k = st * k_units;
+    const int active_g = sk_k < g ? sk_k : g;
+    return (active_g + st - 1) <= sk.max_sk_slots;
+  };
   int sk_tiles = 0;
   if (total < g) {
     sk_tiles = total;
   } else if (rem * 4 >= g * 3) {
     // High-occupancy tail (>= 75% of a full wave): plain DP avoids FP32 partial-reduction HBM
-    // traffic and lock waits that hurt on lower-bandwidth or power/thermally throttled GPUs.
+    // traffic that can hurt on lower-bandwidth or power/thermally throttled GPUs.
     return p;
-  } else if (rem * 4 <= g && (rem + g) <= sk.max_sk_tiles) {
+  } else if (rem * 4 <= g && fits(rem + g)) {
     sk_tiles = rem + g;
   } else {
     sk_tiles = rem;
   }
-  if (sk_tiles <= 0 || sk_tiles > sk.max_sk_tiles) return p;
+  if (!fits(sk_tiles)) return p;
   p.dp_tiles = total - sk_tiles;
   const int sk_total_k = sk_tiles * k_units;
   const int base = sk_total_k / g;
@@ -243,17 +259,29 @@ __device__ __forceinline__ bool sk_pop_task(const SkPlan& p, int k_units, int& d
   return false;
 }
 
-// Reduces FP32 partial accumulators across K-slices of a split tile in strict K order.
-// Returns true iff this CTA owns the complete accumulator and must execute Epilogue::apply.
+// Wait-free last-arrival FP32 partial reduction in strict deterministic ascending K order.
+// Returns true iff this CTA is the last to arrive (or owns the full tile) and must run Epilogue.
 template <class Cfg>
-__device__ __forceinline__ bool sk_reduce_consumers(const GemmArgs& g, const SkTask& task,
-                                                    int k_units, float (&acc)[Cfg::kAccPerThread],
+__device__ __forceinline__ bool sk_reduce_consumers(const GemmArgs& g, const SkPlan& plan,
+                                                    const SkTask& task, int total, int k_units,
+                                                    float (&acc)[Cfg::kAccPerThread], uint32_t smem,
                                                     int wg, int warp, int lane) {
   const bool is_first = (task.kt_start == 0);
   const bool is_last = (task.kt_end == k_units);
   if (task.sk_idx < 0 || (is_first && is_last)) return true;
+
+  using P = SmemPlan<Cfg>;
+  const uint32_t sk_flag_smem =
+      smem + uint32_t(P::kStagingOff + epi_staging_bytes<Cfg>() + Cfg::kStages * P::kBarsPerStage * 8);
+
   const int ctid = wg * 128 + warp * 32 + lane;
-  float* const pbase = g.sk.partials + size_t(task.sk_idx) * size_t(Cfg::kCtaM) * size_t(Cfg::kN);
+  const int bid = int(blockIdx.x);
+  const size_t tile_elems = size_t(Cfg::kCtaM) * size_t(Cfg::kN);
+  float* const my_buf = g.sk.partials + size_t(bid + task.sk_idx) * tile_elems;
+#pragma unroll
+  for (int i = 0; i < Cfg::kAccPerThread; ++i) {
+    my_buf[i * Cfg::kConsumerThreads + ctid] = acc[i];
+  }
   auto sync_cons = [&]() {
     if constexpr (Cfg::kTwoCta) {
       __syncthreads();
@@ -261,40 +289,32 @@ __device__ __forceinline__ bool sk_reduce_consumers(const GemmArgs& g, const SkT
       ptx::bar_sync_consumers<Cfg::kConsumerThreads>();
     }
   };
-  if (!is_first) {
-    if (ctid == 0) {
-      while (ptx::ld_acquire_gpu_s32(g.sk.locks + task.sk_idx) != task.kt_start) {
-        ptx::nanosleep_64();
-      }
-    }
-    sync_cons();
-  }
-  if (!is_last) {
-    if (is_first) {
-#pragma unroll
-      for (int i = 0; i < Cfg::kAccPerThread; ++i) {
-        pbase[i * Cfg::kConsumerThreads + ctid] = acc[i];
-      }
-    } else {
-#pragma unroll
-      for (int i = 0; i < Cfg::kAccPerThread; ++i) {
-        pbase[i * Cfg::kConsumerThreads + ctid] += acc[i];
-      }
-    }
-    sync_cons();
-    if (ctid == 0) {
-      __threadfence();
-      ptx::st_release_gpu_s32(g.sk.locks + task.sk_idx, task.kt_end);
-    }
-    return false;
-  }
-#pragma unroll
-  for (int i = 0; i < Cfg::kAccPerThread; ++i) {
-    acc[i] += pbase[i * Cfg::kConsumerThreads + ctid];
+  sync_cons();
+
+  const int sk_total_k = (total - plan.dp_tiles) * k_units;
+  const int sk_base = sk_total_k / int(gridDim.x);
+  const int sk_extra = sk_total_k % int(gridDim.x);
+  const int b_first = sk_cta_of_k(task.sk_idx * k_units, sk_base, sk_extra);
+  const int b_last = sk_cta_of_k((task.sk_idx + 1) * k_units - 1, sk_base, sk_extra);
+  const int num_slices = b_last - b_first + 1;
+  if (ctid == 0) {
+    const int32_t old = ptx::atom_add_acq_rel_gpu_s32(g.sk.locks + task.sk_idx, 1);
+    const uint32_t won = uint32_t(old == (num_slices - 1));
+    if (won) ptx::st_relaxed_gpu_s32(g.sk.locks + task.sk_idx, 0);
+    ptx::sts32(sk_flag_smem, won);
   }
   sync_cons();
-  if (ctid == 0) {
-    ptx::st_release_gpu_s32(g.sk.locks + task.sk_idx, 0);
+  if (ptx::lds32(sk_flag_smem) == 0u) return false;
+
+#pragma unroll
+  for (int i = 0; i < Cfg::kAccPerThread; ++i) acc[i] = 0.f;
+#pragma unroll 1
+  for (int b = b_first; b <= b_last; ++b) {
+    const float* const pbuf = g.sk.partials + size_t(b + task.sk_idx) * tile_elems;
+#pragma unroll
+    for (int i = 0; i < Cfg::kAccPerThread; ++i) {
+      acc[i] += pbuf[i * Cfg::kConsumerThreads + ctid];
+    }
   }
   return true;
 }
@@ -855,7 +875,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
         }
       }
       ptx::fence_operands(acc);
-      if (sk_reduce_consumers<Cfg>(g, task, k_stages, acc, wg, warp, lane)) {
+      if (sk_reduce_consumers<Cfg>(g, plan, task, total, k_stages, acc, smem, wg, warp, lane)) {
         Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
       }
     }
@@ -1019,7 +1039,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
       if (lane == 0) {
         ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
       }
-      if (sk_reduce_consumers<Cfg>(g, task, k_tiles, acc, wg, warp, lane)) {
+      if (sk_reduce_consumers<Cfg>(g, plan, task, total, k_tiles, acc, smem, wg, warp, lane)) {
         Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
       }
     }
@@ -1802,7 +1822,7 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
                     cur_task.kt_start + p);
       }
     }
-    if (sk_reduce_consumers<Cfg>(g, epi_task, k_tiles, acc, wg, warp, lane)) {
+    if (sk_reduce_consumers<Cfg>(g, plan, epi_task, total, k_tiles, acc, smem, wg, warp, lane)) {
       Epi::apply(acc, g, epi_ti.e, epi_ti.m0, epi_ti.t, epi_ti.n0, epi_ti.n_valid, wg, warp, lane,
                  staging);
     }

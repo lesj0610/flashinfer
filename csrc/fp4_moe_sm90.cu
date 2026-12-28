@@ -1394,7 +1394,8 @@ void fp4_moe_sm90_run(
     const int half_locks = moe_layout::kMaxSkLocks / 2;
     g1.sk.partials = reinterpret_cast<float*>(at(l.sk_buf));
     g1.sk.locks = reinterpret_cast<int32_t*>(at(l.sk_locks));
-    g1.sk.max_sk_tiles = cap < half_locks ? cap : half_locks;
+    g1.sk.max_sk_slots = cap;
+    g1.sk.max_sk_locks = half_locks;
   }
   gemm(v1, cross, mode1, cta_m1, n1, g1, "GEMM1", [&](int d, GemmArgs& g) {
     g.a = loc1[d];
@@ -1481,7 +1482,8 @@ void fp4_moe_sm90_run(
     const int half_locks = moe_layout::kMaxSkLocks / 2;
     g2.sk.partials = reinterpret_cast<float*>(at(l.sk_buf));
     g2.sk.locks = reinterpret_cast<int32_t*>(at(l.sk_locks)) + half_locks;
-    g2.sk.max_sk_tiles = cap < half_locks ? cap : half_locks;
+    g2.sk.max_sk_slots = cap;
+    g2.sk.max_sk_locks = half_locks;
   }
   gemm(v2, false, mode2, cta_m2, n2, g2, "GEMM2", [&](int d, GemmArgs& g) {
     g.a = loc2[d];
