@@ -1200,8 +1200,8 @@ void fp4_moe_sm90_run(
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
   // Ultra-small batches (tokens <= 4): on-the-fly FP4 gather skips the prep_tiles launch.
-  // Multi-expert batches (top_k >= 2) whose flat [tokens, hidden] FP16 footprint fits within 2/3
-  // of the device L2 cache: dequantize once into L2-warm flat rows and gather via cp.async,
+  // Multi-expert batches (top_k >= 2) whose flat [tokens, hidden] FP16 footprint fits within
+  // the device L2 cache: dequantize once into L2-warm flat rows and gather via cp.async,
   // avoiding redundant per-m-tile dequant and top_k-x expanded HBM writes.
   const size_t flat_bytes = size_t(tokens) * size_t(hidden) * 2;
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16 && tokens <= 4) && kModuleF16 &&
@@ -1210,7 +1210,7 @@ void fp4_moe_sm90_run(
       !g1_fp4_gather && (top_k >= 2) && (ap == APath::kN1 && cta_m1 >= 128) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
       (moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)) >= flat_bytes);
-  const bool g2_fused_fin = tokens <= 32 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
+  const bool g2_fused_fin = tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
                             !localized && fused_finalize && out.has_value() && !keep_unrouted &&
                             out.value().dtype() == dl_bfloat16 && out.value().size(1) == hidden &&
                             (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&

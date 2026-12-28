@@ -763,7 +763,6 @@ struct Epilogue {
           constexpr int kJPerBlk = kG2Nc / 8;
           constexpr int kG2Chunks = (kN + kG2Nc - 1) / kG2Nc;
           const bool odd_lr = (lr & 1) != 0;
-          const bool has_bias = (bias != nullptr);
           const int col_pair_base = 16 * warp + (lr & ~1);
 #pragma unroll
           for (int jb = 0; jb < kG2Chunks; ++jb) {
@@ -781,16 +780,16 @@ struct Epilogue {
                 float wk0 = 1.f, wk1 = 1.f;
                 if constexpr (kAllowFinRed) {
                   if (fin_red) {
-                    wk0 = pv0 ? epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
-                                              __ldg(ep.fin_perm + n0 + r0))
-                              : 0.f;
-                    wk1 = pv1 ? epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
-                                              __ldg(ep.fin_perm + n0 + r1))
-                              : 0.f;
+                    if (pv0) {
+                      wk0 = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                          __ldg(ep.fin_perm + n0 + r0));
+                    }
+                    if (pv1) {
+                      wk1 = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                          __ldg(ep.fin_perm + n0 + r1));
+                    }
                   }
                 }
-                const float sc0 = (kAllowFinRed && fin_red && !has_bias) ? (a * wk0) : a;
-                const float sc1 = (kAllowFinRed && fin_red && !has_bias) ? (a * wk1) : a;
                 const int tl = 8 * jj + lc + (lr & 1);
                 const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
 #pragma unroll
@@ -798,15 +797,10 @@ struct Epilogue {
 #pragma unroll
                   for (int hh = 0; hh < 2; ++hh) {
                     const int idx = (mi * kJ + j) * 4 + 2 * hh;
-                    float v0 = pt ? epi::mul_ftz(acc[idx] * acc_scale, rs0) : (acc[idx] * sc0);
-                    float v1 =
-                        pt ? epi::mul_ftz(acc[idx + 1] * acc_scale, rs1) : (acc[idx + 1] * sc1);
-                    if (has_bias) {
-                      v0 += bb[mi][hh];
-                      v1 += bb[mi][hh];
-                    }
+                    float v0 = scaled(plain_value(acc[idx], rs0, mi, hh));
+                    float v1 = scaled(plain_value(acc[idx + 1], rs1, mi, hh));
                     if constexpr (kAllowFinRed) {
-                      if (fin_red && (pt || has_bias)) {
+                      if (fin_red) {
                         v0 *= wk0;
                         v1 *= wk1;
                       }

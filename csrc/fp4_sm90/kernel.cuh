@@ -284,7 +284,7 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
           const int64_t g_cap = int64_t(args.sk.max_sk_slots) - tiles + 1;
           const int64_t sk_work = tiles * int64_t(k_units);
           const int64_t capped = sk_work < g_cap ? sk_work : g_cap;
-          if (capped > work) work = capped;
+          if (capped >= tiles * 2) work = capped;
         }
       } else {
         work = tiles * int64_t(k_units);
