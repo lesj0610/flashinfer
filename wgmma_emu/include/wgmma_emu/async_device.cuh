@@ -261,16 +261,16 @@
 #define WGEMU_CHK_S_FMAX 71744u      // 1024 * 2 = 2048 B -> 73792
 #define WGEMU_CHK_S_WG_LIVE 73792u   // 8 * 32 * 16 = 4096 B -> 77888
 #define WGEMU_CHK_S_SNAPS 77888u     // 32 * 144 = 4608 B -> 82496
-#define WGEMU_CHK_S_FORBID 82496u    // 1024 * 36 = 36864 B -> 119360
-#define WGEMU_CHK_S_TMAP 119360u     // 8 * 16 = 128 B -> 119488 ({u64 addr, u32 state, u32 pad})
-#define WGEMU_CHK_S_TEPOCH 119552u   // 1024 * 4 = 4096 B -> 123648 (per-thread CTA epoch)
-#define WGEMU_CHK_S_WEPOCH 123648u   // 32 * 4 = 128 B -> 123776 (per-warp syncwarp gen)
-#define WGEMU_CHK_S_MEPOCH 123776u   // 32 * 16 = 512 B -> 124288 ({bar, parity, max_ep, valid})
-#define WGEMU_CHK_S_BEPOCH 124288u   // 16 * 2 * 4 = 128 B -> 124416 (bar.sync id x parity epoch)
-#define WGEMU_CHK_S_BPAR 124416u     // 1024 * 2 = 2048 B -> 126464 (per-thread 16-bit bar parity)
-#define WGEMU_CHK_S_RACE_W 126464u   // 262144 * 4 = 1048576 B -> 1175040 (per-byte write meta)
-#define WGEMU_CHK_S_RACE_R 1175040u  // 262144 * 4 = 1048576 B -> 2223616 (per-byte read meta)
-#define WGEMU_CHK_SLOT_BYTES 2223872u // rounded up to 256 B boundary (~2.12 MiB/slot)
+#define WGEMU_CHK_S_FORBID 82496u     // 1024 * 68 = 69632 B (4 + 8*4 + 8*4 per thread) -> 152128
+#define WGEMU_CHK_S_TMAP 152128u      // 8 * 16 = 128 B -> 152256 ({u64 addr, u32 state, u32 pad})
+#define WGEMU_CHK_S_TEPOCH 152320u    // 1024 * 4 = 4096 B -> 156416 (per-thread CTA epoch)
+#define WGEMU_CHK_S_WEPOCH 156416u    // 32 * 4 = 128 B -> 156544 (per-warp syncwarp gen)
+#define WGEMU_CHK_S_MEPOCH 156544u    // 32 * 16 = 512 B -> 157056 ({bar, parity, max_ep, valid})
+#define WGEMU_CHK_S_BEPOCH 157056u    // 16 * 2 * 4 = 128 B -> 157184 (bar.sync id x parity epoch)
+#define WGEMU_CHK_S_BPAR 157184u      // 1024 * 2 = 2048 B -> 159232 (per-thread 16-bit bar parity)
+#define WGEMU_CHK_S_RACE_W 159232u    // 262144 * 4 = 1048576 B -> 1207808 (per-byte write meta)
+#define WGEMU_CHK_S_RACE_R 1207808u   // 262144 * 4 = 1048576 B -> 2256384 (per-byte read meta)
+#define WGEMU_CHK_SLOT_BYTES 2256640u // rounded up to 256 B boundary (~2.15 MiB/slot)
 
 // mbarrier word layout.
 #define WGEMU_MB_PENDING_MASK 0xFFFFFull

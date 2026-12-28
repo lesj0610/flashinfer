@@ -2029,7 +2029,7 @@ WGEMU_DEV uint64_t chk_snap_ptr(uint64_t slot, uint32_t i) {
 }
 
 WGEMU_DEV uint64_t chk_forbid_ptr(uint64_t slot, uint32_t tid) {
-  return slot + WGEMU_CHK_S_FORBID + 36ull * tid;
+  return slot + WGEMU_CHK_S_FORBID + (4ull + 8ull * WGEMU_CHK_FORBID_CAP) * tid;
 }
 
 WGEMU_DEV uint64_t chk_tmap_ptr(uint64_t slot, uint32_t i) {
@@ -2245,7 +2245,11 @@ WGEMU_DEV void chk_check_write_overlap(uint64_t slot, uint32_t lo, uint32_t hi, 
     }
   }
   // (b) Check other warpgroups' currently live (unwaited) wgmma SMEM ranges
-  for (uint32_t wg = 0u; wg < WGEMU_CHK_WG_MAX; ++wg) {
+  // Serialize with push_live / wait_group updates so (valid, rlo, rhi) cannot be torn.
+  bool hit = false;
+  uint32_t hit_rlo = 0u;
+  chk_lock(slot);
+  for (uint32_t wg = 0u; wg < WGEMU_CHK_WG_MAX && !hit; ++wg) {
     if (wg == my_wg) continue;
     for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
       const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
@@ -2253,10 +2257,15 @@ WGEMU_DEV void chk_check_write_overlap(uint64_t slot, uint32_t lo, uint32_t hi, 
       const uint32_t rlo = (uint32_t)gen_ld(ep, 4);
       const uint32_t rhi = (uint32_t)gen_ld(ep + 4ull, 4);
       if (chk_overlap(lo, hi, rlo, rhi)) {
-        report("wgmma-smem-released-before-wait", lo, rlo, flags);
-        return;
+        hit = true;
+        hit_rlo = rlo;
+        break;
       }
     }
+  }
+  chk_unlock(slot);
+  if (hit) {
+    report("wgmma-smem-released-before-wait", lo, hit_rlo, flags);
   }
 }
 

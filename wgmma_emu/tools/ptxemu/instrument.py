@@ -55,7 +55,7 @@ CHK_HDR_KEY = "chk_hdr"
 CHK_HDR_BYTES = 16
 CHK_POOL_KEY = "chk_pool"
 CHK_SLOTS = 32
-CHK_SLOT_BYTES = 2223872
+CHK_SLOT_BYTES = 2256640
 _CHK_TRIGGERS = (".shared", "wgmma", "cp.async", "mbarrier", "fence.proxy", "membar.proxy")
 
 CNT_KEY = "count_v1"  # symbol __wgemu_global_count_v1 (read by host/shim.c)
