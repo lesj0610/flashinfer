@@ -690,6 +690,7 @@ class _ModuleCtx:
         count: bool = False,
         dl_slots: int = 0,
         dl_records: int = 0,
+        chk_slots: int = 256,
         e4: bool = False,
         e4_slots: int = 0,
     ) -> None:
@@ -704,6 +705,7 @@ class _ModuleCtx:
         self.count = count
         self.dl_slots = dl_slots
         self.dl_records = dl_records
+        self.chk_slots = chk_slots
         # E4 shadow shared memory (ptxemu.rules_smem); off: nothing changes.
         self.e4 = e4
         self.e4_slots = e4_slots
@@ -826,6 +828,11 @@ class Ctx:
     def dl_shape(self) -> tuple[int, int]:
         """E1 pool shape: (slots, records per slot)."""
         return self._m.dl_slots, self._m.dl_records
+
+    @property
+    def chk_slots(self) -> int:
+        """Check-mode pool slot count (CTAs resident at the same time)."""
+        return self._m.chk_slots
 
     @property
     def e4_off(self) -> frozenset[str]:
@@ -1700,8 +1707,9 @@ def translate(
     warn_stream: Any = sys.stderr,
     async_delay: bool = False,
     count: bool = False,
-    dl_slots: int = 128,
+    dl_slots: int = 256,
     dl_records: int = 4096,
+    chk_slots: int = 256,
     smem_global: bool = False,
     e4_slots: int = 512,
     smem_global_entries: str | None = None,
@@ -1771,6 +1779,7 @@ def translate(
                 count=count,
                 dl_slots=dl_slots,
                 dl_records=dl_records,
+                chk_slots=chk_slots,
             )
             rep["e4"] = {
                 "e4_entries": [],
@@ -1797,6 +1806,7 @@ def translate(
         count=count,
         dl_slots=dl_slots,
         dl_records=dl_records,
+        chk_slots=chk_slots,
         e4=smem_global,
         e4_slots=e4_slots,
     )
@@ -1845,6 +1855,8 @@ def translate(
         from . import instrument
 
         instrument.check_shape(dl_slots, dl_records)
+        if mode == "check":
+            instrument.check_chk_slots(chk_slots)
         rule_list = [("instrument", instrument), *rule_list]
         names = ["ptxemu.instrument", *names]
     if smem_global and not async_delay:

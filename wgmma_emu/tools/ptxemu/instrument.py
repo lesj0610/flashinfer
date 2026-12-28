@@ -54,7 +54,8 @@ DL_POOL_KEY = "async_delay_pool"
 CHK_HDR_KEY = "chk_hdr"
 CHK_HDR_BYTES = 16
 CHK_POOL_KEY = "chk_pool"
-CHK_SLOTS = 32
+CHK_SLOTS_DEFAULT = 256
+CHK_SLOTS = CHK_SLOTS_DEFAULT
 CHK_SLOT_BYTES = 2256640
 _CHK_TRIGGERS = (".shared", "wgmma", "cp.async", "mbarrier", "fence.proxy", "membar.proxy")
 
@@ -149,6 +150,13 @@ def check_shape(slots: int, records: int) -> None:
     if not 1 <= records <= DL_MAX_RECORDS:
         raise TranslateError(
             f"E1 pool: record count {records} outside 1..{DL_MAX_RECORDS}"
+        )
+
+
+def check_chk_slots(slots: int) -> None:
+    if not 1 <= slots <= 65535:
+        raise TranslateError(
+            f"check pool: slot count {slots} outside 1..65535 (WGEMU_CHK_SLOTS)"
         )
 
 
@@ -499,9 +507,10 @@ def function_prologue(ctx: Ctx) -> list[str]:
     """E1 and check-mode tracker initialization at the start of every entry."""
     out: list[str] = []
     if chk_on(ctx) and ctx.func is not None and ctx.func.is_entry:
+        chk_slots = ctx.chk_slots
         lch, ch = chk_hdr(ctx)
         lp, pool = _global_addr(
-            ctx, ctx.global_var(CHK_POOL_KEY, CHK_SLOTS * CHK_SLOT_BYTES, 16)
+            ctx, ctx.global_var(CHK_POOL_KEY, chk_slots * CHK_SLOT_BYTES, 16)
         )
         out += [
             *lch,
@@ -511,7 +520,7 @@ def function_prologue(ctx: Ctx) -> list[str]:
                 [
                     ("b32", ch),
                     ("b64", pool),
-                    ("b32", str(CHK_SLOTS)),
+                    ("b32", str(chk_slots)),
                     ("b32", _hex(_flags(ctx))),
                 ],
             ),

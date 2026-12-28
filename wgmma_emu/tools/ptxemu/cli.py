@@ -67,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--dl-slots",
         type=int,
-        default=128,
+        default=256,
         help="E1: pool slots (CTAs running at the same time with delayed copies)",
     )
     ap.add_argument(
@@ -75,6 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=4096,
         help="E1: pending copies per CTA",
+    )
+    ap.add_argument(
+        "--chk-slots",
+        type=int,
+        default=256,
+        help="check mode: pool slots (CTAs resident at the same time), 1..65535",
     )
     ap.add_argument(
         "--smem-global",
@@ -157,6 +163,7 @@ def run(args: argparse.Namespace) -> int:
             count=args.count,
             dl_slots=args.dl_slots,
             dl_records=args.dl_records,
+            chk_slots=args.chk_slots,
             smem_global=args.smem_global,
             e4_slots=args.e4_slots,
             smem_global_entries=args.smem_global_entries,

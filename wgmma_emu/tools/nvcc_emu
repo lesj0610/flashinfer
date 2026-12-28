@@ -23,8 +23,9 @@ Environment:
                          arrives when a thread observes the completion (mbarrier test_wait /
                          try_wait success, cp.async.wait_group / wait_all). Violations print
                          WGEMU-VIOLATION async-delay-* (tools/ptxemu/instrument.py)
-  WGEMU_DL_SLOTS         E1 pool slots per module (default 128: CTAs running at the same time)
+  WGEMU_DL_SLOTS         E1 pool slots per module (default 256: CTAs running at the same time)
   WGEMU_DL_RECORDS       E1 pending copies per CTA (default 4096)
+  WGEMU_CHK_SLOTS        check mode pool slots, CTAs resident at the same time (default 256, 1..65535)
   WGEMU_SMEM_GLOBAL=1    E4: the CTA shared window lives in a per-CTA slot of a global pool, real
                          shared memory is a 32 byte header (tools/ptxemu/rules_smem.py); builds the
                          library with -DWGEMU_SMEM_GLOBAL (own cache key); combinable with
@@ -653,12 +654,16 @@ class Driver:
             raise EmuError(f"WGEMU_E4_SLOTS={self.e4_slots} (expected 1..65535)")
         self.dl_slots = os.environ.get("WGEMU_DL_SLOTS", "")
         self.dl_records = os.environ.get("WGEMU_DL_RECORDS", "")
+        self.chk_slots = os.environ.get("WGEMU_CHK_SLOTS", "")
         for name, val in (
             ("WGEMU_DL_SLOTS", self.dl_slots),
             ("WGEMU_DL_RECORDS", self.dl_records),
+            ("WGEMU_CHK_SLOTS", self.chk_slots),
         ):
             if val and not val.isdigit():
                 raise EmuError(f"{name}={val} (expected a positive integer)")
+        if self.chk_slots and not (1 <= int(self.chk_slots) <= 65535):
+            raise EmuError(f"WGEMU_CHK_SLOTS={self.chk_slots} (expected 1..65535)")
         self.inventory = os.environ.get("WGEMU_INVENTORY")
         self.sm90_audit = os.environ.get("WGEMU_SM90_AUDIT") == "1"
         self.sm90_audit_strict = os.environ.get("WGEMU_SM90_AUDIT_STRICT") == "1"
@@ -738,6 +743,8 @@ class Driver:
             argv.append("--trap")
         if self.allow_cluster:
             argv.append("--allow-cluster")
+        if self.mode == "check" and self.chk_slots:
+            argv += ["--chk-slots", self.chk_slots]
         if self.async_delay:
             argv.append("--async-delay")
             if self.dl_slots:

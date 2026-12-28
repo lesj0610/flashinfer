@@ -238,3 +238,28 @@ def test_sm90_audit_and_diag_join(tmp_path: Path):
     assert item["audit_ctas_per_sm"] == audit_map["k_ok"]["theoretical_ctas_per_sm"]
     assert item["audit_occ_pct"] == audit_map["k_ok"]["occupancy_pct"]
     assert item["audit_eff_waves"] >= 1
+
+
+def test_check_mode_chk_slots_configurable():
+    import pytest
+    from ptxemu.core import TranslateError
+    from ptxemu.instrument import CHK_SLOT_BYTES, CHK_SLOTS_DEFAULT
+
+    body = """
+    .shared .align 16 .b8 smem[64];
+    .reg .u32 %r<4>;
+    mov.u32 %r0, smem;
+    st.shared.u32 [%r0], %r1;
+"""
+    src = _wrap_entry(body)
+    out_def = translate(src, mode="check", warn_stream=None)
+    assert f"__wgemu_global_chk_pool[{CHK_SLOTS_DEFAULT * CHK_SLOT_BYTES}]" in out_def
+    assert f"{CHK_SLOTS_DEFAULT}" in out_def
+
+    out_64 = translate(src, mode="check", chk_slots=64, warn_stream=None)
+    assert f"__wgemu_global_chk_pool[{64 * CHK_SLOT_BYTES}]" in out_64
+
+    with pytest.raises(TranslateError):
+        translate(src, mode="check", chk_slots=0, warn_stream=None)
+    with pytest.raises(TranslateError):
+        translate(src, mode="check", chk_slots=70000, warn_stream=None)
