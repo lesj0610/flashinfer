@@ -231,7 +231,7 @@
 // ---- Check-mode memory-model & wgmma-live tracker (proxy 3-state + fault2 + SMEM race) ------
 #define WGEMU_CHK_HDR_BYTES 16u
 #define WGEMU_CHK_MAGIC 0x43484B31u  // "CHK1"
-#define WGEMU_CHK_SLOTS_DEFAULT 256u
+#define WGEMU_CHK_SLOTS_DEFAULT 320u
 #define WGEMU_CHK_MAX_THREADS 1024u
 #define WGEMU_CHK_CHUNKS 16384u  // 256 KiB / 16 B
 #define WGEMU_CHK_WG_MAX 8u

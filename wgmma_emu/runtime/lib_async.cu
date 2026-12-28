@@ -2380,7 +2380,7 @@ __device__ __noinline__ void wgemu_chk_init(uint32_t hdr, uint64_t pool, uint32_
       }
       if ((k + 1u) % nslots == 0u) {
         if (globaltimer() - t0 > 30000000000ull) {
-          report("chk-no-slot", nslots, 0u, flags);
+          report("chk-no-slot", nslots, gridDim.x * gridDim.y * gridDim.z, flags);
           break;
         }
         nanosleep_ns(1000);

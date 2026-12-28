@@ -67,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--dl-slots",
         type=int,
-        default=256,
+        default=512,
         help="E1: pool slots (CTAs running at the same time with delayed copies)",
     )
     ap.add_argument(
@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--chk-slots",
         type=int,
-        default=256,
+        default=320,
         help="check mode: pool slots (CTAs resident at the same time), 1..65535",
     )
     ap.add_argument(
