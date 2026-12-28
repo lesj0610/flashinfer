@@ -25,7 +25,9 @@ Environment:
                          WGEMU-VIOLATION async-delay-* (tools/ptxemu/instrument.py)
   WGEMU_DL_SLOTS         E1 pool slots per module (default 512: CTAs running at the same time)
   WGEMU_DL_RECORDS       E1 pending copies per CTA (default 4096)
-  WGEMU_CHK_SLOTS        check mode pool slots, CTAs resident at the same time (default 320, 1..65535)
+  WGEMU_CHK_SLOTS        check mode pool slots, CTAs resident at the same time (default 320,
+                         ~2.15 MiB/slot -> ~689 MiB/check module; 1..65535 syntax range, reduce on
+                         small-VRAM GPUs)
   WGEMU_SMEM_GLOBAL=1    E4: the CTA shared window lives in a per-CTA slot of a global pool, real
                          shared memory is a 32 byte header (tools/ptxemu/rules_smem.py); builds the
                          library with -DWGEMU_SMEM_GLOBAL (own cache key); combinable with

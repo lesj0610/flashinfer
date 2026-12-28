@@ -2215,6 +2215,31 @@ WGEMU_DEV bool chk_overlap(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi
   return lo0 < hi1 && lo1 < hi0;
 }
 
+WGEMU_DEV bool chk_add_range_merged(uint32_t* los, uint32_t* his, uint32_t& cnt, uint32_t cap,
+                                    uint32_t lo, uint32_t hi) {
+  if (hi <= lo) return true;
+  for (;;) {
+    bool merged = false;
+    for (uint32_t j = 0u; j < cnt; ++j) {
+      if (los[j] <= hi && lo <= his[j]) {
+        if (los[j] < lo) lo = los[j];
+        if (his[j] > hi) hi = his[j];
+        --cnt;
+        los[j] = los[cnt];
+        his[j] = his[cnt];
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) break;
+  }
+  if (cnt >= cap) return false;
+  los[cnt] = lo;
+  his[cnt] = hi;
+  ++cnt;
+  return true;
+}
+
 WGEMU_DEV void chk_clear_proxy(uint64_t slot, uint32_t lo, uint32_t hi) {
   if (hi <= lo || lo >= WGEMU_DL_SMEM_BYTES) return;
   if (hi > WGEMU_DL_SMEM_BYTES) hi = WGEMU_DL_SMEM_BYTES;
@@ -2656,6 +2681,28 @@ __device__ __noinline__ void wgemu_chk_wgmma_issue(uint32_t hdr, uint64_t adesc,
   const uint32_t seq = (uint32_t)gen_ld(slot + WGEMU_CHK_S_WG_GROUP + 4ull * wg, 4);
   auto push_live = [&](uint32_t lo, uint32_t hi) {
     if (hi <= lo) return;
+    // Preserve exact per-byte max-seq invariant: merge touching/overlapping ranges of the same
+    // wgmma group (seq) and drop strictly subsumed older entries (rlo >= lo && rhi <= hi && rseq <= seq).
+    for (;;) {
+      bool changed = false;
+      for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
+        const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
+        if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) continue;
+        const uint32_t rlo = (uint32_t)gen_ld(ep, 4);
+        const uint32_t rhi = (uint32_t)gen_ld(ep + 4ull, 4);
+        const uint32_t rseq = (uint32_t)gen_ld(ep + 8ull, 4);
+        if (rseq == seq && rlo <= hi && lo <= rhi) {
+          if (rlo < lo) lo = rlo;
+          if (rhi > hi) hi = rhi;
+          gen_st(ep + 12ull, 4, 0u);
+          changed = true;
+        } else if (rseq <= seq && rlo >= lo && rhi <= hi) {
+          gen_st(ep + 12ull, 4, 0u);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
     for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
       const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
       if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) {
@@ -2727,13 +2774,12 @@ __device__ __noinline__ void wgemu_chk_mbar_arrive(uint32_t hdr, uint32_t bar, u
   for (uint32_t i = 0u; i < WGEMU_CHK_WG_LIVE_CAP; ++i) {
     const uint64_t ep = chk_wg_live_ptr(slot, wg, i);
     if ((uint32_t)gen_ld(ep + 12ull, 4) == 0u) continue;
-    if (cnt >= WGEMU_CHK_SNAP_RANGE_CAP) {
+    const uint32_t rlo = (uint32_t)gen_ld(ep, 4);
+    const uint32_t rhi = (uint32_t)gen_ld(ep + 4ull, 4);
+    if (!chk_add_range_merged(los, his, cnt, WGEMU_CHK_SNAP_RANGE_CAP, rlo, rhi)) {
       chk_report_once(slot, 3u, "chk-snap-range-overflow", wg, WGEMU_CHK_SNAP_RANGE_CAP, flags);
       break;
     }
-    los[cnt] = (uint32_t)gen_ld(ep, 4);
-    his[cnt] = (uint32_t)gen_ld(ep + 4ull, 4);
-    ++cnt;
   }
   uint32_t si = WGEMU_CHK_MBAR_SNAP_CAP;
   for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP; ++i) {
@@ -2783,21 +2829,21 @@ __device__ __noinline__ void wgemu_chk_mbar_wait(uint32_t hdr, uint32_t bar, uin
   uint32_t cnt = 0u;
   uint32_t los[WGEMU_CHK_FORBID_CAP];
   uint32_t his[WGEMU_CHK_FORBID_CAP];
-  for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP; ++i) {
+  bool forbid_ovf = false;
+  for (uint32_t i = 0u; i < WGEMU_CHK_MBAR_SNAP_CAP && !forbid_ovf; ++i) {
     const uint64_t sp = chk_snap_ptr(slot, i);
     const uint32_t sc = (uint32_t)gen_ld(sp + 8ull, 4);
     if (sc == 0u) continue;
     if ((uint32_t)gen_ld(sp, 4) != bar || (uint32_t)gen_ld(sp + 4ull, 4) != par) continue;
     for (uint32_t k = 0u; k < sc; ++k) {
-      if (cnt >= WGEMU_CHK_FORBID_CAP) {
+      const uint32_t rlo = (uint32_t)gen_ld(sp + 16ull + 4ull * k, 4);
+      const uint32_t rhi = (uint32_t)gen_ld(sp + 16ull + 4ull * (WGEMU_CHK_SNAP_RANGE_CAP + k), 4);
+      if (!chk_add_range_merged(los, his, cnt, WGEMU_CHK_FORBID_CAP, rlo, rhi)) {
         chk_report_once(slot, 4u, "chk-forbid-overflow", bar, WGEMU_CHK_FORBID_CAP, flags);
+        forbid_ovf = true;
         break;
       }
-      los[cnt] = (uint32_t)gen_ld(sp + 16ull + 4ull * k, 4);
-      his[cnt] = (uint32_t)gen_ld(sp + 16ull + 4ull * (WGEMU_CHK_SNAP_RANGE_CAP + k), 4);
-      ++cnt;
     }
-    if (cnt >= WGEMU_CHK_FORBID_CAP) break;
   }
   uint32_t mbar_ep = 0u;
   for (uint32_t i = 0u; i < WGEMU_CHK_MEPOCH_CAP; ++i) {

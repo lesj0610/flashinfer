@@ -80,7 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--chk-slots",
         type=int,
         default=320,
-        help="check mode: pool slots (CTAs resident at the same time), 1..65535",
+        help="check mode: pool slots (CTAs resident at the same time; ~2.15 MiB/slot, ~689 MiB "
+        "per check module at default 320; 1..65535 syntax range)",
     )
     ap.add_argument(
         "--smem-global",
