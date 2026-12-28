@@ -54,6 +54,36 @@ __device__ __forceinline__ uint32_t mul_f16x2(uint32_t a, uint32_t b) {
   return d;
 }
 
+// Broadcast low / high FP16 half of `s` into mul.rn.f16x2 (no FTZ): ptxas folds the half unpack
+// into HMUL2's native .H0_H0 / .H1_H1 operand modifier, eliminating PRMT broadcast instructions.
+__device__ __forceinline__ uint32_t mul_f16x2_lo(uint32_t a, uint32_t s) {
+  uint32_t d;
+  asm("{\n"
+      ".reg .b16 lo, hi;\n"
+      ".reg .b32 s0;\n"
+      "mov.b32 {lo, hi}, %2;\n"
+      "mov.b32 s0, {lo, lo};\n"
+      "mul.rn.f16x2 %0, %1, s0;\n"
+      "}\n"
+      : "=r"(d)
+      : "r"(a), "r"(s));
+  return d;
+}
+
+__device__ __forceinline__ uint32_t mul_f16x2_hi(uint32_t a, uint32_t s) {
+  uint32_t d;
+  asm("{\n"
+      ".reg .b16 lo, hi;\n"
+      ".reg .b32 s1;\n"
+      "mov.b32 {lo, hi}, %2;\n"
+      "mov.b32 s1, {hi, hi};\n"
+      "mul.rn.f16x2 %0, %1, s1;\n"
+      "}\n"
+      : "=r"(d)
+      : "r"(a), "r"(s));
+  return d;
+}
+
 // IEEE FP32 multiply with subnormals (independent of -ftz / -use_fast_math).
 __device__ __forceinline__ float mul_f32(float a, float b) {
   float d;
@@ -127,31 +157,30 @@ __device__ __forceinline__ void apply_pair(uint32_t w8, uint32_t s, uint32_t uni
 
 // Byte-SIMD FP16 nibble placement directly from packed row bytes p = [B0, B1, B2, B3]
 // (B0/B2 = row g, B1/B3 = row g + 8; low nibble = lo half, high nibble = hi half), bypassing
-// w8_from_bytes and word-wise place2<true>.
+// w8_from_bytes and word-wise place2<true>. Uses HMUL2 .H0_H0 / .H1_H1 scale broadcast (0 PRMT
+// vs 2), saving 2 PRMT instructions per k16 step without adding LOP3 masks.
 template <bool kUnit>
 __device__ __forceinline__ void apply_pair_f16_bytes(uint32_t p, uint32_t s, uint32_t unit,
                                                      uint32_t (&a)[4]) {
-  const uint32_t s0 = ptx::prmt(s, 0u, 0x1010u);  // row g
-  const uint32_t s1 = ptx::prmt(s, 0u, 0x3232u);  // row g + 8
   const uint32_t lo_b = ((p << 4) & 0x80808080u) | ((p << 1) & 0x0E0E0E0Eu);
   const uint32_t hi_b = (p & 0x80808080u) | ((p >> 3) & 0x0E0E0E0Eu);
   // prmt(a, b, 0x5140u) bytes LSB->MSB: [a0, b0, a1, b1] = [lo0, hi0, lo1, hi1]
   const uint32_t p01 = ptx::prmt(lo_b, hi_b, 0x5140u);  // [lo0, hi0, lo1, hi1]
   const uint32_t p23 = ptx::prmt(lo_b, hi_b, 0x7362u);  // [lo2, hi2, lo3, hi3]
-  uint32_t v0 = ptx::prmt(p01, 0u, 0x1404u);            // [0, lo0, 0, hi0] -> a[0] (s0, row g)
-  uint32_t v1 = ptx::prmt(p01, 0u, 0x3424u);            // [0, lo1, 0, hi1] -> a[1] (s1, row g+8)
-  uint32_t v2 = ptx::prmt(p23, 0u, 0x1404u);            // [0, lo2, 0, hi2] -> a[2] (s0, row g)
-  uint32_t v3 = ptx::prmt(p23, 0u, 0x3424u);            // [0, lo3, 0, hi3] -> a[3] (s1, row g+8)
+  uint32_t v0 = ptx::prmt(p01, 0u, 0x1404u);            // [0, lo0, 0, hi0] -> a[0] (row g)
+  uint32_t v1 = ptx::prmt(p01, 0u, 0x3424u);            // [0, lo1, 0, hi1] -> a[1] (row g+8)
+  uint32_t v2 = ptx::prmt(p23, 0u, 0x1404u);            // [0, lo2, 0, hi2] -> a[2] (row g)
+  uint32_t v3 = ptx::prmt(p23, 0u, 0x3424u);            // [0, lo3, 0, hi3] -> a[3] (row g+8)
   if constexpr (kUnit) {
     v0 = mul_f16x2(v0, unit);
     v1 = mul_f16x2(v1, unit);
     v2 = mul_f16x2(v2, unit);
     v3 = mul_f16x2(v3, unit);
   }
-  a[0] = mul_f16x2(v0, s0);
-  a[1] = mul_f16x2(v1, s1);
-  a[2] = mul_f16x2(v2, s0);
-  a[3] = mul_f16x2(v3, s1);
+  a[0] = mul_f16x2_lo(v0, s);
+  a[1] = mul_f16x2_hi(v1, s);
+  a[2] = mul_f16x2_lo(v2, s);
+  a[3] = mul_f16x2_hi(v3, s);
 }
 
 // E4M3 pair -> BF16 pair of scale * 2^-112 with the scale's sign; NaN halves become 0xFFFF.

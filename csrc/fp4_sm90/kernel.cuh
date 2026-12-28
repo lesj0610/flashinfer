@@ -89,11 +89,13 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
     static_assert(Cfg::kThreads == 384 || Cfg::kThreads == 640,
                   "one producer and two or four consumer warp groups");
     if (tid == 0) {
-      // full: thread 0 (expect_tx or plain) + 128 cp.async noinc (+ 128 byte-loaded scale / fp4
-      // gather stores).
-      const bool need_sts_arrive = (a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
-                                   (kFp4Gather<Cfg> && args.b.tiled == 2);
-      const uint32_t full_count = 129u + (need_sts_arrive ? 128u : 0u);
+      // full: TMA-only path needs only thread 0 (expect_tx); otherwise thread 0 + 128 cp.async
+      // noinc (+ 128 byte-loaded scale / fp4 gather stores).
+      const bool tma_only = producer_is_tma_only<Cfg>(args);
+      const bool need_sts_arrive =
+          !tma_only && ((a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
+                        (kFp4Gather<Cfg> && args.b.tiled == 2));
+      const uint32_t full_count = tma_only ? 1u : (129u + (need_sts_arrive ? 128u : 0u));
 #pragma unroll 1
       for (int s = 0; s < Cfg::kStages; ++s) {
         ptx::mbar_init(bars.full + 8u * s, full_count);
@@ -267,17 +269,18 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = int64_t(num_sms) * Cfg::kMinBlocks;
-  // When wait-free Stream-K is armed, inflate grid above tiles only within what fits(tiles) can
-  // actually accept (g + tiles - 1 <= max_sk_slots and tiles <= max_sk_locks), avoiding idle CTAs
-  // when scratch slots are tight.
+  // When wait-free Stream-K is armed, inflate grid above tiles only when make_sk_plan will
+  // actually split a single wave (tiles * 2 <= max_grid && k_units >= 4) and within what
+  // fits(tiles) accepts (g + tiles - 1 <= max_sk_slots and tiles <= max_sk_locks).
   int64_t work = tiles;
   if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_slots > 0 &&
       args.sk.max_sk_locks > 0) {
     const int k_tiles = (args.a.k + 127) / 128;
     const int k_units = Cfg::kK256 ? ((k_tiles & 1) == 0 ? (k_tiles >> 1) : 1) : k_tiles;
-    if (k_units >= 2) {
+    if (k_units >= 4) {
       if (tiles < max_grid) {
-        if (tiles <= args.sk.max_sk_locks && args.sk.max_sk_slots >= tiles + 1) {
+        if (tiles * 2 <= max_grid && tiles <= args.sk.max_sk_locks &&
+            args.sk.max_sk_slots >= tiles + 1) {
           const int64_t g_cap = int64_t(args.sk.max_sk_slots) - tiles + 1;
           const int64_t sk_work = tiles * int64_t(k_units);
           const int64_t capped = sk_work < g_cap ? sk_work : g_cap;

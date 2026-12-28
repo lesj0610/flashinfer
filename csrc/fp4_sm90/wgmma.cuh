@@ -267,10 +267,22 @@ __device__ __forceinline__ void fence_operands(float (&d)[NR]) {
 constexpr uint64_t kBDescHi = (uint64_t(1024 >> 4) << 32) | (uint64_t(1) << 62);
 constexpr uint64_t kBDescLbo = uint64_t(1) << 16;
 
+__device__ __forceinline__ uint64_t make_b_desc_from_lo(uint32_t lo32) {
+  return kBDescHi | uint64_t(lo32);
+}
+
 template <int N>
 __device__ __forceinline__ uint64_t b_desc(uint32_t b_stage, int s) {
   const uint32_t addr = b_stage + uint32_t(s >> 2) * uint32_t(N * 128) + uint32_t(s & 3) * 32u;
-  return kBDescHi | kBDescLbo | uint64_t((addr & 0x3FFFFu) >> 4);
+  const uint32_t lo = ((addr & 0x3FFFFu) >> 4) | (1u << 16);
+  return make_b_desc_from_lo(lo);
+}
+
+// Uniform-friendly B descriptor base (low 32 bits) for a warp-uniform stage pointer `b_stage`.
+template <int N>
+__device__ __forceinline__ uint32_t b_desc_lo(uint32_t b_stage, int half) {
+  const uint32_t addr = b_stage + uint32_t(half) * uint32_t(N * 128);
+  return ((addr & 0x3FFFFu) >> 4) | (1u << 16);
 }
 
 // wgmma.mma_async m64nNk16, f32 (+)= {bf16|f16} (A registers) x {bf16|f16} (B descriptor); scale-d

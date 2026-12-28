@@ -1142,10 +1142,11 @@ void fp4_moe_sm90_run(
       << "cudaDeviceGetAttribute(SM count)";
   int l2_bytes_attr = 0;
   cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, x.device().device_id);
-  // Reserve at least 1/3 of L2 for weights and epilogue traffic so flat activation gather stays
-  // L2-resident across SKUs and varying L2 pressure without thrashing.
+  // Keep flat [tokens, hidden] FP16 activations up to the device L2 capacity: for multi-expert
+  // calls (top_k >= 2), writing 1x flat rows and gathering in G1 avoids top_k-x expanded HBM
+  // writes in prep_tiles and top_k-x HBM reads in G1 (e.g. 33.5 MB vs 268 MB at M=8192).
   const size_t l2_flat_budget =
-      l2_bytes_attr > 0 ? (size_t(l2_bytes_attr) * 2 / 3) : (size_t(32) * 1024 * 1024);
+      l2_bytes_attr > 0 ? size_t(l2_bytes_attr) : (size_t(48) * 1024 * 1024);
   TVM_FFI_ICHECK(!localized || (loc_stream[0] != loc_stream[1] && loc_stream[0] != stream &&
                                 loc_stream[1] != stream))
       << "localized streams must be distinct and differ from the current stream";
@@ -1206,10 +1207,10 @@ void fp4_moe_sm90_run(
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16 && tokens <= 4) && kModuleF16 &&
                              !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
   const bool g1_fp4_flat =
-      !g1_fp4_gather && (top_k >= 2) && (ap == APath::kN1 && cta_m1 >= 256) && kModuleF16 &&
+      !g1_fp4_gather && (top_k >= 2) && (ap == APath::kN1 && cta_m1 >= 128) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
       (moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)) >= flat_bytes);
-  const bool g2_fused_fin = tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
+  const bool g2_fused_fin = tokens <= 32 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
                             !localized && fused_finalize && out.has_value() && !keep_unrouted &&
                             out.value().dtype() == dl_bfloat16 && out.value().size(1) == hidden &&
                             (hidden % (cta_m2 / 2)) == 0 && (hidden % 8) == 0 &&

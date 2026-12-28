@@ -45,6 +45,16 @@ namespace fp4_sm90 {
 namespace fin {
 
 constexpr int kThreads = 256;
+constexpr int kSmallThreads = 64;
+constexpr int kSmemMaxSlots = 16;
+
+__device__ __forceinline__ uint4 ldcs_u4(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
 
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
 __device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat162float(*p); }
@@ -54,12 +64,15 @@ __device__ __forceinline__ float ldg1(const __nv_bfloat16* p) { return __bfloat1
 __device__ __forceinline__ float ldg1(const half* p) { return __half2float(__ldg(p)); }
 
 __device__ __forceinline__ void ld8(const float* p, float (&f)[8]) {
-  const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
-  f[0] = a.x, f[1] = a.y, f[2] = a.z, f[3] = a.w, f[4] = b.x, f[5] = b.y, f[6] = b.z, f[7] = b.w;
+  const uint4 a = ldcs_u4(p), b = ldcs_u4(p + 4);
+  f[0] = __uint_as_float(a.x), f[1] = __uint_as_float(a.y), f[2] = __uint_as_float(a.z),
+  f[3] = __uint_as_float(a.w);
+  f[4] = __uint_as_float(b.x), f[5] = __uint_as_float(b.y), f[6] = __uint_as_float(b.z),
+  f[7] = __uint_as_float(b.w);
 }
 template <class T>
 __device__ __forceinline__ void ld8(const T* p, float (&f)[8]) {
-  const uint4 w = *reinterpret_cast<const uint4*>(p);
+  const uint4 w = ldcs_u4(p);
   const T* e = reinterpret_cast<const T*>(&w);
 #pragma unroll
   for (int i = 0; i < 8; ++i) f[i] = ld1(e + i);
@@ -67,12 +80,20 @@ __device__ __forceinline__ void ld8(const T* p, float (&f)[8]) {
 
 __device__ __forceinline__ void st1(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 __device__ __forceinline__ void st1(half* p, float v) { *p = __float2half_rn(v); }
+__device__ __forceinline__ uint32_t pack2_out(__nv_bfloat16*, float lo, float hi) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+__device__ __forceinline__ uint32_t pack2_out(half*, float lo, float hi) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
 template <class T>
 __device__ __forceinline__ void st8(T* p, const float (&f)[8]) {
-  uint4 w;
-  T* e = reinterpret_cast<T*>(&w);
-#pragma unroll
-  for (int i = 0; i < 8; ++i) st1(e + i, f[i]);
+  const uint4 w = make_uint4(pack2_out(p, f[0], f[1]), pack2_out(p, f[2], f[3]),
+                             pack2_out(p, f[4], f[5]), pack2_out(p, f[6], f[7]));
   *reinterpret_cast<uint4*>(p) = w;
 }
 
@@ -108,10 +129,11 @@ __device__ __forceinline__ float add_bf16(float a, float b) {
 constexpr int kSlots = 8;
 
 // A row segment of V values as loaded: 16 bytes for 2-byte types, two float4 for FP32.
+// Streaming loads (ld.global.cs) avoid polluting L2 with once-read GEMM2 rows.
 template <class T>
 struct Seg8 {
   uint4 w;
-  __device__ __forceinline__ void load(const T* p) { w = *reinterpret_cast<const uint4*>(p); }
+  __device__ __forceinline__ void load(const T* p) { w = ldcs_u4(p); }
   __device__ __forceinline__ void get(float (&f)[8]) const {
     const T* e = reinterpret_cast<const T*>(&w);
 #pragma unroll
@@ -120,93 +142,74 @@ struct Seg8 {
 };
 template <>
 struct Seg8<float> {
-  float4 a, b;
+  uint4 a, b;
   __device__ __forceinline__ void load(const float* p) {
-    a = reinterpret_cast<const float4*>(p)[0];
-    b = reinterpret_cast<const float4*>(p)[1];
+    a = ldcs_u4(p);
+    b = ldcs_u4(p + 4);
   }
   __device__ __forceinline__ void get(float (&f)[8]) const {
-    f[0] = a.x, f[1] = a.y, f[2] = a.z, f[3] = a.w, f[4] = b.x, f[5] = b.y, f[6] = b.z, f[7] = b.w;
+    f[0] = __uint_as_float(a.x), f[1] = __uint_as_float(a.y), f[2] = __uint_as_float(a.z),
+    f[3] = __uint_as_float(a.w);
+    f[4] = __uint_as_float(b.x), f[5] = __uint_as_float(b.y), f[6] = __uint_as_float(b.z),
+    f[7] = __uint_as_float(b.w);
   }
 };
 
-template <class YT, class WT, class OT, int V, int S>
-__global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
+template <class YT, class WT, class OT, int V, int S, int kBlock = kThreads>
+__global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
   const YT* y = static_cast<const YT*>(a.y);
   const WT* w = static_cast<const WT*>(a.topk_weights);
   OT* out = static_cast<OT*>(a.out);
   const int hv = (a.hidden + V - 1) / V;
   const int64_t total = static_cast<int64_t>(a.tokens) * hv;
-  const bool one_cta_per_tok = (hv == kThreads);
+  const bool one_tok_per_cta = (hv >= kBlock) && ((hv % kBlock) == 0);
+  const bool use_smem_meta = one_tok_per_cta && (a.top_k <= kSmemMaxSlots);
+  const int ctas_per_tok = one_tok_per_cta ? (hv / kBlock) : 1;
+  __shared__ int s_row[kSmemMaxSlots];
+  __shared__ float s_wk[kSmemMaxSlots];
   using Seg = std::conditional_t<V == 8, Seg8<YT>, YT>;
   ptx::pdl_wait();
-  for (int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; i < total;
-       i += static_cast<int64_t>(gridDim.x) * kThreads) {
-    const int t = one_cta_per_tok ? static_cast<int>(i >> 8) : static_cast<int>(i / hv);
-    const int c0 = one_cta_per_tok ? static_cast<int>(threadIdx.x) * V : static_cast<int>(i % hv) * V;
-    const int64_t slot0 = static_cast<int64_t>(t) * a.top_k;
-    float acc[V];
-#pragma unroll
-    for (int v = 0; v < V; ++v) acc[v] = 0.f;
-    bool routed = false;
-    if constexpr (S == 1) {
-      for (int k = 0; k < a.top_k; ++k) {
-        const int row = __ldg(a.src_permuted + slot0 + k);
-        if (row < 0) continue;
-        routed = true;
-        const float wk = w != nullptr ? ldg1(w + slot0 + k) : 1.f;
-        const YT* src = y + static_cast<int64_t>(row) * a.y_ld + c0;
-        float f[V];
-        if constexpr (V == 8) {
-          ld8(src, f);
-        } else {
-          f[0] = ld1(src);
+  for (int64_t base = static_cast<int64_t>(blockIdx.x) * kBlock; base < total;
+       base += static_cast<int64_t>(gridDim.x) * kBlock) {
+    const int64_t i = base + threadIdx.x;
+    const bool active = i < total;
+    int t = 0, c0 = 0;
+    if (one_tok_per_cta) {
+      const int64_t blk = base / kBlock;
+      t = static_cast<int>(blk / ctas_per_tok);
+      const int chunk = static_cast<int>(blk - static_cast<int64_t>(t) * ctas_per_tok);
+      c0 = (chunk * kBlock + static_cast<int>(threadIdx.x)) * V;
+      if (use_smem_meta) {
+        if (static_cast<int>(threadIdx.x) < a.top_k) {
+          const int64_t sidx = static_cast<int64_t>(t) * a.top_k + threadIdx.x;
+          s_row[threadIdx.x] = __ldg(a.src_permuted + sidx);
+          s_wk[threadIdx.x] = w != nullptr ? ldg1(w + sidx) : 1.f;
         }
-#if defined(FP4_SM90_W4A16_REF)
-        if (a.fused) {
-#pragma unroll
-          for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);
-          continue;
-        }
-#pragma unroll
-        for (int v = 0; v < V; ++v) acc[v] = k == 0 ? mul_rn(f[v], wk) : fma_rn(f[v], wk, acc[v]);
-#else
-#pragma unroll
-        for (int v = 0; v < V; ++v) acc[v] = fmaf(wk, f[v], acc[v]);
-#endif
+        __syncthreads();
       }
-    } else {
-      for (int k0 = 0; k0 < a.top_k; k0 += S) {
-        int row[S];
-        float wk[S];
+    } else if (active) {
+      t = static_cast<int>(i / hv);
+      c0 = static_cast<int>(i % hv) * V;
+    }
+    if (active) {
+      const int64_t slot0 = static_cast<int64_t>(t) * a.top_k;
+      float acc[V];
 #pragma unroll
-        for (int j = 0; j < S; ++j) {
-          const bool in = k0 + j < a.top_k;
-          row[j] = in ? __ldg(a.src_permuted + slot0 + k0 + j) : -1;
-          wk[j] = in && w != nullptr ? ldg1(w + slot0 + k0 + j) : 1.f;
-        }
-        Seg seg[S];
-#pragma unroll
-        for (int j = 0; j < S; ++j) {
-          if (row[j] >= 0) {
-            const YT* src = y + static_cast<int64_t>(row[j]) * a.y_ld + c0;
-            if constexpr (V == 8) {
-              seg[j].load(src);
-            } else {
-              seg[j] = *src;
-            }
-          }
-        }
-#pragma unroll
-        for (int j = 0; j < S; ++j) {
-          if (row[j] < 0) continue;
+      for (int v = 0; v < V; ++v) acc[v] = 0.f;
+      bool routed = false;
+      if constexpr (S == 1) {
+        for (int k = 0; k < a.top_k; ++k) {
+          const int row = use_smem_meta ? s_row[k] : __ldg(a.src_permuted + slot0 + k);
+          if (row < 0) continue;
           routed = true;
-          const int k = k0 + j;
+          const float wk =
+              use_smem_meta ? s_wk[k] : (w != nullptr ? ldg1(w + slot0 + k) : 1.f);
+          const YT* src = y + static_cast<int64_t>(row) * a.y_ld + c0;
           float f[V];
           if constexpr (V == 8) {
-            seg[j].get(f);
+            ld8(src, f);
           } else {
-            f[0] = ld1(&seg[j]);
+            f[0] = ld1(src);
           }
 #if defined(FP4_SM90_W4A16_REF)
           if (a.fused) {
@@ -216,28 +219,81 @@ __global__ void __launch_bounds__(kThreads) finalize_kernel(FinalizeArgs a) {
           }
 #pragma unroll
           for (int v = 0; v < V; ++v)
-            acc[v] = k == 0 ? mul_rn(f[v], wk[j]) : fma_rn(f[v], wk[j], acc[v]);
+            acc[v] = k == 0 ? mul_rn(f[v], wk) : fma_rn(f[v], wk, acc[v]);
 #else
-          (void)k;
 #pragma unroll
-          for (int v = 0; v < V; ++v) acc[v] = fmaf(wk[j], f[v], acc[v]);
+          for (int v = 0; v < V; ++v) acc[v] = fmaf(wk, f[v], acc[v]);
 #endif
+        }
+      } else {
+        for (int k0 = 0; k0 < a.top_k; k0 += S) {
+          int row[S];
+          float wk[S];
+#pragma unroll
+          for (int j = 0; j < S; ++j) {
+            const bool in = k0 + j < a.top_k;
+            row[j] = in ? (use_smem_meta ? s_row[k0 + j] : __ldg(a.src_permuted + slot0 + k0 + j))
+                        : -1;
+            wk[j] = in ? (use_smem_meta ? s_wk[k0 + j]
+                                        : (w != nullptr ? ldg1(w + slot0 + k0 + j) : 1.f))
+                       : 1.f;
+          }
+          Seg seg[S];
+#pragma unroll
+          for (int j = 0; j < S; ++j) {
+            if (row[j] >= 0) {
+              const YT* src = y + static_cast<int64_t>(row[j]) * a.y_ld + c0;
+              if constexpr (V == 8) {
+                seg[j].load(src);
+              } else {
+                seg[j] = *src;
+              }
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < S; ++j) {
+            if (row[j] < 0) continue;
+            routed = true;
+            const int k = k0 + j;
+            float f[V];
+            if constexpr (V == 8) {
+              seg[j].get(f);
+            } else {
+              f[0] = ld1(&seg[j]);
+            }
+#if defined(FP4_SM90_W4A16_REF)
+            if (a.fused) {
+#pragma unroll
+              for (int v = 0; v < V; ++v) acc[v] = add_bf16(acc[v], f[v]);
+              continue;
+            }
+#pragma unroll
+            for (int v = 0; v < V; ++v)
+              acc[v] = k == 0 ? mul_rn(f[v], wk[j]) : fma_rn(f[v], wk[j], acc[v]);
+#else
+            (void)k;
+#pragma unroll
+            for (int v = 0; v < V; ++v) acc[v] = fmaf(wk[j], f[v], acc[v]);
+#endif
+          }
+        }
+      }
+      if (routed || !a.keep_unrouted) {
+        OT* dst = out + static_cast<int64_t>(t) * a.out_ld + c0;
+        if constexpr (V == 8) {
+          st8(dst, acc);
+        } else {
+          st1(dst, acc[0]);
         }
       }
     }
-    if (!routed && a.keep_unrouted) continue;
-    OT* dst = out + static_cast<int64_t>(t) * a.out_ld + c0;
-    if constexpr (V == 8) {
-      st8(dst, acc);
-    } else {
-      st1(dst, acc[0]);
-    }
+    if (use_smem_meta) __syncthreads();
   }
   if (threadIdx.x == 0) ptx::pdl_launch_dependents();
 }
 
 // Blocks one wave of the chunked kernel holds on the current device, cached per thread.
-template <class YT, class WT, class OT, int V>
+template <class YT, class WT, class OT, int V, int kBlock = kThreads>
 int one_wave_blocks() {
   thread_local int cached_dev = -1, cached_blocks = 0;
   int dev = 0;
@@ -249,7 +305,7 @@ int one_wave_blocks() {
         "finalize: SM count query failed");
     FLASHINFER_CHECK(
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &per_sm, finalize_kernel<YT, WT, OT, V, kSlots>, kThreads, 0) == cudaSuccess,
+            &per_sm, finalize_kernel<YT, WT, OT, V, kSlots, kBlock>, kBlock, 0) == cudaSuccess,
         "finalize: occupancy query failed");
     cached_dev = dev;
     cached_blocks = sms * per_sm;
@@ -260,27 +316,37 @@ int one_wave_blocks() {
 template <class YT, class WT, class OT>
 void launch_v(const FinalizeArgs& a, bool vec, cudaStream_t stream) {
   const int v = vec ? 8 : 1;
-  const int64_t total = static_cast<int64_t>(a.tokens) * ((a.hidden + v - 1) / v);
-  const int grid = static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 1 << 20));
-  // A grid that fits in one wave has no other blocks to hide the dependent loads of a slot behind,
-  // so it reads the slots of a token in chunks; a larger grid keeps the registers for residency.
+  const int hv = (a.hidden + v - 1) / v;
+  const int64_t total = static_cast<int64_t>(a.tokens) * hv;
+  const int grid256 =
+      static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 1 << 20));
   if (vec) {
-    if (grid <= one_wave_blocks<YT, WT, OT, 8>())
-      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, kSlots>, dim3(grid), dim3(kThreads), 0,
-                             stream, true, a);
-    else if (a.top_k >= 4)
-      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 4>, dim3(grid), dim3(kThreads), 0,
-                             stream, true, a);
-    else
-      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 1>, dim3(grid), dim3(kThreads), 0,
-                             stream, true, a);
+    // Small batches whose 256-thread grid under-fills the device SMs split each token across
+    // 64-thread CTAs (4x more blocks) to saturate memory latency across all SMs.
+    const int wave256 = one_wave_blocks<YT, WT, OT, 8, kThreads>();
+    if (hv >= kSmallThreads && (hv % kSmallThreads) == 0 && grid256 < wave256) {
+      const int grid64 = static_cast<int>(
+          std::min<int64_t>((total + kSmallThreads - 1) / kSmallThreads, 1 << 20));
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, kSlots, kSmallThreads>, dim3(grid64),
+                             dim3(kSmallThreads), 0, stream, true, a);
+    } else if (a.top_k <= kSlots || grid256 <= wave256) {
+      // Issuing all <= kSlots routed loads together maximizes memory-level parallelism on HBM.
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, kSlots, kThreads>, dim3(grid256),
+                             dim3(kThreads), 0, stream, true, a);
+    } else if (a.top_k >= 4) {
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 4, kThreads>, dim3(grid256),
+                             dim3(kThreads), 0, stream, true, a);
+    } else {
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 1, kThreads>, dim3(grid256),
+                             dim3(kThreads), 0, stream, true, a);
+    }
   } else {
-    if (grid <= one_wave_blocks<YT, WT, OT, 1>())
-      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 1, kSlots>, dim3(grid), dim3(kThreads), 0,
-                             stream, true, a);
+    if (grid256 <= one_wave_blocks<YT, WT, OT, 1, kThreads>())
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 1, kSlots, kThreads>, dim3(grid256),
+                             dim3(kThreads), 0, stream, true, a);
     else
-      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 1, 1>, dim3(grid), dim3(kThreads), 0,
-                             stream, true, a);
+      ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 1, 1, kThreads>, dim3(grid256),
+                             dim3(kThreads), 0, stream, true, a);
   }
 }
 

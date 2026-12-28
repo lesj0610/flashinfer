@@ -762,6 +762,9 @@ struct Epilogue {
           constexpr int kChunks = kWgCols / 8;
           constexpr int kJPerBlk = kG2Nc / 8;
           constexpr int kG2Chunks = (kN + kG2Nc - 1) / kG2Nc;
+          const bool odd_lr = (lr & 1) != 0;
+          const bool has_bias = (bias != nullptr);
+          const int col_pair_base = 16 * warp + (lr & ~1);
 #pragma unroll
           for (int jb = 0; jb < kG2Chunks; ++jb) {
             epi::wg_bar(1 + wg);
@@ -769,33 +772,54 @@ struct Epilogue {
             for (int jj = 0; jj < kJPerBlk; ++jj) {
               const int j = jb * kJPerBlk + jj;
               if (j < kJ) {
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                  const int tl = 8 * jj + lc + h;
-                  const int r = 8 * j + tl - 8 * jj;
-                  const bool pv = n0 + r < p_end;
-                  const float rs = (pt && pv) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r]) : 0.f;
-                  float wk = 1.f;
-                  if constexpr (kAllowFinRed) {
-                    if (fin_red && pv) {
-                      wk = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
-                                         __ldg(ep.fin_perm + n0 + r));
-                    }
+                const int r0 = 8 * j + lc;
+                const int r1 = r0 + 1;
+                const bool pv0 = n0 + r0 < p_end;
+                const bool pv1 = n0 + r1 < p_end;
+                const float rs0 = (pt && pv0) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r0]) : 0.f;
+                const float rs1 = (pt && pv1) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r1]) : 0.f;
+                float wk0 = 1.f, wk1 = 1.f;
+                if constexpr (kAllowFinRed) {
+                  if (fin_red) {
+                    wk0 = pv0 ? epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                              __ldg(ep.fin_perm + n0 + r0))
+                              : 0.f;
+                    wk1 = pv1 ? epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                              __ldg(ep.fin_perm + n0 + r1))
+                              : 0.f;
                   }
-                  const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
-#pragma unroll
-                  for (int mi = 0; mi < kM64; ++mi)
-#pragma unroll
-                    for (int hh = 0; hh < 2; ++hh) {
-                      const int lcol = 64 * mi + 16 * warp + lr + 8 * hh;
-                      float y = plain_value(acc[(mi * kJ + j) * 4 + 2 * hh + h], rs, mi, hh);
-                      if constexpr (kAllowFinRed) {
-                        if (fin_red) y *= wk;
-                      }
-                      epi::sts16(row + (((lcol >> 3) ^ (tl & 7)) << 4) + (lcol & 7) * 2,
-                                 epi::bits(epi::from_f<T>(scaled(y))));
-                    }
                 }
+                const float sc0 = (kAllowFinRed && fin_red && !has_bias) ? (a * wk0) : a;
+                const float sc1 = (kAllowFinRed && fin_red && !has_bias) ? (a * wk1) : a;
+                const int tl = 8 * jj + lc + (lr & 1);
+                const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+#pragma unroll
+                for (int mi = 0; mi < kM64; ++mi)
+#pragma unroll
+                  for (int hh = 0; hh < 2; ++hh) {
+                    const int idx = (mi * kJ + j) * 4 + 2 * hh;
+                    float v0 = pt ? epi::mul_ftz(acc[idx] * acc_scale, rs0) : (acc[idx] * sc0);
+                    float v1 =
+                        pt ? epi::mul_ftz(acc[idx + 1] * acc_scale, rs1) : (acc[idx + 1] * sc1);
+                    if (has_bias) {
+                      v0 += bb[mi][hh];
+                      v1 += bb[mi][hh];
+                    }
+                    if constexpr (kAllowFinRed) {
+                      if (fin_red && (pt || has_bias)) {
+                        v0 *= wk0;
+                        v1 *= wk1;
+                      }
+                    }
+                    // Transpose 2x2 (col_even/odd x tok_even/odd) across lane ^ 4 so every thread
+                    // writes two adjacent columns of one token with conflict-free 32-bit STS.
+                    const float peer = __shfl_xor_sync(0xFFFFFFFFu, odd_lr ? v0 : v1, 4);
+                    const float c_even = odd_lr ? peer : v0;
+                    const float c_odd = odd_lr ? v1 : peer;
+                    const int col_pair = 64 * mi + col_pair_base + 8 * hh;
+                    ptx::sts32(row + (((col_pair >> 3) ^ (tl & 7)) << 4) + (col_pair & 7) * 2,
+                               epi::bits2<T>(c_even, c_odd));
+                  }
               }
             }
             epi::wg_bar(1 + wg);
@@ -965,6 +989,7 @@ struct Epilogue {
         }
       }
       constexpr int kChChunks = (kN + kNc - 1) / kNc;
+      const bool odd_lr = (lr & 1) != 0;
 #pragma unroll
       for (int ch = 0; ch < kChChunks; ++ch) {
         epi::wg_bar(1 + wg);  // the previous chunk (or tile) has been read
@@ -972,20 +997,21 @@ struct Epilogue {
         for (int jj = 0; jj < kNc / 8; ++jj) {
           const int j = ch * (kNc / 8) + jj;
           if (j < kJ) {
+            const int tl = 8 * jj + lc + (lr & 1);
+            const uint32_t row = st + tl * (kUnits * 16);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              const int tl = 8 * jj + lc + h;
-              const uint32_t row = st + tl * (kUnits * 16);
+            for (int mi = 0; mi < kM64; ++mi) {
 #pragma unroll
-              for (int mi = 0; mi < kM64; ++mi) {
-#pragma unroll
-                for (int hh = 0; hh < (kGated ? 1 : 2); ++hh) {
-                  const int lcol =
-                      kGated ? 32 * mi + 8 * warp + lr : 64 * mi + 16 * warp + lr + 8 * hh;
-                  const int i = kGated ? mi * kJ + j : (mi * kJ + j) * 2 + hh;
-                  epi::sts16(row + (((lcol >> 3) ^ (tl % kUnits)) << 4) + (lcol & 7) * 2,
-                             static_cast<uint16_t>(yp[i] >> (16 * h)));
-                }
+              for (int hh = 0; hh < (kGated ? 1 : 2); ++hh) {
+                const int col_pair = kGated ? (32 * mi + 8 * warp + (lr & ~1))
+                                            : (64 * mi + 16 * warp + (lr & ~1) + 8 * hh);
+                const int i = kGated ? mi * kJ + j : (mi * kJ + j) * 2 + hh;
+                const uint32_t v = yp[i];
+                const uint32_t peer = __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+                const uint32_t pair =
+                    odd_lr ? ptx::prmt(peer, v, 0x7632u) : ptx::prmt(v, peer, 0x5410u);
+                ptx::sts32(row + (((col_pair >> 3) ^ (tl % kUnits)) << 4) + (col_pair & 7) * 2,
+                           pair);
               }
             }
           }
