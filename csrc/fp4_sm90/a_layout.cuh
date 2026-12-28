@@ -603,32 +603,73 @@ __device__ __forceinline__ void a_load_sf(uint32_t st, const AFragRows& f, uint3
   }
 }
 
+// Per-chunk (2 k16 steps: 2*g2 and 2*g2 + 1) scale loader for rolled kSlimChunk (K == 128, !kN2):
+// E4M3 returns [row0(2*g2), row1(2*g2), row0(2*g2+1), row1(2*g2+1)] (low16=even, high16=odd);
+// UE8M0 returns [row0(g2), row1(g2), 0, 0] in low16 (shared by both steps of the k32 chunk).
+template <class Cfg>
+__device__ __forceinline__ uint32_t a_load_sf_chunk(uint32_t st, const AFragRows& f, bool sf_bulk,
+                                                    int g2) {
+  constexpr AFmt kF = Cfg::kAFmt;
+  static_assert(Cfg::kAPath != APath::kN2 && !Cfg::kK256,
+                "a_load_sf_chunk: native K=128 path only");
+  if constexpr (sf_kind(kF) == SfKind::kUE8M0) {
+    const uint32_t u = ptx::lds_u8(st + f.sf0 + uint32_t(g2));
+    const uint32_t v = ptx::lds_u8(st + f.sf1 + uint32_t(g2));
+    return u | (v << 8);
+  } else {
+    const uint32_t off = (uint32_t(g2 & 1) << 1) +
+                         (sf_bulk ? (uint32_t(g2 >> 1) << 9) : (uint32_t(g2 >> 1) << 2));
+    const uint32_t u = ptx::lds_u16(st + f.sf0 + off);
+    const uint32_t v = ptx::lds_u16(st + f.sf1 + off);
+    return ptx::prmt(u, v, 0x5140u);
+  }
+}
+
 // Native code chunk j (steps 2j, 2j + 1) of row g (r = 0) or g + 8 (r = 1): stage byte offset.
 FP4_SM90_HD uint32_t a_chunk_offset(const AFragRows& f, int r, int j) {
   return r == 0 ? f.c0 + ((f.x0 ^ uint32_t(j)) << 4) : f.c1 + ((f.x1 ^ uint32_t(j)) << 4);
 }
 
+// Recompute swizzle offset directly from row base c (eliminates live x0/x1 regs and prevents
+// ptxas from hoisting 12..16 precomputed swizzled chunk offsets onto the stack).
+// Since c = rho << 6 (64B row) or rho << 7 (128B row), (c >> 3) & mask equals row_xor << 4.
+template <bool kWideRow = false>
+FP4_SM90_HD uint32_t a_chunk_offset_from_base(uint32_t c, int j) {
+  constexpr uint32_t kMask = kWideRow ? 0x70u : 0x30u;
+  return c + (((c >> 3) & kMask) ^ (uint32_t(j) << 4));
+}
+
 // kRecompute rebuilds the chunk addresses at every load instead of letting the compiler hold all of
-// them in registers across the K loop (the 2-CTA/SM consumer has no room for that).
-template <bool kRecompute = false>
+// them in registers across the K loop (the 2-CTA/SM and 4-WG consumers have no room for that).
+template <bool kRecompute = false, bool kWideRow = false>
 __device__ __forceinline__ void a_load_chunk(uint32_t st, const AFragRows& rows, int j, uint4& c0,
                                              uint4& c1) {
-  AFragRows f = rows;
-  if constexpr (kRecompute) asm volatile("" : "+r"(f.c0), "+r"(f.c1));
-  c0 = ptx::lds128(st + a_chunk_offset(f, 0, j));
-  c1 = ptx::lds128(st + a_chunk_offset(f, 1, j));
+  if constexpr (kRecompute) {
+    uint32_t b0 = rows.c0, b1 = rows.c1;
+    asm volatile("" : "+r"(b0), "+r"(b1));
+    c0 = ptx::lds128(st + a_chunk_offset_from_base<kWideRow>(b0, j));
+    c1 = ptx::lds128(st + a_chunk_offset_from_base<kWideRow>(b1, j));
+  } else {
+    c0 = ptx::lds128(st + a_chunk_offset(rows, 0, j));
+    c1 = ptx::lds128(st + a_chunk_offset(rows, 1, j));
+  }
 }
 
 // Per-step 8-byte half-chunk load (reduces live A-code registers from 16 to 4 for register-tight
 // 4-WG CTA_M == 512 N >= 40 and 2-CTA N == 24 tiles).
-template <bool kRecompute = false>
+template <bool kRecompute = false, bool kWideRow = false>
 __device__ __forceinline__ void a_load_half_chunk(uint32_t st, const AFragRows& rows, int s,
                                                   uint2& h0, uint2& h1) {
-  AFragRows f = rows;
-  if constexpr (kRecompute) asm volatile("" : "+r"(f.c0), "+r"(f.c1));
   const uint32_t sub = uint32_t(s & 1) * 8u;
-  h0 = ptx::lds64(st + a_chunk_offset(f, 0, s >> 1) + sub);
-  h1 = ptx::lds64(st + a_chunk_offset(f, 1, s >> 1) + sub);
+  if constexpr (kRecompute) {
+    uint32_t b0 = rows.c0, b1 = rows.c1;
+    asm volatile("" : "+r"(b0), "+r"(b1));
+    h0 = ptx::lds64(st + a_chunk_offset_from_base<kWideRow>(b0, s >> 1) + sub);
+    h1 = ptx::lds64(st + a_chunk_offset_from_base<kWideRow>(b1, s >> 1) + sub);
+  } else {
+    h0 = ptx::lds64(st + a_chunk_offset(rows, 0, s >> 1) + sub);
+    h1 = ptx::lds64(st + a_chunk_offset(rows, 1, s >> 1) + sub);
+  }
 }
 
 // W8 of k16 step s of one m64 block read without the mainloop's prefetching (tests, same words).

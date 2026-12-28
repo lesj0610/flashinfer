@@ -865,8 +865,10 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
 #pragma unroll
       for (int i = 0; i < Cfg::kAccPerThread; ++i) acc[i] = 0.f;
       ptx::fence_operands(acc);
+      const uint32_t is_lane0 = uint32_t(lane == 0);
+      uint32_t prev_arr = 0u;
 #pragma unroll 1
-      for (int kt = task.kt_start; kt < task.kt_end; ++kt, ++it) {
+      for (int k_rem = task.kt_end - task.kt_start; k_rem > 0; --k_rem, ++it) {
         const int s_stage = it % Cfg::kStages;
         const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
         const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
@@ -877,86 +879,135 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
         const uint32_t prev_empty =
             bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
 
-        uint32_t sf[kM64][4];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk);
-
         // Code words of this stage: (n2) 2 x LDS.128 per m64 block; native: 16-byte chunks of
         // rows g / g + 8, double buffered over chunk pairs unless register budget requires single
-        // buffering or per-step 8-byte half-chunk loads (4-WG CTA_M == 512 with N >= 40).
+        // buffering or a rolled 4-chunk (2 steps/iter) loop (4-WG CTA_M == 512 N >= 40).
         constexpr bool kSlimChunk = !P::kN2 && (Cfg::kCtaM == 512 && Cfg::kN >= 40);
         constexpr int kChBuf = (kM64 >= 4 || (Cfg::kCtaM == 512 && Cfg::kN >= 24)) ? 1 : 2;
         constexpr bool kRecomp = (Cfg::kCtaM == 512 && Cfg::kN >= 24);
-        uint4 cw[kM64][2];
-        uint4 ch[kSlimChunk ? 1 : kChBuf][kSlimChunk ? 1 : kM64][2];
-        if constexpr (P::kN2) {
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            cw[mi][0] = ptx::lds128(st + fr[mi].c0);
-            cw[mi][1] = ptx::lds128(st + fr[mi].c1);
-          }
-        } else if constexpr (!kSlimChunk) {
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            a_load_chunk<kRecomp>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
-          }
-        }
+
         const uint64_t b_d0 = ptx::b_desc<kN>(b_st, 0);
         const uint64_t b_d1 = ptx::b_desc<kN>(b_st, 4);
 
-        static_for<0, 8>([&](auto step) {
-          constexpr int s = decltype(step)::value;
-          if constexpr (!P::kN2 && !kSlimChunk && kChBuf == 2 && (s & 1) == 0 && s < 6) {
+        if constexpr (kSlimChunk) {
+          // Rolled 4-iteration chunk loop (each iteration runs 2 k16 steps with full LDS.128 code
+          // loads and 2-deep areg[0]/areg[1] wgmma_wait<1> overlap) so ptxas never hoists multi-step
+          // swizzle addresses or scale loads across the 112-reg consumer budget.
+#pragma unroll 1
+          for (int g2 = 0; g2 < 4; ++g2) {
+            uint32_t p_odd[kM64];
+            uint32_t sf_g2[kM64];
 #pragma unroll
             for (int mi = 0; mi < kM64; ++mi) {
-              a_load_chunk<kRecomp>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
-                                    ch[((s >> 1) + 1) & 1][mi][1]);
+              const uint4 c0 = ptx::lds128(st + a_chunk_offset_from_base<false>(fr[mi].c0, g2));
+              const uint4 c1 = ptx::lds128(st + a_chunk_offset_from_base<false>(fr[mi].c1, g2));
+              sf_g2[mi] = a_load_sf_chunk<Cfg>(st, fr[mi], sf_bulk, g2);
+              const uint32_t p0 = p_from_rows(c0, c1, 0, selq);
+              p_odd[mi] = p_from_rows(c0, c1, 2, selq);
+              if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
+                dq_nvfp4_bytes<0>(p0, uint16_t(sf_g2[mi]), areg[0][mi]);
+              } else {
+                dq_step<kF, kF16, 0>(w8_from_bytes(p0), sf_g2[mi] & 0xFFFFu, areg[0][mi]);
+              }
             }
-          } else if constexpr (!P::kN2 && !kSlimChunk && kChBuf == 1 && (s & 1) == 0 && s > 0) {
+            const uint64_t desc0 = (g2 < 2 ? b_d0 : b_d1) + uint64_t((g2 & 1) * 4);
+            ptx::wgmma_fence();
+            static_for<0, kM64>([&](auto mi_c) {
+              constexpr int mi = decltype(mi_c)::value;
+              Mma::template run<mi*(kN / 2)>(acc, areg[0][mi], desc0);
+            });
+            ptx::wgmma_commit();
+            ptx::wgmma_wait<1>();
+            if (g2 == 0) {
+              ptx::mbar_arrive_if(prev_empty, prev_arr);
+            }
+
 #pragma unroll
             for (int mi = 0; mi < kM64; ++mi) {
-              a_load_chunk<kRecomp>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
+              const uint32_t sf1 =
+                  sf_kind(kF) == SfKind::kUE8M0 ? (sf_g2[mi] & 0xFFFFu) : (sf_g2[mi] >> 16);
+              if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
+                dq_nvfp4_bytes<0>(p_odd[mi], uint16_t(sf1), areg[1][mi]);
+              } else {
+                dq_step<kF, kF16, 0>(w8_from_bytes(p_odd[mi]), sf1, areg[1][mi]);
+              }
+            }
+            const uint64_t desc1 = desc0 + 2ull;
+            ptx::wgmma_fence();
+            static_for<0, kM64>([&](auto mi_c) {
+              constexpr int mi = decltype(mi_c)::value;
+              Mma::template run<mi*(kN / 2)>(acc, areg[1][mi], desc1);
+            });
+            ptx::wgmma_commit();
+            ptx::wgmma_wait<1>();
+          }
+        } else {
+          uint32_t sf[kM64][4];
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk);
+
+          uint4 cw[kM64][2];
+          uint4 ch[kChBuf][kM64][2];
+          if constexpr (P::kN2) {
+#pragma unroll
+            for (int mi = 0; mi < kM64; ++mi) {
+              cw[mi][0] = ptx::lds128(st + fr[mi].c0);
+              cw[mi][1] = ptx::lds128(st + fr[mi].c1);
+            }
+          } else {
+#pragma unroll
+            for (int mi = 0; mi < kM64; ++mi) {
+              a_load_chunk<kRecomp>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
             }
           }
-          [[maybe_unused]] constexpr int cbuf = kChBuf == 1 ? 0 : ((s >> 1) & 1);
+
+          static_for<0, 8>([&](auto step) {
+            constexpr int s = decltype(step)::value;
+            if constexpr (!P::kN2 && kChBuf == 2 && (s & 1) == 0 && s < 6) {
 #pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            if constexpr (kSlimChunk) {
-              uint2 h0, h1;
-              a_load_half_chunk<true>(st, fr[mi], s, h0, h1);
-              const uint32_t p = p_from_half_rows(h0, h1, selq);
-              if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
+              for (int mi = 0; mi < kM64; ++mi) {
+                a_load_chunk<kRecomp>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
+                                      ch[((s >> 1) + 1) & 1][mi][1]);
+              }
+            } else if constexpr (!P::kN2 && kChBuf == 1 && (s & 1) == 0 && s > 0) {
+#pragma unroll
+              for (int mi = 0; mi < kM64; ++mi) {
+                a_load_chunk<kRecomp>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
+              }
+            }
+            [[maybe_unused]] constexpr int cbuf = kChBuf == 1 ? 0 : ((s >> 1) & 1);
+#pragma unroll
+            for (int mi = 0; mi < kM64; ++mi) {
+              if constexpr (!P::kN2 && kF16 && sf_kind(kF) == SfKind::kE4M3) {
+                const uint32_t p =
+                    p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
                 dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
               } else {
-                dq_step<kF, kF16, 0>(w8_from_bytes(p), sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
+                uint32_t w8;
+                if constexpr (P::kN2) {
+                  w8 = u4_word(cw[mi][s >> 2], s & 3);
+                } else {
+                  w8 = w8_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+                }
+                dq_step<kF, kF16, 0>(w8, sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
               }
-            } else if constexpr (!P::kN2 && kF16 && sf_kind(kF) == SfKind::kE4M3) {
-              const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
-              dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
-            } else {
-              uint32_t w8;
-              if constexpr (P::kN2) {
-                w8 = u4_word(cw[mi][s >> 2], s & 3);
-              } else {
-                w8 = w8_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
-              }
-              dq_step<kF, kF16, 0>(w8, sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
             }
-          }
-          const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
-          ptx::wgmma_fence();
-          static_for<0, kM64>([&](auto mi_c) {
-            constexpr int mi = decltype(mi_c)::value;
-            Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+            const uint64_t desc = (s < 4 ? b_d0 : b_d1) + uint64_t((s & 3) * 2);
+            ptx::wgmma_fence();
+            static_for<0, kM64>([&](auto mi_c) {
+              constexpr int mi = decltype(mi_c)::value;
+              Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+            });
+            ptx::wgmma_commit();
+            ptx::wgmma_wait<1>();
+            if constexpr (s == 0) {
+              // The previous stage is free once the wait above retired its last wgmma; the wait is
+              // .sync.aligned, so every lane of the warp is past its reads of that stage.
+              ptx::mbar_arrive_if(prev_empty, prev_arr);
+            }
           });
-          ptx::wgmma_commit();
-          ptx::wgmma_wait<1>();
-          if constexpr (s == 0) {
-            // The previous stage is free once the wait above retired its last wgmma; the wait is
-            // .sync.aligned, so every lane of the warp is past its reads of that stage.
-            ptx::mbar_arrive_if(prev_empty, uint32_t(kt > task.kt_start && lane == 0));
-          }
-        });
+        }
+        prev_arr = is_lane0;
       }
       ptx::wgmma_wait<0>();
       ptx::fence_operands(acc);
