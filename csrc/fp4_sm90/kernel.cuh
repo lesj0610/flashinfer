@@ -18,10 +18,10 @@
 //                                    configurations above Cfg::kSmemBudget)
 //   launch_fp4_sm90_gemm<Cfg>()      argument checks, A tensor maps, launch on `stream` (WideCfg
 //                                    when the scale row terms exceed the 32-bit unit table)
-// CTA: warp group 0 producer (setmaxnreg.dec 40; 56 for N <= 32), warp groups 1, 2 consumers
-// (setmaxnreg.inc 232; 200 for N <= 32, epilogue warp groups 0, 1). Tile t * m_tiles + m_tile,
-// grid min(tiles, kMinBlocks * num_sms). Cfg::kTwoCta: the same kernel within half of the shared
-// memory and of the register file (setmaxnreg 48 / 96), 2 CTAs per SM.
+// CTA: warp group 0 producer (setmaxnreg.dec 40; 56 for N <= 32, 80 for K256, 32 for CTA_M == 512),
+// warp groups 1..kConsumerWarpGroups consumers (setmaxnreg.inc 232; 200 for N <= 32, 112 for
+// CTA_M == 512). Tile t * m_tiles + m_tile, grid min(work, kMinBlocks * num_sms). Cfg::kTwoCta:
+// non-warp-specialized 256-thread CTA (2 consumer WGs, 128 regs/thread, half smem), 2 CTAs per SM.
 #pragma once
 
 #include <cuda.h>
@@ -267,14 +267,26 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = int64_t(num_sms) * Cfg::kMinBlocks;
-  // When wait-free Stream-K is armed, launch up to max_grid CTAs even when tiles < max_grid so
-  // all SMs can participate in K-splitting (bounded by tiles * k_units and max_sk_slots).
+  // When wait-free Stream-K is armed, inflate grid above tiles only within what fits(tiles) can
+  // actually accept (g + tiles - 1 <= max_sk_slots and tiles <= max_sk_locks), avoiding idle CTAs
+  // when scratch slots are tight.
   int64_t work = tiles;
   if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_slots > 0 &&
       args.sk.max_sk_locks > 0) {
     const int k_tiles = (args.a.k + 127) / 128;
     const int k_units = Cfg::kK256 ? ((k_tiles & 1) == 0 ? (k_tiles >> 1) : 1) : k_tiles;
-    if (k_units >= 2) work = tiles * int64_t(k_units);
+    if (k_units >= 2) {
+      if (tiles < max_grid) {
+        if (tiles <= args.sk.max_sk_locks && args.sk.max_sk_slots >= tiles + 1) {
+          const int64_t g_cap = int64_t(args.sk.max_sk_slots) - tiles + 1;
+          const int64_t sk_work = tiles * int64_t(k_units);
+          const int64_t capped = sk_work < g_cap ? sk_work : g_cap;
+          if (capped > work) work = capped;
+        }
+      } else {
+        work = tiles * int64_t(k_units);
+      }
+    }
   }
   const int grid = int(work < max_grid ? work : max_grid);
   err = ptx::launch_kernel_pdl(kernel, dim3(grid), dim3(Cfg::kThreads), kSmem, stream, true, args,

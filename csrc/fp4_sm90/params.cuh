@@ -430,7 +430,7 @@ struct PrepArgs {
   // prep_route_small or prep_tiles<kFp4Flat> for GEMM2 fused BF16x8 finalize reduction.
   void* zero_out;
   int64_t zero_out_ld;
-  // Non-null: zero [sk_max_locks] Stream-K turnstile locks inside prep_route_small / prep_scan.
+  // Non-null: zero [sk_max_locks] wait-free Stream-K arrival counters inside prep_route_small / prep_scan.
   int32_t* sk_locks;
   int sk_max_locks;
 };
@@ -485,12 +485,13 @@ struct FinalizeArgs {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Compile-time configuration: CTA_M in {128, 256}, N in {8, ..., 256},
-// accumulators per consumer thread (CTA_M / 128) * N / 2 <= 128, STAGES >= 2.
+// Compile-time configuration: CTA_M in {128, 256, 512}, N in {8, ..., 256},
+// accumulators per consumer thread kM64PerWarpGroup * N / 2 <= 128, STAGES >= 2.
 // APath selects the internal A path compared at the first build: kN1 consumers fragment
 // the native stage directly, kN2 the producer re-stages it into the 64-row x K128 block layout.
 // F16 is the wgmma operand type (FP16 instead of BF16); the output dtype is EpiArgs::out_f16.
-// Named barriers 1 and 2 are reserved for the epilogue of consumer warp groups 0 and 1.
+// Named barriers 1..4 are reserved for consumer warp groups 0..3 epilogue staging; barrier 5 is
+// the consumer-only barrier (bar_sync_consumers).
 // ---------------------------------------------------------------------------------------------
 enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 
@@ -521,8 +522,8 @@ struct Cfg {
   static constexpr bool kRaw = RAW_;
   static constexpr bool kWide = WIDE_;
   static constexpr bool kK256 = K256_;
-  // 2 CTAs per SM: the same warp-specialized kernel within half of the shared memory and of the
-  // register file (grid 2 * num_sms).
+  // 2 CTAs per SM: non-warp-specialized 256-thread CTA (2 consumer WGs, 128 regs/thread, half
+  // dynamic shared memory, grid up to 2 * num_sms).
   static constexpr bool kTwoCta = TWO_CTA_;
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
   // 128 weight-code bytes per row and shared-memory stage (K256 FP4, or K128 FP8) instead of 64.

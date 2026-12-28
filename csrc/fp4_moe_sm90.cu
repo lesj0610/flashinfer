@@ -171,8 +171,8 @@ struct VariantOf {
       epi_code(kFq, kFq == Fq::kNone ? 0 : kModuleRecipe, !kGemm2 && kModuleGated, kGemm2);
 };
 
-// Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, (CTA_M / 128) * N / 2 <= 128.
-// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32}),
+// Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, kM64PerWarpGroup * N / 2 <= 128.
+// Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32/40/48/64}),
 // K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}), and 2 CTAs/SM (mode 2:
 // {256, 8/16/24}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx,
 // non-cross. {128, 24} is unused.

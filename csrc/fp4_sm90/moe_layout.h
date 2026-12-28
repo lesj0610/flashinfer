@@ -62,19 +62,27 @@ struct Layout {
   size_t total;
 };
 
-// Wait-free Stream-K partial-accumulator scratch bytes: bounded by routing tile bound, per-GEMM
-// lock capacity (kMaxSkLocks / 2), and kCap (32 MiB) without assuming a fixed GPU SM count.
+// Wait-free Stream-K partial-accumulator scratch bytes:
+// Each partial slice (bid, sk_idx) writes private slot (bid + sk_idx) < active_g + sk_tiles - 1,
+// where active_g <= min(sk_tiles * k_units, grid_max). Bound active_g by min(bound_tiles * max_k,
+// kMaxPerGemm) and sk_tiles by min(bound_tiles, kMaxPerGemm), capped at kCap (32 MiB), without
+// assuming a fixed GPU SM count.
 inline size_t sk_partials_bytes(int max_tiles, int max_tiles2, int hidden, int inter, int n1,
                                 int n2) {
   const int mt = max_tiles > max_tiles2 ? max_tiles : max_tiles2;
   if (mt <= 0) return 0;
+  const int max_k = ((hidden > inter ? hidden : inter) + 127) / 128;
+  if (max_k < 2) return 0;
   const int max_m = (2 * inter > hidden ? 2 * inter : hidden);
   const size_t max_m_tiles = size_t((max_m + 127) / 128);
   const size_t bound_tiles = size_t(mt) * max_m_tiles;
   constexpr size_t kMaxPerGemm = size_t(kMaxSkLocks / 2);
   const size_t sk_tiles = bound_tiles < kMaxPerGemm ? bound_tiles : kMaxPerGemm;
+  const size_t prod_k = bound_tiles * size_t(max_k);
+  const size_t active_g = prod_k < kMaxPerGemm ? prod_k : kMaxPerGemm;
+  const size_t sk_slots = active_g + sk_tiles - 1;
   const size_t max_n = size_t(n1 > n2 ? n1 : n2);
-  const size_t raw = sk_tiles * size_t(256) * max_n * sizeof(float);
+  const size_t raw = sk_slots * size_t(256) * max_n * sizeof(float);
   constexpr size_t kCap = size_t(32) * 1024 * 1024;
   return raw < kCap ? raw : kCap;
 }
