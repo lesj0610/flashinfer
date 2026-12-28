@@ -1142,8 +1142,10 @@ void fp4_moe_sm90_run(
       << "cudaDeviceGetAttribute(SM count)";
   int l2_bytes_attr = 0;
   cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, x.device().device_id);
+  // Reserve at least 1/3 of L2 for weights and epilogue traffic so flat activation gather stays
+  // L2-resident across SKUs and varying L2 pressure without thrashing.
   const size_t l2_flat_budget =
-      l2_bytes_attr > 0 ? (size_t(l2_bytes_attr) * 4 / 5) : (size_t(40) * 1024 * 1024);
+      l2_bytes_attr > 0 ? (size_t(l2_bytes_attr) * 2 / 3) : (size_t(32) * 1024 * 1024);
   TVM_FFI_ICHECK(!localized || (loc_stream[0] != loc_stream[1] && loc_stream[0] != stream &&
                                 loc_stream[1] != stream))
       << "localized streams must be distinct and differ from the current stream";
@@ -1197,15 +1199,15 @@ void fp4_moe_sm90_run(
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
   // Ultra-small batches (tokens <= 4): on-the-fly FP4 gather skips the prep_tiles launch.
-  // Larger batches up to 4/5 of L2 cache (e.g. 40 MiB on H100, covering M = 16..8192):
-  // dequantize once into L2-warm flat [tokens, hidden] FP16 and gather via cp.async, avoiding
-  // both redundant per-m-tile dequant (M = 16..128) and top_k-x expanded HBM writes (M = 1024..8192).
+  // Multi-expert batches (top_k >= 2) whose flat [tokens, hidden] FP16 footprint fits within 2/3
+  // of the device L2 cache: dequantize once into L2-warm flat rows and gather via cp.async,
+  // avoiding redundant per-m-tile dequant and top_k-x expanded HBM writes.
   const size_t flat_bytes = size_t(tokens) * size_t(hidden) * 2;
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16 && tokens <= 4) && kModuleF16 &&
                              !kModuleRaw && !kModuleQ8 && !quantize && fp4_x;
   const bool g1_fp4_flat =
-      !g1_fp4_gather && (ap == APath::kN1 && cta_m1 >= 256) && kModuleF16 && !kModuleRaw &&
-      !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
+      !g1_fp4_gather && (top_k >= 2) && (ap == APath::kN1 && cta_m1 >= 256) && kModuleF16 &&
+      !kModuleRaw && !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
       (moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)) >= flat_bytes);
   const bool g2_fused_fin = tokens <= 4 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 &&
                             !localized && fused_finalize && out.has_value() && !keep_unrouted &&

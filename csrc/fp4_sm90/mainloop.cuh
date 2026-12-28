@@ -201,6 +201,10 @@ __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const Str
   int sk_tiles = 0;
   if (total < g) {
     sk_tiles = total;
+  } else if (rem * 4 >= g * 3) {
+    // High-occupancy tail (>= 75% of a full wave): plain DP avoids FP32 partial-reduction HBM
+    // traffic and lock waits that hurt on lower-bandwidth or power/thermally throttled GPUs.
+    return p;
   } else if (rem * 4 <= g && (rem + g) <= sk.max_sk_tiles) {
     sk_tiles = rem + g;
   } else {

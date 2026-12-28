@@ -62,8 +62,8 @@ struct Layout {
   size_t total;
 };
 
-// Stream-K partial-accumulator scratch bytes: covers up to 264 split tiles (132 SM x 2 CTA)
-// bounded by the routing tile bound, capped at 20 MiB (fits 160 split tiles of 256 x 128 FP32).
+// Stream-K partial-accumulator scratch bytes: bounded by routing tile bound, per-GEMM lock
+// capacity (kMaxSkLocks / 2), and kCap (20 MiB) without assuming a fixed GPU SM count.
 inline size_t sk_partials_bytes(int max_tiles, int max_tiles2, int hidden, int inter, int n1,
                                 int n2) {
   const int mt = max_tiles > max_tiles2 ? max_tiles : max_tiles2;
@@ -71,7 +71,8 @@ inline size_t sk_partials_bytes(int max_tiles, int max_tiles2, int hidden, int i
   const int max_m = (2 * inter > hidden ? 2 * inter : hidden);
   const size_t max_m_tiles = size_t((max_m + 127) / 128);
   const size_t bound_tiles = size_t(mt) * max_m_tiles;
-  const size_t sk_tiles = bound_tiles < size_t(264) ? bound_tiles : size_t(264);
+  constexpr size_t kMaxPerGemm = size_t(kMaxSkLocks / 2);
+  const size_t sk_tiles = bound_tiles < kMaxPerGemm ? bound_tiles : kMaxPerGemm;
   const size_t max_n = size_t(n1 > n2 ? n1 : n2);
   const size_t raw = sk_tiles * size_t(256) * max_n * sizeof(float);
   constexpr size_t kCap = size_t(20) * 1024 * 1024;
