@@ -32,6 +32,9 @@ from typing import Any, Iterable
 
 from . import lexer as lx
 
+CHK_SLOTS_DEFAULT = 320
+DL_SLOTS_DEFAULT = 512
+
 DEFAULT_RULE_MODULES = ("ptxemu.rules_wgmma", "ptxemu.rules_async", "ptxemu.rules_misc")
 MODES = ("exact", "fast", "check")
 DST_TARGET = "sm_80"
@@ -690,7 +693,7 @@ class _ModuleCtx:
         count: bool = False,
         dl_slots: int = 0,
         dl_records: int = 0,
-        chk_slots: int = 320,
+        chk_slots: int = CHK_SLOTS_DEFAULT,
         e4: bool = False,
         e4_slots: int = 0,
     ) -> None:
@@ -1707,11 +1710,11 @@ def translate(
     warn_stream: Any = sys.stderr,
     async_delay: bool = False,
     count: bool = False,
-    dl_slots: int = 512,
+    dl_slots: int = DL_SLOTS_DEFAULT,
     dl_records: int = 4096,
-    chk_slots: int = 320,
+    chk_slots: int = CHK_SLOTS_DEFAULT,
     smem_global: bool = False,
-    e4_slots: int = 512,
+    e4_slots: int = DL_SLOTS_DEFAULT,
     smem_global_entries: str | None = None,
     plain_lib_src: str | None = None,
 ) -> str:

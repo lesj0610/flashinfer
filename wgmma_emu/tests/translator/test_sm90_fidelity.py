@@ -263,3 +263,36 @@ def test_check_mode_chk_slots_configurable():
         translate(src, mode="check", chk_slots=0, warn_stream=None)
     with pytest.raises(TranslateError):
         translate(src, mode="check", chk_slots=70000, warn_stream=None)
+
+
+def test_check_mode_defaults_and_layout_parity():
+    import inspect
+    import re
+    from pathlib import Path
+    from ptxemu import cli, core, instrument
+
+    root = Path(__file__).resolve().parents[2]
+    hdr = (root / "include" / "wgmma_emu" / "async_device.cuh").read_text()
+    rt = (root / "runtime" / "lib_async.cu").read_text()
+
+    m_slots = re.search(r"#define\s+WGEMU_CHK_SLOTS_DEFAULT\s+(\d+)u", hdr)
+    m_forbid = re.search(r"#define\s+WGEMU_CHK_FORBID_CAP\s+(\d+)u", hdr)
+    m_slot_bytes = re.search(r"#define\s+WGEMU_CHK_SLOT_BYTES\s+(\d+)u", hdr)
+    assert m_slots and int(m_slots.group(1)) == instrument.CHK_SLOTS_DEFAULT == 320
+    assert m_forbid and int(m_forbid.group(1)) == 8
+    assert m_slot_bytes and int(m_slot_bytes.group(1)) == instrument.CHK_SLOT_BYTES == 2256640
+
+    # CLI and core.translate share instrument's single-source defaults.
+    args = cli.build_parser().parse_args(["in.ptx", "-o", "out.ptx"])
+    assert args.chk_slots == instrument.CHK_SLOTS_DEFAULT
+    assert args.dl_slots == instrument.DL_SLOTS_DEFAULT == 512
+    sig = inspect.signature(core.translate)
+    assert sig.parameters["chk_slots"].default == instrument.CHK_SLOTS_DEFAULT
+    assert sig.parameters["dl_slots"].default == instrument.DL_SLOTS_DEFAULT
+
+    # Regression checks for 68 B forbid stride, chk_lock in write-overlap, and range coalescing.
+    assert "WGEMU_CHK_S_FORBID + (4ull + 8ull * WGEMU_CHK_FORBID_CAP) * tid" in rt
+    ovf_fn = rt.split("void chk_check_write_overlap(")[1].split("\n__device__")[0]
+    assert "chk_lock(slot);" in ovf_fn and "chk_unlock(slot);" in ovf_fn
+    assert "chk_add_range_merged(" in rt
+    assert "rseq == seq && rlo <= hi && lo <= rhi" in rt

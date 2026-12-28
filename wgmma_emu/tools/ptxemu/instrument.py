@@ -36,7 +36,15 @@ instructions add to it; host/shim.c prints one ``WGEMU-COUNT`` line per launch a
 
 from __future__ import annotations
 
-from .core import Ctx, Func, Stmt, TranslateError, parse_int
+from .core import (
+    CHK_SLOTS_DEFAULT,
+    DL_SLOTS_DEFAULT,
+    Ctx,
+    Func,
+    Stmt,
+    TranslateError,
+    parse_int,
+)
 
 # ---- constants shared with include/wgmma_emu/async_device.cuh --------------------------------
 AF_CHECK = 0x80000000
@@ -54,7 +62,6 @@ DL_POOL_KEY = "async_delay_pool"
 CHK_HDR_KEY = "chk_hdr"
 CHK_HDR_BYTES = 16
 CHK_POOL_KEY = "chk_pool"
-CHK_SLOTS_DEFAULT = 320
 CHK_SLOTS = CHK_SLOTS_DEFAULT
 CHK_SLOT_BYTES = 2256640
 _CHK_TRIGGERS = (".shared", "wgmma", "cp.async", "mbarrier", "fence.proxy", "membar.proxy")

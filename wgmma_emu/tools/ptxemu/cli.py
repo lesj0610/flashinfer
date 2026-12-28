@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import check, core
 from . import lexer as lx
+from .core import CHK_SLOTS_DEFAULT, DL_SLOTS_DEFAULT
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -67,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--dl-slots",
         type=int,
-        default=512,
+        default=DL_SLOTS_DEFAULT,
         help="E1: pool slots (CTAs running at the same time with delayed copies)",
     )
     ap.add_argument(
@@ -79,9 +80,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--chk-slots",
         type=int,
-        default=320,
-        help="check mode: pool slots (CTAs resident at the same time; ~2.15 MiB/slot, ~689 MiB "
-        "per check module at default 320; 1..65535 syntax range)",
+        default=CHK_SLOTS_DEFAULT,
+        help=f"check mode: pool slots (CTAs resident at the same time; ~2.15 MiB/slot, ~689 MiB "
+        f"per check module at default {CHK_SLOTS_DEFAULT}; 1..65535 syntax range)",
     )
     ap.add_argument(
         "--smem-global",
