@@ -277,8 +277,8 @@ __device__ __forceinline__ bool sk_reduce_consumers(const GemmArgs& g, const SkP
   if (task.sk_idx < 0 || (is_first && is_last)) return true;
 
   using P = SmemPlan<Cfg>;
-  const uint32_t sk_flag_smem =
-      smem + uint32_t(P::kStagingOff + epi_staging_bytes<Cfg>() + Cfg::kStages * P::kBarsPerStage * 8);
+  const uint32_t sk_flag_smem = smem + uint32_t(P::kStagingOff + epi_staging_bytes<Cfg>() +
+                                                Cfg::kStages * P::kBarsPerStage * 8);
 
   const int ctid = wg * 128 + warp * 32 + lane;
   const int bid = int(blockIdx.x);
@@ -349,21 +349,22 @@ __device__ __forceinline__ void b_gather(const BSrc& b, uint32_t dst, int n0, in
 }
 
 // Gathered B from flat L2-warm [tokens, k] FP16/BF16 rows (BSrc::tiled == 3, MoE):
-// token indices are preloaded into 1-2 regs (tok0, tok1) per n-tile and broadcast via warp shuffle.
+// 32-bit row byte offsets (0xFFFFFFFFu = out-of-bounds) are preloaded into 1-2 regs (off0, off1)
+// per n-tile and broadcast via warp shuffle, eliminating per-stage 64-bit stride math.
 template <class Cfg>
-__device__ __forceinline__ void b_gather_moe(const BSrc& b, uint32_t dst, int tok0, int tok1,
-                                             int kt, int tid) {
+__device__ __forceinline__ void b_gather_moe(const BSrc& b, uint32_t dst, uint32_t off0,
+                                             uint32_t off1, int kt, int tid) {
   constexpr int kN = Cfg::kN;
   const int c = tid & 15, nb = tid >> 4;
   const int k = kt * 128 + 8 * c;
   const bool k_ok = k < b.k;
   const uint32_t d0 = dst + uint32_t((c >> 3) * kN * 128 + nb * 128 + (((c & 7) ^ nb) << 4));
-  const uint8_t* x = static_cast<const uint8_t*>(b.x);
+  const uint8_t* const x_k = static_cast<const uint8_t*>(b.x) + (k_ok ? int64_t(k) * 2 : 0);
 #pragma unroll 4
   for (int i = 0; i < kN / 8; ++i) {
-    const int tok = __shfl_sync(0xFFFFFFFFu, (i < 16 ? tok0 : tok1), i & 15, 16);
-    const bool ok = k_ok && (tok >= 0);
-    const uint8_t* src = ok ? (x + (int64_t(tok) * b.x_ld + k) * 2) : x;
+    const uint32_t off = __shfl_sync(0xFFFFFFFFu, (i < 16 ? off0 : off1), i & 15, 16);
+    const bool ok = k_ok && (off != 0xFFFFFFFFu);
+    const uint8_t* src = ok ? (x_k + off) : x_k;
     ptx::cp_async_16(d0 + uint32_t(i * 1024), src, ok ? 16u : 0u);
   }
 }
@@ -480,15 +481,22 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
           if (r1 < ti.n_valid) tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
         }
       }
-      int m_tok0 = -1, m_tok1 = -1;
+      uint32_t m_off0 = 0xFFFFFFFFu, m_off1 = 0xFFFFFFFFu;
       if constexpr (!kBFp4 && !Cfg::kRaw && !Cfg::kQ8) {
         if (b_moe_flat) {
+          const uint32_t row_bytes = uint32_t(g.b.x_ld) * 2u;
           const int c = tid & 15, nb = tid >> 4;
           const int r0 = nb + 8 * c;
-          if (r0 < ti.n_valid) m_tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
+          if (r0 < ti.n_valid) {
+            const int tok = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
+            if (tok >= 0) m_off0 = uint32_t(tok) * row_bytes;
+          }
           if constexpr (Cfg::kN > 128) {
             const int r1 = nb + 128 + 8 * c;
-            if (r1 < ti.n_valid) m_tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+            if (r1 < ti.n_valid) {
+              const int tok = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+              if (tok >= 0) m_off1 = uint32_t(tok) * row_bytes;
+            }
           }
         }
       }
@@ -542,9 +550,9 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
           if (!b_bulk) {
             if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
               if (b_moe_flat) {
-                b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff), m_tok0, m_tok1, kt, tid);
+                b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff), m_off0, m_off1, kt, tid);
                 if (has_hi) {
-                  b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), m_tok0, m_tok1,
+                  b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff + P::kBHalfBytes), m_off0, m_off1,
                                     kt + 1, tid);
                 }
               } else {
@@ -589,15 +597,22 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
           if (r1 < ti.n_valid) tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
         }
       }
-      int m_tok0 = -1, m_tok1 = -1;
+      uint32_t m_off0 = 0xFFFFFFFFu, m_off1 = 0xFFFFFFFFu;
       if constexpr (!kBFp4 && !Cfg::kRaw && !Cfg::kQ8) {
         if (b_moe_flat) {
+          const uint32_t row_bytes = uint32_t(g.b.x_ld) * 2u;
           const int c = tid & 15, nb = tid >> 4;
           const int r0 = nb + 8 * c;
-          if (r0 < ti.n_valid) m_tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
+          if (r0 < ti.n_valid) {
+            const int tok = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
+            if (tok >= 0) m_off0 = uint32_t(tok) * row_bytes;
+          }
           if constexpr (Cfg::kN > 128) {
             const int r1 = nb + 128 + 8 * c;
-            if (r1 < ti.n_valid) m_tok1 = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+            if (r1 < ti.n_valid) {
+              const int tok = __ldg(g.b.permuted_src + ti.n0 + r1) / g.b.top_k;
+              if (tok >= 0) m_off1 = uint32_t(tok) * row_bytes;
+            }
           }
         }
       }
@@ -646,7 +661,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
           if (!b_bulk) {
             if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
               if (b_moe_flat) {
-                b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff), m_tok0, m_tok1, kt, tid);
+                b_gather_moe<Cfg>(g.b, st + uint32_t(P::kBOff), m_off0, m_off1, kt, tid);
               } else {
                 b_gather<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
               }
@@ -725,8 +740,8 @@ __device__ __forceinline__ void producer_loop_tma_only(const GemmArgs& g, const 
         a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt2, full);
         a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt2, full,
                              has_hi);
-        const uint8_t* src = static_cast<const uint8_t*>(g.b.x) +
-                             b_tile_byte(ti.t, b_k_tiles, kt, 0, Cfg::kN, 0, 0);
+        const uint8_t* src =
+            static_cast<const uint8_t*>(g.b.x) + b_tile_byte(ti.t, b_k_tiles, kt, 0, Cfg::kN, 0, 0);
         ptx::bulk_g2s(st + uint32_t(P::kBOff), src, b_tx, full);
       }
     }
@@ -749,8 +764,8 @@ __device__ __forceinline__ void producer_loop_tma_only(const GemmArgs& g, const 
         ptx::mbar_arrive_expect_tx(full, kTx);
         a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
         a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, full);
-        const uint8_t* src = static_cast<const uint8_t*>(g.b.x) +
-                             b_tile_byte(ti.t, b_k_tiles, kt, 0, Cfg::kN, 0, 0);
+        const uint8_t* src =
+            static_cast<const uint8_t*>(g.b.x) + b_tile_byte(ti.t, b_k_tiles, kt, 0, Cfg::kN, 0, 0);
         ptx::bulk_g2s(st + uint32_t(P::kBOff), src, uint32_t(P::kBBytes), full);
       }
     }
@@ -832,9 +847,12 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
   const int total = sched_n_tiles(g.sched) * m_tiles;
 
   // Skip fence.proxy.async only at compile time: a runtime branch inside the K loop while the
-  // previous stage's final wgmma is in flight triggers ptxas C7518. GEMM2 B arrives via TMA bulk
-  // (async proxy), so no generic->async fence is needed there.
-  constexpr bool kSkipProxyFence = epi_gemm2(Cfg::kEpi) && !Cfg::kRaw && !Cfg::kQ8;
+  // previous stage's final wgmma is in flight triggers ptxas C7518. Whenever B arrives via TMA
+  // bulk (tiled == 1, async proxy — always true for GEMM2 and for tiled GEMM1), wgmma reads B
+  // in the same async proxy, so no generic->async fence is needed. Dispatch outside the K loop
+  // (keeping a single shared Epilogue::apply) to eliminate MEMBAR/FENCE in tiled GEMM1 too.
+  constexpr bool kAlwaysSkipProxyFence = epi_gemm2(Cfg::kEpi) && !Cfg::kRaw && !Cfg::kQ8;
+  const bool b_is_tma = kAlwaysSkipProxyFence || (!Cfg::kRaw && !Cfg::kQ8 && g.b.tiled == 1);
   float acc[Cfg::kAccPerThread];
   uint32_t areg[2][kM64][4];
   int it = 0;
@@ -855,64 +873,74 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
       ptx::fence_operands(acc);
       const int k_full_end = task.kt_end <= k_full ? task.kt_end : k_full;
       const bool run_odd = k_odd && (task.kt_end > k_full);
+      auto run_k256_loop = [&](auto skip_fence_c) {
+        constexpr bool kSkipProxyFence = decltype(skip_fence_c)::value;
 #pragma unroll 1
-      for (int kt2 = task.kt_start; kt2 < k_full_end; ++kt2, ++it) {
-        const int s_stage = it % Cfg::kStages;
-        const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
-        const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
-        ptx::mbar_wait(bars.full + 8u * s_stage, ph);
-        if constexpr (!kSkipProxyFence) ptx::fence_proxy_async_smem();
-        const uint32_t b_st = st + uint32_t(P::kBOff);
-        const uint32_t prev_empty =
-            bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
+        for (int kt2 = task.kt_start; kt2 < k_full_end; ++kt2, ++it) {
+          const int s_stage = it % Cfg::kStages;
+          const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
+          const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
+          ptx::mbar_wait(bars.full + 8u * s_stage, ph);
+          if constexpr (!kSkipProxyFence) ptx::fence_proxy_async_smem();
+          const uint32_t b_st = st + uint32_t(P::kBOff);
+          const uint32_t prev_empty =
+              bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
 
-        uint32_t sf[2][kM64][4];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) {
-          a_load_sf<Cfg>(st, fr[mi], sf[0][mi], sf_bulk, 0);
-          a_load_sf<Cfg>(st, fr[mi], sf[1][mi], sf_bulk, 1);
-        }
-
-        uint4 ch[2][kM64][2];
-#pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
-        uint32_t b_lo0 = ptx::b_desc_lo<kN>(b_st, 0);
-        uint32_t b_lo1 = ptx::b_desc_lo<kN>(b_st, 1);
-
-        static_for<0, 16>([&](auto step) {
-          constexpr int s = decltype(step)::value;
-          constexpr int sl = s & 7;
-          if constexpr (s == 8) {
-            const uint32_t b_hi = b_st + uint32_t(P::kBHalfBytes);
-            b_lo0 = ptx::b_desc_lo<kN>(b_hi, 0);
-            b_lo1 = ptx::b_desc_lo<kN>(b_hi, 1);
-          }
-          if constexpr ((s & 1) == 0 && s < 14) {
-#pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              a_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
-                           ch[((s >> 1) + 1) & 1][mi][1]);
-            }
-          }
-          constexpr int cbuf = (s >> 1) & 1;
+          uint32_t sf[2][kM64][4];
 #pragma unroll
           for (int mi = 0; mi < kM64; ++mi) {
-            const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
-            dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[s >> 3][mi], sl)), areg[s & 1][mi]);
+            a_load_sf<Cfg>(st, fr[mi], sf[0][mi], sf_bulk, 0);
+            a_load_sf<Cfg>(st, fr[mi], sf[1][mi], sf_bulk, 1);
           }
-          const uint64_t desc =
-              ptx::make_b_desc_from_lo((sl < 4 ? b_lo0 : b_lo1) + uint32_t((sl & 3) * 2));
-          ptx::wgmma_fence();
-          static_for<0, kM64>([&](auto mi_c) {
-            constexpr int mi = decltype(mi_c)::value;
-            Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+
+          uint4 ch[2][kM64][2];
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+          uint32_t b_lo0 = ptx::b_desc_lo<kN>(b_st, 0);
+          uint32_t b_lo1 = ptx::b_desc_lo<kN>(b_st, 1);
+
+          static_for<0, 16>([&](auto step) {
+            constexpr int s = decltype(step)::value;
+            constexpr int sl = s & 7;
+            if constexpr (s == 8) {
+              const uint32_t b_hi = b_st + uint32_t(P::kBHalfBytes);
+              b_lo0 = ptx::b_desc_lo<kN>(b_hi, 0);
+              b_lo1 = ptx::b_desc_lo<kN>(b_hi, 1);
+            }
+            if constexpr ((s & 1) == 0 && s < 14) {
+#pragma unroll
+              for (int mi = 0; mi < kM64; ++mi) {
+                a_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
+                             ch[((s >> 1) + 1) & 1][mi][1]);
+              }
+            }
+            constexpr int cbuf = (s >> 1) & 1;
+#pragma unroll
+            for (int mi = 0; mi < kM64; ++mi) {
+              const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+              dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[s >> 3][mi], sl)), areg[s & 1][mi]);
+            }
+            const uint64_t desc =
+                ptx::make_b_desc_from_lo((sl < 4 ? b_lo0 : b_lo1) + uint32_t((sl & 3) * 2));
+            ptx::wgmma_fence();
+            static_for<0, kM64>([&](auto mi_c) {
+              constexpr int mi = decltype(mi_c)::value;
+              Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+            });
+            ptx::wgmma_commit();
+            ptx::wgmma_wait<1>();
+            if constexpr (s == 0) {
+              ptx::mbar_arrive_if(prev_empty, uint32_t(kt2 > task.kt_start && lane == 0));
+            }
           });
-          ptx::wgmma_commit();
-          ptx::wgmma_wait<1>();
-          if constexpr (s == 0) {
-            ptx::mbar_arrive_if(prev_empty, uint32_t(kt2 > task.kt_start && lane == 0));
-          }
-        });
+        }
+      };
+      if constexpr (kAlwaysSkipProxyFence) {
+        run_k256_loop(std::true_type{});
+      } else if (b_is_tma) {
+        run_k256_loop(std::true_type{});
+      } else {
+        run_k256_loop(std::false_type{});
       }
       if (k_full_end > task.kt_start) {
         ptx::wgmma_wait<0>();
@@ -926,7 +954,9 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
         const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
         const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
         ptx::mbar_wait(bars.full + 8u * s_stage, ph);
-        if constexpr (!kSkipProxyFence) ptx::fence_proxy_async_smem();
+        if constexpr (!kAlwaysSkipProxyFence) {
+          if (!b_is_tma) ptx::fence_proxy_async_smem();
+        }
         const uint32_t b_st = st + uint32_t(P::kBOff);
 
         uint32_t sf[kM64][4];
@@ -986,150 +1016,161 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
       for (int i = 0; i < Cfg::kAccPerThread; ++i) acc[i] = 0.f;
       ptx::fence_operands(acc);
       const uint32_t is_lane0 = uint32_t(lane == 0);
-      uint32_t prev_arr = 0u;
+      auto run_k128_loop = [&](auto skip_fence_c) {
+        constexpr bool kSkipProxyFence = decltype(skip_fence_c)::value;
+        uint32_t prev_arr = 0u;
 #pragma unroll 1
-      for (int k_rem = task.kt_end - task.kt_start; k_rem > 0; --k_rem, ++it) {
-        const int s_stage = it % Cfg::kStages;
-        const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
-        const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
-        ptx::mbar_wait(bars.full + 8u * s_stage, ph);
-        if constexpr (P::kN2) ptx::mbar_wait(bars.full2 + 8u * s_stage, ph);
-        if constexpr (!kSkipProxyFence) ptx::fence_proxy_async_smem();
-        const uint32_t b_st = st + uint32_t(P::kBOff);
-        const uint32_t prev_empty =
-            bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
+        for (int k_rem = task.kt_end - task.kt_start; k_rem > 0; --k_rem, ++it) {
+          const int s_stage = it % Cfg::kStages;
+          const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
+          const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
+          ptx::mbar_wait(bars.full + 8u * s_stage, ph);
+          if constexpr (P::kN2) ptx::mbar_wait(bars.full2 + 8u * s_stage, ph);
+          if constexpr (!kSkipProxyFence) ptx::fence_proxy_async_smem();
+          const uint32_t b_st = st + uint32_t(P::kBOff);
+          const uint32_t prev_empty =
+              bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
 
-        // Code words of this stage: (n2) 2 x LDS.128 per m64 block; native: 16-byte chunks of
-        // rows g / g + 8, double buffered over chunk pairs unless register budget requires single
-        // buffering or a rolled 4-chunk (2 steps/iter) loop (4-WG CTA_M == 512 N >= 40).
-        constexpr bool kSlimChunk = !P::kN2 && (Cfg::kCtaM == 512 && Cfg::kN >= 40);
-        constexpr int kChBuf = (kM64 >= 4 || (Cfg::kCtaM == 512 && Cfg::kN >= 24)) ? 1 : 2;
-        constexpr bool kRecomp = (Cfg::kCtaM == 512 && Cfg::kN >= 24);
+          // Code words of this stage: (n2) 2 x LDS.128 per m64 block; native: 16-byte chunks of
+          // rows g / g + 8, double buffered over chunk pairs unless register budget requires single
+          // buffering or a rolled 4-chunk (2 steps/iter) loop (4-WG CTA_M == 512 N >= 40).
+          constexpr bool kSlimChunk = !P::kN2 && (Cfg::kCtaM == 512 && Cfg::kN >= 40);
+          [[maybe_unused]] constexpr int kChBuf =
+              (kM64 >= 4 || (Cfg::kCtaM == 512 && Cfg::kN >= 24)) ? 1 : 2;
+          [[maybe_unused]] constexpr bool kRecomp = (Cfg::kCtaM == 512 && Cfg::kN >= 24);
 
-        const uint32_t b_lo0 = ptx::b_desc_lo<kN>(b_st, 0);
-        const uint32_t b_lo1 = ptx::b_desc_lo<kN>(b_st, 1);
+          const uint32_t b_lo0 = ptx::b_desc_lo<kN>(b_st, 0);
+          const uint32_t b_lo1 = ptx::b_desc_lo<kN>(b_st, 1);
 
-        if constexpr (kSlimChunk) {
-          // Rolled 4-iteration chunk loop (each iteration runs 2 k16 steps with full LDS.128 code
-          // loads and 2-deep areg[0]/areg[1] wgmma_wait<1> overlap) so ptxas never hoists multi-step
-          // swizzle addresses or scale loads across the 112-reg consumer budget.
+          if constexpr (kSlimChunk) {
+            // Rolled 4-iteration chunk loop (each iteration runs 2 k16 steps with full LDS.128 code
+            // loads and 2-deep areg[0]/areg[1] wgmma_wait<1> overlap) so ptxas never hoists
+            // multi-step swizzle addresses or scale loads across the 112-reg consumer budget.
 #pragma unroll 1
-          for (int g2 = 0; g2 < 4; ++g2) {
-            uint32_t p_odd[kM64];
-            uint32_t sf_g2[kM64];
+            for (int g2 = 0; g2 < 4; ++g2) {
+              uint32_t p_odd[kM64];
+              uint32_t sf_g2[kM64];
 #pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              const uint4 c0 = ptx::lds128(st + a_chunk_offset_from_base<false>(fr[mi].c0, g2));
-              const uint4 c1 = ptx::lds128(st + a_chunk_offset_from_base<false>(fr[mi].c1, g2));
-              sf_g2[mi] = a_load_sf_chunk<Cfg>(st, fr[mi], sf_bulk, g2);
-              const uint32_t p0 = p_from_rows(c0, c1, 0, selq);
-              p_odd[mi] = p_from_rows(c0, c1, 2, selq);
-              if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
-                dq_nvfp4_bytes<0>(p0, uint16_t(sf_g2[mi]), areg[0][mi]);
-              } else {
-                dq_step<kF, kF16, 0>(w8_from_bytes(p0), sf_g2[mi] & 0xFFFFu, areg[0][mi]);
+              for (int mi = 0; mi < kM64; ++mi) {
+                const uint4 c0 = ptx::lds128(st + a_chunk_offset_from_base<false>(fr[mi].c0, g2));
+                const uint4 c1 = ptx::lds128(st + a_chunk_offset_from_base<false>(fr[mi].c1, g2));
+                sf_g2[mi] = a_load_sf_chunk<Cfg>(st, fr[mi], sf_bulk, g2);
+                const uint32_t p0 = p_from_rows(c0, c1, 0, selq);
+                p_odd[mi] = p_from_rows(c0, c1, 2, selq);
+                if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
+                  dq_nvfp4_bytes<0>(p0, uint16_t(sf_g2[mi]), areg[0][mi]);
+                } else {
+                  dq_step<kF, kF16, 0>(w8_from_bytes(p0), sf_g2[mi] & 0xFFFFu, areg[0][mi]);
+                }
               }
-            }
-            const uint32_t desc0_lo = (g2 < 2 ? b_lo0 : b_lo1) + uint32_t((g2 & 1) * 4);
-            const uint64_t desc0 = ptx::make_b_desc_from_lo(desc0_lo);
-            ptx::wgmma_fence();
-            static_for<0, kM64>([&](auto mi_c) {
-              constexpr int mi = decltype(mi_c)::value;
-              Mma::template run<mi*(kN / 2)>(acc, areg[0][mi], desc0);
-            });
-            ptx::wgmma_commit();
-            ptx::wgmma_wait<1>();
-            if (g2 == 0) {
-              ptx::mbar_arrive_if(prev_empty, prev_arr);
-            }
+              const uint32_t desc0_lo = (g2 < 2 ? b_lo0 : b_lo1) + uint32_t((g2 & 1) * 4);
+              const uint64_t desc0 = ptx::make_b_desc_from_lo(desc0_lo);
+              ptx::wgmma_fence();
+              static_for<0, kM64>([&](auto mi_c) {
+                constexpr int mi = decltype(mi_c)::value;
+                Mma::template run<mi*(kN / 2)>(acc, areg[0][mi], desc0);
+              });
+              ptx::wgmma_commit();
+              ptx::wgmma_wait<1>();
+              if (g2 == 0) {
+                ptx::mbar_arrive_if(prev_empty, prev_arr);
+              }
 
 #pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              const uint32_t sf1 =
-                  sf_kind(kF) == SfKind::kUE8M0 ? (sf_g2[mi] & 0xFFFFu) : (sf_g2[mi] >> 16);
-              if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
-                dq_nvfp4_bytes<0>(p_odd[mi], uint16_t(sf1), areg[1][mi]);
-              } else {
-                dq_step<kF, kF16, 0>(w8_from_bytes(p_odd[mi]), sf1, areg[1][mi]);
+              for (int mi = 0; mi < kM64; ++mi) {
+                const uint32_t sf1 =
+                    sf_kind(kF) == SfKind::kUE8M0 ? (sf_g2[mi] & 0xFFFFu) : (sf_g2[mi] >> 16);
+                if constexpr (kF16 && sf_kind(kF) == SfKind::kE4M3) {
+                  dq_nvfp4_bytes<0>(p_odd[mi], uint16_t(sf1), areg[1][mi]);
+                } else {
+                  dq_step<kF, kF16, 0>(w8_from_bytes(p_odd[mi]), sf1, areg[1][mi]);
+                }
               }
-            }
-            const uint64_t desc1 = ptx::make_b_desc_from_lo(desc0_lo + 2u);
-            ptx::wgmma_fence();
-            static_for<0, kM64>([&](auto mi_c) {
-              constexpr int mi = decltype(mi_c)::value;
-              Mma::template run<mi*(kN / 2)>(acc, areg[1][mi], desc1);
-            });
-            ptx::wgmma_commit();
-            ptx::wgmma_wait<1>();
-          }
-        } else {
-          uint32_t sf[kM64][4];
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk);
-
-          uint4 cw[kM64][2];
-          uint4 ch[kChBuf][kM64][2];
-          if constexpr (P::kN2) {
-#pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              cw[mi][0] = ptx::lds128(st + fr[mi].c0);
-              cw[mi][1] = ptx::lds128(st + fr[mi].c1);
+              const uint64_t desc1 = ptx::make_b_desc_from_lo(desc0_lo + 2u);
+              ptx::wgmma_fence();
+              static_for<0, kM64>([&](auto mi_c) {
+                constexpr int mi = decltype(mi_c)::value;
+                Mma::template run<mi*(kN / 2)>(acc, areg[1][mi], desc1);
+              });
+              ptx::wgmma_commit();
+              ptx::wgmma_wait<1>();
             }
           } else {
+            uint32_t sf[kM64][4];
 #pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              a_load_chunk<kRecomp>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
-            }
-          }
+            for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk);
 
-          static_for<0, 8>([&](auto step) {
-            constexpr int s = decltype(step)::value;
-            if constexpr (!P::kN2 && kChBuf == 2 && (s & 1) == 0 && s < 6) {
+            [[maybe_unused]] uint4 cw[kM64][2];
+            uint4 ch[kChBuf][kM64][2];
+            if constexpr (P::kN2) {
 #pragma unroll
               for (int mi = 0; mi < kM64; ++mi) {
-                a_load_chunk<kRecomp>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
-                                      ch[((s >> 1) + 1) & 1][mi][1]);
+                cw[mi][0] = ptx::lds128(st + fr[mi].c0);
+                cw[mi][1] = ptx::lds128(st + fr[mi].c1);
               }
-            } else if constexpr (!P::kN2 && kChBuf == 1 && (s & 1) == 0 && s > 0) {
+            } else {
 #pragma unroll
               for (int mi = 0; mi < kM64; ++mi) {
-                a_load_chunk<kRecomp>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
+                a_load_chunk<kRecomp>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
               }
             }
-            [[maybe_unused]] constexpr int cbuf = kChBuf == 1 ? 0 : ((s >> 1) & 1);
+
+            static_for<0, 8>([&](auto step) {
+              constexpr int s = decltype(step)::value;
+              if constexpr (!P::kN2 && kChBuf == 2 && (s & 1) == 0 && s < 6) {
 #pragma unroll
-            for (int mi = 0; mi < kM64; ++mi) {
-              if constexpr (!P::kN2 && kF16 && sf_kind(kF) == SfKind::kE4M3) {
-                const uint32_t p =
-                    p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
-                dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
-              } else {
-                uint32_t w8;
-                if constexpr (P::kN2) {
-                  w8 = u4_word(cw[mi][s >> 2], s & 3);
-                } else {
-                  w8 = w8_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+                for (int mi = 0; mi < kM64; ++mi) {
+                  a_load_chunk<kRecomp>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
+                                        ch[((s >> 1) + 1) & 1][mi][1]);
                 }
-                dq_step<kF, kF16, 0>(w8, sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
+              } else if constexpr (!P::kN2 && kChBuf == 1 && (s & 1) == 0 && s > 0) {
+#pragma unroll
+                for (int mi = 0; mi < kM64; ++mi) {
+                  a_load_chunk<kRecomp>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
+                }
               }
-            }
-            const uint64_t desc =
-                ptx::make_b_desc_from_lo((s < 4 ? b_lo0 : b_lo1) + uint32_t((s & 3) * 2));
-            ptx::wgmma_fence();
-            static_for<0, kM64>([&](auto mi_c) {
-              constexpr int mi = decltype(mi_c)::value;
-              Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+              [[maybe_unused]] constexpr int cbuf = kChBuf == 1 ? 0 : ((s >> 1) & 1);
+#pragma unroll
+              for (int mi = 0; mi < kM64; ++mi) {
+                if constexpr (!P::kN2 && kF16 && sf_kind(kF) == SfKind::kE4M3) {
+                  const uint32_t p =
+                      p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+                  dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
+                } else {
+                  uint32_t w8;
+                  if constexpr (P::kN2) {
+                    w8 = u4_word(cw[mi][s >> 2], s & 3);
+                  } else {
+                    w8 = w8_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+                  }
+                  dq_step<kF, kF16, 0>(w8, sf_pair<kF>(sf[mi], s), areg[s & 1][mi]);
+                }
+              }
+              const uint64_t desc =
+                  ptx::make_b_desc_from_lo((s < 4 ? b_lo0 : b_lo1) + uint32_t((s & 3) * 2));
+              ptx::wgmma_fence();
+              static_for<0, kM64>([&](auto mi_c) {
+                constexpr int mi = decltype(mi_c)::value;
+                Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+              });
+              ptx::wgmma_commit();
+              ptx::wgmma_wait<1>();
+              if constexpr (s == 0) {
+                // The previous stage is free once the wait above retired its last wgmma; the wait
+                // is .sync.aligned, so every lane of the warp is past its reads of that stage.
+                ptx::mbar_arrive_if(prev_empty, prev_arr);
+              }
             });
-            ptx::wgmma_commit();
-            ptx::wgmma_wait<1>();
-            if constexpr (s == 0) {
-              // The previous stage is free once the wait above retired its last wgmma; the wait is
-              // .sync.aligned, so every lane of the warp is past its reads of that stage.
-              ptx::mbar_arrive_if(prev_empty, prev_arr);
-            }
-          });
+          }
+          prev_arr = is_lane0;
         }
-        prev_arr = is_lane0;
+      };
+      if constexpr (kAlwaysSkipProxyFence) {
+        run_k128_loop(std::true_type{});
+      } else if (b_is_tma) {
+        run_k128_loop(std::true_type{});
+      } else {
+        run_k128_loop(std::false_type{});
       }
       ptx::wgmma_wait<0>();
       ptx::fence_operands(acc);
@@ -1601,8 +1642,7 @@ __device__ __forceinline__ void b_gather_moe_256(const BSrc& b, uint32_t dst, in
   const int c = tid & 15, nb = tid >> 4;  // nb in [0, 15]
   const int k = kt * 128 + 8 * c;
   const bool k_ok = k < b.k;
-  const uint32_t d0 =
-      dst + uint32_t((c >> 3) * kN * 128 + nb * 128 + (((c & 7) ^ (nb & 7)) << 4));
+  const uint32_t d0 = dst + uint32_t((c >> 3) * kN * 128 + nb * 128 + (((c & 7) ^ (nb & 7)) << 4));
   const uint8_t* x = static_cast<const uint8_t*>(b.x);
   if (nb < kN) {
     const bool ok = k_ok && (tok0 >= 0);
@@ -1624,8 +1664,7 @@ __device__ __forceinline__ void b_gather_256(const BSrc& b, uint32_t dst, int n0
   const int c = tid & 15, nb = tid >> 4;
   const int k = kt * 128 + 8 * c;
   const bool k_ok = k < b.k;
-  const uint32_t d0 =
-      dst + uint32_t((c >> 3) * kN * 128 + nb * 128 + (((c & 7) ^ (nb & 7)) << 4));
+  const uint32_t d0 = dst + uint32_t((c >> 3) * kN * 128 + nb * 128 + (((c & 7) ^ (nb & 7)) << 4));
   const uint8_t* x = static_cast<const uint8_t*>(b.x);
   if (nb < kN) {
     const int p = n0 + nb;
@@ -1714,8 +1753,8 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
         a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, full);
       }
       if (b_bulk) {
-        const uint8_t* src = static_cast<const uint8_t*>(g.b.x) +
-                             b_tile_byte(ti.t, b_k_tiles, kt, 0, kN, 0, 0);
+        const uint8_t* src =
+            static_cast<const uint8_t*>(g.b.x) + b_tile_byte(ti.t, b_k_tiles, kt, 0, kN, 0, 0);
         ptx::bulk_g2s(st + uint32_t(P::kBOff), src, uint32_t(P::kBBytes), full);
       }
     }
@@ -1904,7 +1943,8 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
     ptx::wgmma_wait<0>();
     ptx::fence_operands(acc);
     // Pop next task AFTER the K-loop (zero extra live regs in K-loop) and prefetch its first kPref
-    // stages BEFORE running `cur_task`'s epilogue (which uses disjoint staging SMEM at kStagingOff).
+    // stages BEFORE running `cur_task`'s epilogue (which uses disjoint staging SMEM at
+    // kStagingOff).
     const TileInfo epi_ti = cur_ti;
     const SkTask epi_task = cur_task;
     const bool has_next = sk_pop_task(plan, k_tiles, dp_tile, sk_cur, cur_task);

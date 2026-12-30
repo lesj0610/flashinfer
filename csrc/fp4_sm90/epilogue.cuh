@@ -423,6 +423,18 @@ __device__ __forceinline__ tk::PackedVec<T, 16> packed16(uint4 a, uint4 b) {
   return v;
 }
 
+// Bit-identical to tk::fp32_to_e2m1_sw for all 2^32 float32 bit patterns (including ties-to-even,
+// subnormals, +-0, +-inf, NaN), using FMA + integer rounding instead of the 7-SEL/4-ISETP ladder.
+__device__ __forceinline__ uint32_t fp32_to_e2m1_ffma(float x) {
+  uint32_t const bits = __float_as_uint(x);
+  uint32_t const mag = bits & 0x7FFFFFFFu;
+  uint32_t const lowc =
+      __float_as_uint(__fmaf_rn(__uint_as_float(mag), 2.f, 8388608.f)) - 0x4B000000u;
+  uint32_t const q = ((mag + 0x1FFFFFu + (mag >> 22 & 1u)) >> 22) - 252u;
+  uint32_t const code = mag < 0x40000000u ? lowc : (q < 7u ? q : 7u);
+  return (mag > 0x7F800000u ? 0u : (bits >> 28 & 0x8u)) | code;
+}
+
 // One 16-value NVFP4 block in one thread (cvt_warp_fp16_to_fp4 with 16 values a thread: no
 // shuffles, and below SM100 bit-identical to the 8-value lane pairs). enc: encode scale;
 // row_amax: the row's maximum |x| (per token) or 0. Writes code x SF as TO to o and the SF to sf.
@@ -430,8 +442,49 @@ template <uint8_t R, bool EXACT, class TI, class TO>
 __device__ __forceinline__ uint64_t nvfp4_block(tk::PackedVec<TI, 16>& v, float enc, float row_amax,
                                                 uint4 (&o)[2], uint8_t& sf) {
   sf = 0;
-  const uint64_t c =
-      tk::cvt_warp_fp16_to_fp4<TI, 16, 16, false, EXACT, RecipeCfg<R>>(v, enc, &sf, row_amax);
+  uint64_t c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+  if constexpr ((R & kRecipe4over6) == 0 && !EXACT) {
+    auto localMax = tensorrt_llm::common::cuda_abs(v.elts[0]);
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+      localMax =
+          tensorrt_llm::common::cuda_max(localMax, tensorrt_llm::common::cuda_abs(v.elts[i]));
+    }
+    float const vecMax = float(tensorrt_llm::common::cuda_max(localMax.x, localMax.y));
+    float const rcpEnc = tk::reciprocal_approximate_ftz(enc);
+    float SFValue = tk::nvfp4_quantize_mul(
+        enc, tk::nvfp4_quantize_mul(vecMax, tk::reciprocal_approximate_ftz(6.0f)));
+#if __CUDA_ARCH__ < 890
+    uint8_t const fp8SFVal = tk::fp32_to_e4m3_sw(SFValue);
+    SFValue = tk::e4m3_to_fp32_sw(fp8SFVal);
+#else
+    __nv_fp8_e4m3 tmp = __nv_fp8_e4m3(SFValue);
+    uint8_t const fp8SFVal = tmp.__x;
+    SFValue = static_cast<float>(tmp);
+#endif
+    sf = fp8SFVal;
+    float const outputScale =
+        fp8SFVal != 0 ? tk::reciprocal_approximate_ftz(tk::nvfp4_quantize_mul(SFValue, rcpEnc))
+                      : 0.0f;
+    uint32_t lo32 = 0, hi32 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float2 fp2 = to_f2(v.elts[i]);
+      fp2.x = tk::nvfp4_quantize_mul(fp2.x, outputScale);
+      fp2.y = tk::nvfp4_quantize_mul(fp2.y, outputScale);
+      uint32_t const b = fp32_to_e2m1_ffma(fp2.x) | (fp32_to_e2m1_ffma(fp2.y) << 4);
+      if (i < 4)
+        lo32 |= b << (8 * i);
+      else
+        hi32 |= b << (8 * (i - 4));
+    }
+    c = uint64_t(lo32) | (uint64_t(hi32) << 32);
+  } else
+#endif
+  {
+    c = tk::cvt_warp_fp16_to_fp4<TI, 16, 16, false, EXACT, RecipeCfg<R>>(v, enc, &sf, row_amax);
+  }
   if constexpr (std::is_same_v<TO, half>) {
     dequant16_f16_bytes(c, sf, o[0], o[1]);
   } else {
@@ -614,7 +667,8 @@ struct Epilogue {
     // alpha1 [E, 2]: the linear (up) half's own alpha (host: gated, no per-token scales)
     const float alpha_up = kGated && ep.alpha_up != nullptr ? ep.alpha_up[expert] : alpha;
     const float a_up = alpha_up * acc_scale;
-    const bool pt = ep.tok_scale != nullptr;
+    constexpr bool kAllowPt = !kFqNvfp4;
+    const bool pt = kAllowPt && (ep.tok_scale != nullptr);
     const int act = ep.act;
     const epi::ActQ q = kGemm2 ? epi::ActQ{1.f, 0.f, 0.f}
                                : epi::act_params(act, ep.act_x, ep.act_y, ep.act_z, expert);
@@ -626,8 +680,8 @@ struct Epilogue {
     const int lr = lane >> 2, lc = (lane & 3) * 2;
     const int p_end = n0 + n_valid;
     // Output column of mi = 0 (gated) or mi = 0, row lane / 4 (plain).
-    const int col0 = kGated ? (m0 >> 1) + wg * kWgCols + 8 * warp + lr
-                            : m0 + wg * kWgCols + 16 * warp + lr;
+    const int col0 =
+        kGated ? (m0 >> 1) + wg * kWgCols + 8 * warp + lr : m0 + wg * kWgCols + 16 * warp + lr;
     char* const outb = static_cast<char*>(ep.out);
     // Cross n: n2-tile 0 of the expert's list, the n2 shift, and the expert row of this n-tile's
     // first row; output row p = n0 + r is row off of the expert.
@@ -685,10 +739,13 @@ struct Epilogue {
 #else
       if constexpr (kGemm2) {
         return pt ? epi::mul_ftz(v * acc_scale, rs) : v * a;
+      } else if constexpr (kFqNvfp4) {
+        const float s = up ? a_up : a;
+        return epi::round_x<T>(v * s);
       } else {
         if (pt) return epi::round_x<T>(epi::mul_ftz(v * acc_scale, rs));
         const float s = up ? a_up : a;
-        return kFqNvfp4 ? epi::round_x<T>(v * s) : v * s;
+        return v * s;
       }
 #endif
     };
@@ -957,33 +1014,83 @@ struct Epilogue {
       T* const act_out = kLora ? static_cast<T*>(ep.act_out) : nullptr;
       // T(y) of every output this thread owns, tokens h = 0 / 1 packed in one register: made
       // before the chunk loop, so the fp32 accumulators are dead when the first chunk quantizes
-      // and the staged values hold half their registers.
+      // and the staged values hold half their registers. Hoist the common no-lora/no-bias/interior
+      // check outside the unrolled loop so ptxas does not emit predicated-off lora/bias/bounds
+      // instructions for every element.
       uint32_t yp[kGated ? kM64 * kJ : kM64 * kJ * 2];
+      if constexpr (kGated) {
+        if (lora == nullptr && bias == nullptr) {
+          if (n0 + kN <= p_end && wcol0 + kWgCols <= ncols) {
 #pragma unroll
-      for (int j = 0; j < kJ; ++j) {
-        const bool pv0 = n0 + 8 * j + lc < p_end, pv1 = n0 + 8 * j + lc + 1 < p_end;
+            for (int j = 0; j < kJ; ++j) {
 #pragma unroll
-        for (int mi = 0; mi < kM64; ++mi) {
-          const int a = (mi * kJ + j) * 4;
-          if constexpr (kGated) {
-            const int c = wcol0 + 32 * mi + 8 * warp + lr, r = 8 * j + lc;
-            const bool ok = c < ncols;
-            yp[mi * kJ + j] = epi::bits2<T>(
-                ok && pv0 ? gated_value(acc[a], acc[a + 2], 0.f, mi, r, c) : 0.f,
-                ok && pv1 ? gated_value(acc[a + 1], acc[a + 3], 0.f, mi, r + 1, c) : 0.f);
+              for (int mi = 0; mi < kM64; ++mi) {
+                const int idx = (mi * kJ + j) * 4;
+                const float g0 = epi::round_x<T>(acc[idx] * a);
+                const float u0 = epi::round_x<T>(acc[idx + 2] * a_up);
+                const float g1 = epi::round_x<T>(acc[idx + 1] * a);
+                const float u1 = epi::round_x<T>(acc[idx + 3] * a_up);
+                yp[mi * kJ + j] = epi::bits2<T>(epi::act_gated<epi::kActFixed>(act, g0, u0, q),
+                                                epi::act_gated<epi::kActFixed>(act, g1, u1, q));
+              }
+            }
           } else {
+#pragma unroll
+            for (int j = 0; j < kJ; ++j) {
+              const bool pv0 = n0 + 8 * j + lc < p_end, pv1 = n0 + 8 * j + lc + 1 < p_end;
+#pragma unroll
+              for (int mi = 0; mi < kM64; ++mi) {
+                const int idx = (mi * kJ + j) * 4;
+                const bool ok = wcol0 + 32 * mi + 8 * warp + lr < ncols;
+                float y0 = 0.f, y1 = 0.f;
+                if (ok && pv0) {
+                  y0 = epi::act_gated<epi::kActFixed>(act, epi::round_x<T>(acc[idx] * a),
+                                                      epi::round_x<T>(acc[idx + 2] * a_up), q);
+                }
+                if (ok && pv1) {
+                  y1 = epi::act_gated<epi::kActFixed>(act, epi::round_x<T>(acc[idx + 1] * a),
+                                                      epi::round_x<T>(acc[idx + 3] * a_up), q);
+                }
+                yp[mi * kJ + j] = epi::bits2<T>(y0, y1);
+              }
+            }
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < kJ; ++j) {
+            const bool pv0 = n0 + 8 * j + lc < p_end, pv1 = n0 + 8 * j + lc + 1 < p_end;
+#pragma unroll
+            for (int mi = 0; mi < kM64; ++mi) {
+              const int idx = (mi * kJ + j) * 4;
+              const int c = wcol0 + 32 * mi + 8 * warp + lr, r = 8 * j + lc;
+              const bool ok = c < ncols;
+              yp[mi * kJ + j] = epi::bits2<T>(
+                  ok && pv0 ? gated_value(acc[idx], acc[idx + 2], 0.f, mi, r, c) : 0.f,
+                  ok && pv1 ? gated_value(acc[idx + 1], acc[idx + 3], 0.f, mi, r + 1, c) : 0.f);
+            }
+          }
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < kJ; ++j) {
+          const bool pv0 = n0 + 8 * j + lc < p_end, pv1 = n0 + 8 * j + lc + 1 < p_end;
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            const int idx = (mi * kJ + j) * 4;
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
               const bool ok = wcol0 + 64 * mi + 16 * warp + lr + 8 * hh < ncols;
               yp[(mi * kJ + j) * 2 + hh] =
-                  epi::bits2<T>(ok && pv0 ? plain_value(acc[a + 2 * hh], 0.f, mi, hh) : 0.f,
-                                ok && pv1 ? plain_value(acc[a + 2 * hh + 1], 0.f, mi, hh) : 0.f);
+                  epi::bits2<T>(ok && pv0 ? plain_value(acc[idx + 2 * hh], 0.f, mi, hh) : 0.f,
+                                ok && pv1 ? plain_value(acc[idx + 2 * hh + 1], 0.f, mi, hh) : 0.f);
             }
           }
         }
       }
       constexpr int kChChunks = (kN + kNc - 1) / kNc;
       const bool odd_lr = (lr & 1) != 0;
+      const float fq_global =
+          ep.fq_global != nullptr ? __ldg(ep.fq_global + (ep.fq_per_expert ? expert : 0)) : 1.f;
 #pragma unroll
       for (int ch = 0; ch < kChChunks; ++ch) {
         epi::wg_bar(1 + wg);  // the previous chunk (or tile) has been read
@@ -1011,8 +1118,6 @@ struct Epilogue {
           }
         }
         epi::wg_bar(1 + wg);
-        const float fq_global =
-            ep.fq_global != nullptr ? __ldg(ep.fq_global + (ep.fq_per_expert ? expert : 0)) : 1.f;
         const int ch_rows = (ch + 1) * kNc <= kN ? kNc : (kN - ch * kNc);
         for (int it = tid; it < ch_rows * kBlocks; it += 128) {
           const int tl = it / kBlocks, blk = it % kBlocks;

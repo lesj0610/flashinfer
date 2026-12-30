@@ -204,6 +204,11 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
                       g.sched.expert_offset != nullptr,
                   ValueError)
         << "SM90 FP4 GEMM: invalid flat MoE gather (tiled == 3) arguments";
+    const int64_t max_flat_tokens = (int64_t(b.tokens) + int64_t(b.top_k) - 1) / int64_t(b.top_k);
+    TVM_FFI_CHECK(max_flat_tokens <= 0 ||
+                      uint64_t(b.x_ld) <= (0xFFFFFFF0ULL / 2ULL) / uint64_t(max_flat_tokens),
+                  ValueError)
+        << "SM90 FP4 GEMM: flat MoE gather (tiled == 3) exceeds 32-bit byte offset range";
   }
   if constexpr (Cfg::kRaw) {
     TVM_FFI_CHECK(b.tiled == 1 && b.sa != nullptr && (reinterpret_cast<uintptr_t>(b.sa) & 15) == 0,
@@ -233,6 +238,10 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
         ValueError)
         << "SM90 FP4 GEMM: cross n needs n2 = 1 << " << g.cross.n2_shift
         << " in [8, 256] and != " << Cfg::kN;
+  }
+  if constexpr (epi_fq(Cfg::kEpi) == Fq::kNvfp4) {
+    TVM_FFI_CHECK(g.epi.tok_scale == nullptr, ValueError)
+        << "SM90 FP4 GEMM: NVFP4 epilogue quantization is per-tensor and requires null tok_scale";
   }
   TVM_FFI_CHECK(g.sched.max_tiles >= 0, ValueError) << "SM90 FP4 GEMM: negative max_tiles";
   TVM_FFI_CHECK(g.sched.tile_expert == nullptr || g.sched.expert_offset != nullptr, ValueError)

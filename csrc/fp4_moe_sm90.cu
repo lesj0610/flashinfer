@@ -185,9 +185,8 @@ constexpr Shape kShapes[] = {
     {128, 256, 0}, {256, 8, 0},   {256, 16, 0}, {256, 24, 0}, {256, 32, 0}, {256, 40, 0},
     {256, 48, 0},  {256, 64, 0},  {256, 72, 0}, {256, 80, 0}, {256, 88, 0}, {256, 96, 0},
     {256, 112, 0}, {256, 128, 0}, {512, 8, 0},  {512, 16, 0}, {512, 24, 0}, {512, 32, 0},
-    {512, 40, 0},  {512, 48, 0},  {512, 64, 0},
-    {128, 8, 1},   {128, 16, 1},  {256, 8, 1},  {256, 16, 1}, {256, 24, 1}, {256, 32, 1},
-    {256, 8, 2},   {256, 16, 2},  {256, 24, 2}};
+    {512, 40, 0},  {512, 48, 0},  {512, 64, 0}, {128, 8, 1},  {128, 16, 1}, {256, 8, 1},
+    {256, 16, 1},  {256, 24, 1},  {256, 32, 1}, {256, 8, 2},  {256, 16, 2}, {256, 24, 2}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -1142,11 +1141,12 @@ void fp4_moe_sm90_run(
       << "cudaDeviceGetAttribute(SM count)";
   int l2_bytes_attr = 0;
   cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, x.device().device_id);
-  // Keep flat [tokens, hidden] FP16 activations up to the device L2 capacity: for multi-expert
-  // calls (top_k >= 2), writing 1x flat rows and gathering in G1 avoids top_k-x expanded HBM
-  // writes in prep_tiles and top_k-x HBM reads in G1 (e.g. 33.5 MB vs 268 MB at M=8192).
-  const size_t l2_flat_budget =
-      l2_bytes_attr > 0 ? size_t(l2_bytes_attr) : (size_t(48) * 1024 * 1024);
+  // Reserve half of L2 for streaming weights and epilogue traffic when choosing flat activation
+  // gather; larger batches fall back to tiled TMA bulk. Cap at 0xFFFFFFF0ULL so b_gather_moe's
+  // 32-bit row byte offset never overflows.
+  const size_t l2_flat_raw =
+      l2_bytes_attr > 0 ? (size_t(l2_bytes_attr) / 2) : (size_t(24) * 1024 * 1024);
+  const size_t l2_flat_budget = l2_flat_raw < 0xFFFFFFF0ULL ? l2_flat_raw : 0xFFFFFFF0ULL;
   TVM_FFI_ICHECK(!localized || (loc_stream[0] != loc_stream[1] && loc_stream[0] != stream &&
                                 loc_stream[1] != stream))
       << "localized streams must be distinct and differ from the current stream";
@@ -1200,8 +1200,8 @@ void fp4_moe_sm90_run(
   const bool fp4_x =
       (x_fmt == int64_t(XFmt::kNvfp4Linear) || x_fmt == int64_t(XFmt::kNvfp4Swz128x4));
   // Ultra-small batches (tokens <= 4): on-the-fly FP4 gather skips the prep_tiles launch.
-  // Multi-expert batches (top_k >= 2) whose flat [tokens, hidden] FP16 footprint fits within
-  // the device L2 cache: dequantize once into L2-warm flat rows and gather via cp.async,
+  // Multi-expert batches (top_k >= 2) whose flat [tokens, hidden] FP16 footprint fits within half
+  // of the device L2 cache: dequantize once into L2-warm flat rows and gather via cp.async,
   // avoiding redundant per-m-tile dequant and top_k-x expanded HBM writes.
   const size_t flat_bytes = size_t(tokens) * size_t(hidden) * 2;
   const bool g1_fp4_gather = (ap == APath::kN1 && n1 <= 16 && tokens <= 4) && kModuleF16 &&
