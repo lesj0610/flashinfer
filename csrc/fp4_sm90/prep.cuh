@@ -344,9 +344,15 @@ constexpr int kRouteSmallMax = 2048;
 // most kRouteSmallMax, so they never carry into the tiles.
 static_assert(kRouteSmallMax < (1 << 16), "the packed row and tile counts have 16 bits each");
 using RouteScan = cub::BlockScan<int, kScanThreads>;
+// Forward declarations for fused small-batch flat FP4 dequant inside prep_route_small.
+__device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
+                                          uint4& hi);
+__device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j);
+
 // The kernel's static shared memory (scan temporaries) with slack for alignment: the 48 KB opt-in
 // has to cover it together with the dynamic part.
 constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 64;
+template <bool kFuseFlat = false>
 __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
   __shared__ typename RouteScan::TempStorage scan_tmp;
   extern __shared__ int smem[];
@@ -459,6 +465,31 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
   }
   if (a.sk_locks != nullptr) {
     for (int i = threadIdx.x; i < a.sk_max_locks; i += kScanThreads) a.sk_locks[i] = 0;
+  }
+  if constexpr (kFuseFlat) {
+    int const k = a.k;
+    int const k16 = k / 16;
+    int64_t const total_blk = int64_t(a.tokens) * k16;
+    uint16_t* const out_x = static_cast<uint16_t*>(a.x_tiles);
+    for (int64_t idx = threadIdx.x; idx < total_blk; idx += kScanThreads) {
+      int const tok = int(idx / k16);
+      int const j = int(idx - int64_t(tok) * k16);
+      uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
+      uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
+      int64_t const sf_off = nvfp4_sf_offset(a, tok, j);
+      uint4 lo, hi;
+      dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
+      uint4* const dst = reinterpret_cast<uint4*>(out_x + int64_t(tok) * k + j * 16);
+      dst[0] = lo;
+      dst[1] = hi;
+      if (a.zero_out != nullptr) {
+        uint4* const z = reinterpret_cast<uint4*>(static_cast<uint16_t*>(a.zero_out) +
+                                                  int64_t(tok) * a.zero_out_ld + j * 16);
+        uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+        z[0] = zero;
+        z[1] = zero;
+      }
+    }
   }
   ptx::pdl_launch_dependents();
 }
@@ -1009,6 +1040,7 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
       "tiles_only");
   if (a.quantize) dispatch_recipe(a.recipe, [](auto) {});  // recipe check before any launch
 
+  bool fused_flat_done = false;
   if (a.tiles_only) {
     // the schedule is given: no count / scan / scatter
   } else if (!dense) {
@@ -1018,11 +1050,18 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     size_t const scatter_smem = size_t(E) * (1 + kSortWarps) * sizeof(int);
     size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
     if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
-      set_smem(prep_route_small, route_smem + kRouteStaticSmem);
-      cudaError_t const err = ptx::launch_kernel_pdl(prep_route_small, dim3(1), dim3(kScanThreads),
+      // For small batches (<= 8 blocks/thread across the 1024-thread routing CTA), fuse the
+      // flat NVFP4 dequantization directly into prep_route_small to eliminate the serialized
+      // prep_tiles<kFp4Flat> kernel launch.
+      bool const fuse_flat = (a.x_flat != 0) && (a.x_tiles != nullptr) && (total > 0) &&
+                             (int64_t(a.tokens) * (a.k / 16) <= 8192);
+      auto* const route_fn = fuse_flat ? prep_route_small<true> : prep_route_small<false>;
+      set_smem(route_fn, route_smem + kRouteStaticSmem);
+      cudaError_t const err = ptx::launch_kernel_pdl(route_fn, dim3(1), dim3(kScanThreads),
                                                      route_smem, stream, true, a, total);
       FLASHINFER_CHECK(err == cudaSuccess,
                        "fp4_sm90 prep: route launch failed: ", cudaGetErrorString(err));
+      fused_flat_done = fuse_flat;
     } else {
       if (chunks > 0) {
         set_smem(prep_count, count_smem);
@@ -1059,7 +1098,7 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     check_launch("scan");
   }
 
-  if (a.x_tiles == nullptr || (dense ? tp.dense_tiles : total) == 0) return;
+  if (fused_flat_done || a.x_tiles == nullptr || (dense ? tp.dense_tiles : total) == 0) return;
   int64_t const rows = int64_t(dense ? tp.dense_tiles : a.max_tiles) * n;
   int const grid = int(std::min<int64_t>(rows, kMaxTileCtas));
   if (q8) {
