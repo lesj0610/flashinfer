@@ -226,10 +226,8 @@ __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const Str
     // High-occupancy tail (>= 67% of a full wave): plain DP avoids FP32 partial-reduction HBM
     // traffic that outweighs the small tail imbalance.
     return p;
-  } else if (rem * 4 <= g && fits(rem + g)) {
-    // Small tail (<= 25% of a wave, >= 75% idle SMs under DP): merge with one full wave so
-    // >= 75% of merged tiles stay unsplit and every CTA gets >= k_units of work instead of
-    // fragmenting rem into 1-K-unit slices (e.g. M=2048 256x72 G2 with rem=16).
+  } else if (rem * 10 <= g && fits(rem + g)) {
+    // Tiny tail (<= 10% of a wave): merge with one full wave so K-slices stay balanced.
     sk_tiles = rem + g;
   } else {
     sk_tiles = rem;
