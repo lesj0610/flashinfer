@@ -1050,11 +1050,11 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     size_t const scatter_smem = size_t(E) * (1 + kSortWarps) * sizeof(int);
     size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
     if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
-      // For small batches (<= 8 blocks/thread across the 1024-thread routing CTA), fuse the
-      // flat NVFP4 dequantization directly into prep_route_small to eliminate the serialized
-      // prep_tiles<kFp4Flat> kernel launch.
+      // For small batches (<= 4 blocks/thread, <= 128 KiB across the 1024-thread routing CTA),
+      // fuse flat NVFP4 dequantization directly into prep_route_small to eliminate the serialized
+      // prep_tiles<kFp4Flat> kernel launch without single-SM write-bandwidth regression.
       bool const fuse_flat = (a.x_flat != 0) && (a.x_tiles != nullptr) && (total > 0) &&
-                             (int64_t(a.tokens) * (a.k / 16) <= 8192);
+                             (int64_t(a.tokens) * (a.k / 16) <= 4096);
       auto* const route_fn = fuse_flat ? prep_route_small<true> : prep_route_small<false>;
       set_smem(route_fn, route_smem + kRouteStaticSmem);
       cudaError_t const err = ptx::launch_kernel_pdl(route_fn, dim3(1), dim3(kScanThreads),

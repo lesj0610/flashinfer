@@ -226,16 +226,18 @@ __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const Str
     // High-occupancy tail (>= 67% of a full wave): plain DP avoids FP32 partial-reduction HBM
     // traffic that outweighs the small tail imbalance.
     return p;
-  } else if (rem * 10 <= g && fits(rem + g)) {
-    // Tiny tail (<= 10% of a wave): merge with one full wave so K-slices stay balanced.
+  } else if (rem * 4 <= g && fits(rem + g)) {
+    // Small tail (<= 25% of a wave, >= 75% idle SMs under DP): merge with one full wave so
+    // >= 75% of merged tiles stay unsplit and every CTA gets >= k_units of work instead of
+    // fragmenting rem into 1-K-unit slices (e.g. M=2048 256x72 G2 with rem=16).
     sk_tiles = rem + g;
   } else {
     sk_tiles = rem;
   }
   if (!fits(sk_tiles)) return p;
-  // In the multi-wave regime, require at least 4 K-units per CTA so each K-split slice amortizes
-  // the wait-free FP32 partial HBM round-trip and strided 256 B L2 TMA fetch burst (avoids
-  // splitting short-K tails such as K=768 into 2-K-tile slices).
+  // In the multi-wave regime, require at least 4 K-units of total Stream-K work per CTA (512 K
+  // for K128, 1024 K for K256) to amortize the wait-free FP32 partial HBM round-trip and strided
+  // 256 B L2 TMA fetch burst (avoids splitting short-K tails such as K=768 into 2-K-tile slices).
   if (total >= g && int64_t(sk_tiles) * int64_t(k_units) < int64_t(4) * int64_t(g)) return p;
   p.dp_tiles = total - sk_tiles;
   const int sk_total_k = sk_tiles * k_units;

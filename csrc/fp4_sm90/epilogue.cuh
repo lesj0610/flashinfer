@@ -821,80 +821,110 @@ struct Epilogue {
           constexpr int kG2Chunks = (kN + kG2Nc - 1) / kG2Nc;
           const bool odd_lr = (lr & 1) != 0;
           const int col_pair_base = 16 * warp + (lr & ~1);
-#pragma unroll
-          for (int jb = 0; jb < kG2Chunks; ++jb) {
-            epi::wg_bar(1 + wg);
-#pragma unroll
-            for (int jj = 0; jj < kJPerBlk; ++jj) {
-              const int j = jb * kJPerBlk + jj;
-              if (j < kJ) {
-                const int r0 = 8 * j + lc;
-                const int r1 = r0 + 1;
-                const bool pv0 = n0 + r0 < p_end;
-                const bool pv1 = n0 + r1 < p_end;
-                const float rs0 = (pt && pv0) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r0]) : 0.f;
-                const float rs1 = (pt && pv1) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r1]) : 0.f;
-                float wk0 = 1.f, wk1 = 1.f;
-                if constexpr (kAllowFinRed) {
-                  if (fin_red) {
-                    if (pv0) {
-                      wk0 = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
-                                          __ldg(ep.fin_perm + n0 + r0));
-                    }
-                    if (pv1) {
-                      wk1 = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
-                                          __ldg(ep.fin_perm + n0 + r1));
-                    }
-                  }
-                }
-                const int tl = 8 * jj + lc + (lr & 1);
+          auto store_g2_chunk = [&](int jb, int ch_rows) {
+#pragma unroll 1
+            for (int it = tid; it < ch_rows * kChunks; it += 128) {
+              const int tl = it / kChunks, ch = it % kChunks;
+              const int r = jb * kG2Nc + tl;
+              if (n0 + r < p_end) {
                 const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
-#pragma unroll
-                for (int mi = 0; mi < kM64; ++mi)
-#pragma unroll
-                  for (int hh = 0; hh < 2; ++hh) {
-                    const int idx = (mi * kJ + j) * 4 + 2 * hh;
-                    float v0 = scaled(plain_value(acc[idx], rs0, mi, hh));
-                    float v1 = scaled(plain_value(acc[idx + 1], rs1, mi, hh));
-                    if constexpr (kAllowFinRed) {
-                      if (fin_red) {
-                        v0 *= wk0;
-                        v1 *= wk1;
-                      }
-                    }
-                    // Transpose 2x2 (col_even/odd x tok_even/odd) across lane ^ 4 so every thread
-                    // writes two adjacent columns of one token with conflict-free 32-bit STS.
-                    const float peer = __shfl_xor_sync(0xFFFFFFFFu, odd_lr ? v0 : v1, 4);
-                    const float c_even = odd_lr ? peer : v0;
-                    const float c_odd = odd_lr ? v1 : peer;
-                    const int col_pair = 64 * mi + col_pair_base + 8 * hh;
-                    ptx::sts32(row + (((col_pair >> 3) ^ (tl & 7)) << 4) + (col_pair & 7) * 2,
-                               epi::bits2<T>(c_even, c_odd));
-                  }
+                const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
+                *reinterpret_cast<uint4*>(static_cast<T*>(ep.out) +
+                                          static_cast<int64_t>(n0 + r) * ep.out_ld + wcol0 +
+                                          ch * 8) = v;
               }
             }
-            epi::wg_bar(1 + wg);
-            const int ch_rows = (jb + 1) * kG2Nc <= kN ? kG2Nc : (kN - jb * kG2Nc);
-            if constexpr (kAllowFinRed) {
-              if (fin_red) {
-                if constexpr (128 % kChunks == 0) {
-                  constexpr int kRowsPerPass = 128 / kChunks;
-                  const int tl0 = tid / kChunks;
-                  const int ch = tid % kChunks;
-#pragma unroll 1
-                  for (int tl = tl0; tl < ch_rows; tl += kRowsPerPass) {
-                    const int r = jb * kG2Nc + tl;
-                    if (n0 + r < p_end) {
-                      const int tok = __ldg(ep.fin_perm + n0 + r) / ep.fin_top_k;
-                      const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
-                      const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
-                      ptx::red_add_bf16x8(static_cast<T*>(ep.out) +
-                                              static_cast<int64_t>(tok) * ep.out_ld + wcol0 +
-                                              ch * 8,
-                                          v);
+          };
+          constexpr bool kSplitG2Fast = !(kCtaM == 512 && kN >= 40);
+          if (kSplitG2Fast && !pt && bias == nullptr && !fin_red) {
+            // Common NVFP4 MoE GEMM2 fast path: hoist !pt, !bias, and !fin_red outside the
+            // unrolled chunk loop to eliminate per-element predicated loads, branches, and REDG.
+#pragma unroll
+            for (int jb = 0; jb < kG2Chunks; ++jb) {
+              epi::wg_bar(1 + wg);
+#pragma unroll
+              for (int jj = 0; jj < kJPerBlk; ++jj) {
+                const int j = jb * kJPerBlk + jj;
+                if (j < kJ) {
+                  const int tl = 8 * jj + lc + (lr & 1);
+                  const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+#pragma unroll
+                  for (int mi = 0; mi < kM64; ++mi)
+#pragma unroll
+                    for (int hh = 0; hh < 2; ++hh) {
+                      const int idx = (mi * kJ + j) * 4 + 2 * hh;
+                      const float v0 = acc[idx] * a;
+                      const float v1 = acc[idx + 1] * a;
+                      const float peer = __shfl_xor_sync(0xFFFFFFFFu, odd_lr ? v0 : v1, 4);
+                      const float c_even = odd_lr ? peer : v0;
+                      const float c_odd = odd_lr ? v1 : peer;
+                      const int col_pair = 64 * mi + col_pair_base + 8 * hh;
+                      ptx::sts32(row + (((col_pair >> 3) ^ (tl & 7)) << 4) + (col_pair & 7) * 2,
+                                 epi::bits2<T>(c_even, c_odd));
+                    }
+                }
+              }
+              epi::wg_bar(1 + wg);
+              const int ch_rows = (jb + 1) * kG2Nc <= kN ? kG2Nc : (kN - jb * kG2Nc);
+              store_g2_chunk(jb, ch_rows);
+            }
+          } else {
+#pragma unroll
+            for (int jb = 0; jb < kG2Chunks; ++jb) {
+              epi::wg_bar(1 + wg);
+#pragma unroll
+              for (int jj = 0; jj < kJPerBlk; ++jj) {
+                const int j = jb * kJPerBlk + jj;
+                if (j < kJ) {
+                  const int r0 = 8 * j + lc;
+                  const int r1 = r0 + 1;
+                  const bool pv0 = n0 + r0 < p_end;
+                  const bool pv1 = n0 + r1 < p_end;
+                  const float rs0 = (pt && pv0) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r0]) : 0.f;
+                  const float rs1 = (pt && pv1) ? epi::mul_ftz(alpha, ep.tok_scale[n0 + r1]) : 0.f;
+                  float wk0 = 1.f, wk1 = 1.f;
+                  if constexpr (kAllowFinRed) {
+                    if (fin_red) {
+                      if (pv0) {
+                        wk0 = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                            __ldg(ep.fin_perm + n0 + r0));
+                      }
+                      if (pv1) {
+                        wk1 = epi::fin_ld_w(ep.fin_weights, ep.fin_w_dtype,
+                                            __ldg(ep.fin_perm + n0 + r1));
+                      }
                     }
                   }
-                } else {
+                  const int tl = 8 * jj + lc + (lr & 1);
+                  const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
+#pragma unroll
+                  for (int mi = 0; mi < kM64; ++mi)
+#pragma unroll
+                    for (int hh = 0; hh < 2; ++hh) {
+                      const int idx = (mi * kJ + j) * 4 + 2 * hh;
+                      float v0 = scaled(plain_value(acc[idx], rs0, mi, hh));
+                      float v1 = scaled(plain_value(acc[idx + 1], rs1, mi, hh));
+                      if constexpr (kAllowFinRed) {
+                        if (fin_red) {
+                          v0 *= wk0;
+                          v1 *= wk1;
+                        }
+                      }
+                      // Transpose 2x2 (col_even/odd x tok_even/odd) across lane ^ 4 so every thread
+                      // writes two adjacent columns of one token with conflict-free 32-bit STS.
+                      const float peer = __shfl_xor_sync(0xFFFFFFFFu, odd_lr ? v0 : v1, 4);
+                      const float c_even = odd_lr ? peer : v0;
+                      const float c_odd = odd_lr ? v1 : peer;
+                      const int col_pair = 64 * mi + col_pair_base + 8 * hh;
+                      ptx::sts32(row + (((col_pair >> 3) ^ (tl & 7)) << 4) + (col_pair & 7) * 2,
+                                 epi::bits2<T>(c_even, c_odd));
+                    }
+                }
+              }
+              epi::wg_bar(1 + wg);
+              const int ch_rows = (jb + 1) * kG2Nc <= kN ? kG2Nc : (kN - jb * kG2Nc);
+              if constexpr (kAllowFinRed) {
+                if (fin_red) {
 #pragma unroll 1
                   for (int it = tid; it < ch_rows * kChunks; it += 128) {
                     const int tl = it / kChunks, ch = it % kChunks;
@@ -909,21 +939,10 @@ struct Epilogue {
                                           v);
                     }
                   }
+                  continue;
                 }
-                continue;
               }
-            }
-#pragma unroll 1
-            for (int it = tid; it < ch_rows * kChunks; it += 128) {
-              const int tl = it / kChunks, ch = it % kChunks;
-              const int r = jb * kG2Nc + tl;
-              if (n0 + r < p_end) {
-                const uint32_t row = st + uint32_t(tl * (kWgCols * 2));
-                const uint4 v = epi::lds128(row + ((ch ^ (tl & 7)) << 4));
-                *reinterpret_cast<uint4*>(static_cast<T*>(ep.out) +
-                                          static_cast<int64_t>(n0 + r) * ep.out_ld + wcol0 +
-                                          ch * 8) = v;
-              }
+              store_g2_chunk(jb, ch_rows);
             }
           }
         }
