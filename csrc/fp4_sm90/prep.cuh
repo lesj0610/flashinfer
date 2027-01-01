@@ -353,11 +353,91 @@ using RouteTinyScan = cub::BlockScan<int, kRouteTinyThreads>;
 // has to cover it together with the dynamic part.
 constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 64;
 
+__device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
+  uint32_t w;
+  if (f16) {
+    __half2 const h = __floats2half2_rn(x, y);
+    memcpy(&w, &h, 4);
+  } else {
+    __nv_bfloat162 const b = __floats2bfloat162_rn(x, y);
+    memcpy(&w, &b, 4);
+  }
+  return w;
+}
+
+// code * SF of 16 FP4 values (value i in bits 4i..4i+3). The product is exact in FP32 and in
+// BF16/FP16, so the B value is the exact dequantized value.
+__device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
+                                          uint4& hi) {
+  if (f16) {
+    dequant16_f16_bytes(codes, sf, lo, hi);
+    return;
+  }
+  float const s = tk::e4m3_to_fp32_sw(sf);
+  uint32_t w[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float const x = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i))), s);
+    float const y = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i + 4))), s);
+    w[i] = pack2(false, x, y);
+  }
+  lo = make_uint4(w[0], w[1], w[2], w[3]);
+  hi = make_uint4(w[4], w[5], w[6], w[7]);
+}
+
+// Byte offset of scale j of row tok in the 8x4-swizzled layout of cols scale columns.
+__device__ __forceinline__ int64_t sf_offset_8x4(int tok, int j, int cols) {
+  return (int64_t(tok / 8) * ((cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
+}
+
+// Byte offset of the E4M3 scale of 16-value group j of token tok in the three NVFP4 layouts
+// (linear [T, cols], 128x4-swizzled, 8x4-swizzled).
+__device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j) {
+  if (a.x_fmt == XFmt::kNvfp4Linear) return int64_t(tok) * a.x_sf_cols + j;
+  if (a.x_fmt == XFmt::kNvfp4Swz8x4) return sf_offset_8x4(tok, j, a.x_sf_cols);
+  return tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
+}
+
+// Dequantize one flat NVFP4 activation row `tok` into `a.x_tiles[tok, 0..k)` (and zero `zero_out`
+// when requested). Independent of routing outputs, so it fuses into blockIdx.x >= 1 of
+// prep_route_tiny / prep_route_small when a.x_flat != 0.
+__device__ __forceinline__ void prep_fp4_flat_row(PrepArgs const& a, int tok, int lane,
+                                                  int stride) {
+  int const k = a.k;
+  int const k16 = k / 16;
+  uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
+  uint16_t* const orow = static_cast<uint16_t*>(a.x_tiles) + int64_t(tok) * k;
+  for (int j = lane; j < k16; j += stride) {
+    uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
+    int64_t const sf_off = nvfp4_sf_offset(a, tok, j);
+    uint4 lo, hi;
+    dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
+    uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
+    dst[0] = lo;
+    dst[1] = hi;
+    if (a.zero_out != nullptr) {
+      uint4* const z = reinterpret_cast<uint4*>(static_cast<uint16_t*>(a.zero_out) +
+                                                int64_t(tok) * a.zero_out_ld + j * 16);
+      uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+      z[0] = zero;
+      z[1] = zero;
+    }
+  }
+}
+
 // Compact 128-thread (4-warp) single-CTA routing for small batches (total <= kRouteTinyMax,
 // E <= 128): cuts shared-memory init by ~6x (3 KB vs 17.4 KB for E=128), runs a 4-warp CUB scan,
-// and scans each expert's 4 warp counts directly in one parallel thread per expert. Outputs are
-// bit-identical to prep_route_small and the 3-kernel path.
+// and scans each expert's 4 warp counts directly in one parallel thread per expert. When
+// a.x_flat != 0, CTAs blockIdx.x >= 1 run flat NVFP4 activation dequant in parallel on idle SMs,
+// eliminating a second kernel launch and overlapping dequant behind routing. Outputs are
+// bit-identical to prep_route_small + prep_tiles<kFp4Flat> and the 3-kernel path.
 __global__ void __launch_bounds__(kRouteTinyThreads) prep_route_tiny(PrepArgs a, int total) {
+  if (blockIdx.x > 0) {
+    ptx::pdl_wait();
+    prep_fp4_flat_row(a, int(blockIdx.x) - 1, threadIdx.x, kRouteTinyThreads);
+    ptx::pdl_launch_dependents();
+    return;
+  }
   __shared__ typename RouteTinyScan::TempStorage scan_tmp;
   extern __shared__ int smem[];
   int const E = a.num_local_experts, n = a.n;
@@ -466,6 +546,14 @@ __global__ void __launch_bounds__(kRouteTinyThreads) prep_route_tiny(PrepArgs a,
   ptx::pdl_launch_dependents();
 }
 __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
+  if (blockIdx.x > 0) {
+    ptx::pdl_wait();
+    // Split 1024 threads into 8 independent 128-thread sub-groups (8 tokens per CTA).
+    int const tok = (int(blockIdx.x) - 1) * 8 + (threadIdx.x >> 7);
+    if (tok < a.tokens) prep_fp4_flat_row(a, tok, threadIdx.x & 127, 128);
+    ptx::pdl_launch_dependents();
+    return;
+  }
   __shared__ typename RouteScan::TempStorage scan_tmp;
   extern __shared__ int smem[];
   using Scan = RouteScan;
@@ -612,38 +700,6 @@ __device__ __forceinline__ void raw16(uint64_t codes, uint4& lo, uint4& hi) {
   hi = make_uint4(w[4], w[5], w[6], w[7]);
 }
 
-__device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
-  uint32_t w;
-  if (f16) {
-    __half2 const h = __floats2half2_rn(x, y);
-    memcpy(&w, &h, 4);
-  } else {
-    __nv_bfloat162 const b = __floats2bfloat162_rn(x, y);
-    memcpy(&w, &b, 4);
-  }
-  return w;
-}
-
-// code * SF of 16 FP4 values (value i in bits 4i..4i+3). The product is exact in FP32 and in
-// BF16/FP16, so the B value is the exact dequantized value.
-__device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
-                                          uint4& hi) {
-  if (f16) {
-    dequant16_f16_bytes(codes, sf, lo, hi);
-    return;
-  }
-  float const s = tk::e4m3_to_fp32_sw(sf);
-  uint32_t w[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float const x = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i))), s);
-    float const y = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i + 4))), s);
-    w[i] = pack2(false, x, y);
-  }
-  lo = make_uint4(w[0], w[1], w[2], w[3]);
-  hi = make_uint4(w[4], w[5], w[6], w[7]);
-}
-
 // UE8M0 byte -> BF16 2^(e-127): e = 0 -> 2^-127 (subnormal), e = 255 -> NaN (dequant.cuh contract).
 __device__ __forceinline__ __nv_bfloat16 ue8m0_to_bf16(uint32_t e) {
   uint16_t const b = e == 255u ? 0x7FC0u : e == 0u ? 0x0040u : uint16_t(e << 7);
@@ -665,19 +721,6 @@ __device__ __forceinline__ void dequant16_mx(uint64_t codes, uint8_t sf, uint4& 
   }
   lo = make_uint4(w[0], w[1], w[2], w[3]);
   hi = make_uint4(w[4], w[5], w[6], w[7]);
-}
-
-// Byte offset of scale j of row tok in the 8x4-swizzled layout of cols scale columns.
-__device__ __forceinline__ int64_t sf_offset_8x4(int tok, int j, int cols) {
-  return (int64_t(tok / 8) * ((cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
-}
-
-// Byte offset of the E4M3 scale of 16-value group j of token tok in the three NVFP4 layouts
-// (linear [T, cols], 128x4-swizzled, 8x4-swizzled).
-__device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j) {
-  if (a.x_fmt == XFmt::kNvfp4Linear) return int64_t(tok) * a.x_sf_cols + j;
-  if (a.x_fmt == XFmt::kNvfp4Swz8x4) return sf_offset_8x4(tok, j, a.x_sf_cols);
-  return tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
 }
 
 template <class TIn>
@@ -744,28 +787,8 @@ template <TileMode kMode, class TIn, class Cfg4o6, bool kExact>
 __global__ void __launch_bounds__(kTileThreads) prep_tiles(PrepArgs a, TileParams tp) {
   ptx::pdl_wait();  // launched with PDL: reads the routing outputs and x
   if constexpr (kMode == TileMode::kFp4Flat) {
-    int const k = a.k;
-    int const k16 = k / 16;
-    uint16_t* const out_x = static_cast<uint16_t*>(a.x_tiles);
     for (int tok = blockIdx.x; tok < a.tokens; tok += gridDim.x) {
-      uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
-      uint16_t* const orow = out_x + int64_t(tok) * k;
-      for (int j = threadIdx.x; j < k16; j += kTileThreads) {
-        uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
-        int64_t const sf_off = nvfp4_sf_offset(a, tok, j);
-        uint4 lo, hi;
-        dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
-        uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
-        dst[0] = lo;
-        dst[1] = hi;
-        if (a.zero_out != nullptr) {
-          uint4* const z = reinterpret_cast<uint4*>(static_cast<uint16_t*>(a.zero_out) +
-                                                    int64_t(tok) * a.zero_out_ld + j * 16);
-          uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
-          z[0] = zero;
-          z[1] = zero;
-        }
-      }
+      prep_fp4_flat_row(a, tok, threadIdx.x, kTileThreads);
     }
     ptx::pdl_launch_dependents();
     return;
@@ -1127,6 +1150,7 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
       "tiles_only");
   if (a.quantize) dispatch_recipe(a.recipe, [](auto) {});  // recipe check before any launch
 
+  bool fused_x_flat = false;
   if (a.tiles_only) {
     // the schedule is given: no count / scan / scatter
   } else if (!dense) {
@@ -1137,15 +1161,20 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     size_t const route_smem = size_t(E) * (2 + kRouteWarps) * sizeof(int);
     size_t const route_tiny_smem = size_t(E) * (2 + kRouteTinyWarps) * sizeof(int);
     if (total <= kRouteTinyMax && !cross && E <= kRouteTinyThreads) {
-      cudaError_t const err = ptx::launch_kernel_pdl(prep_route_tiny, dim3(1),
-                                                     dim3(kRouteTinyThreads), route_tiny_smem,
-                                                     stream, true, a, total);
+      fused_x_flat = (a.x_flat != 0 && a.tokens > 0);
+      int const grid_tiny = fused_x_flat ? (1 + a.tokens) : 1;
+      cudaError_t const err =
+          ptx::launch_kernel_pdl(prep_route_tiny, dim3(grid_tiny), dim3(kRouteTinyThreads),
+                                 route_tiny_smem, stream, true, a, total);
       FLASHINFER_CHECK(err == cudaSuccess,
                        "fp4_sm90 prep: tiny route launch failed: ", cudaGetErrorString(err));
     } else if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
+      fused_x_flat = (a.x_flat != 0 && a.tokens > 0);
+      int const grid_small = fused_x_flat ? (1 + (a.tokens + 7) / 8) : 1;
       set_smem(prep_route_small, route_smem + kRouteStaticSmem);
-      cudaError_t const err = ptx::launch_kernel_pdl(prep_route_small, dim3(1), dim3(kScanThreads),
-                                                     route_smem, stream, true, a, total);
+      cudaError_t const err =
+          ptx::launch_kernel_pdl(prep_route_small, dim3(grid_small), dim3(kScanThreads), route_smem,
+                                 stream, true, a, total);
       FLASHINFER_CHECK(err == cudaSuccess,
                        "fp4_sm90 prep: route launch failed: ", cudaGetErrorString(err));
     } else {
@@ -1196,9 +1225,11 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
   } else if (fp4_in && a.raw) {
     launch_tiles<TileMode::kFp4Raw, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
   } else if (a.x_flat) {
-    int const flat_grid = int(std::min<int64_t>(a.tokens, kMaxTileCtas));
-    launch_tiles<TileMode::kFp4Flat, __nv_bfloat16, std::false_type, false>(a, tp, flat_grid,
-                                                                            stream);
+    if (!fused_x_flat) {
+      int const flat_grid = int(std::min<int64_t>(a.tokens, kMaxTileCtas));
+      launch_tiles<TileMode::kFp4Flat, __nv_bfloat16, std::false_type, false>(a, tp, flat_grid,
+                                                                              stream);
+    }
   } else if (fp4_in) {
     launch_tiles<TileMode::kFp4, __nv_bfloat16, std::false_type, false>(a, tp, grid, stream);
   } else if (!a.quantize) {
