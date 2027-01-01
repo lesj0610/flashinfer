@@ -279,7 +279,7 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = int64_t(num_sms) * Cfg::kMinBlocks;
   // When wait-free Stream-K is armed, inflate grid above tiles only when make_sk_plan will
-  // actually split a single wave (tiles * 2 <= max_grid && k_units >= 4) and within what
+  // actually split a single wave (tiles * 3 <= max_grid * 2 && k_units >= 4) and within what
   // fits(tiles) accepts (g + tiles - 1 <= max_sk_slots and tiles <= max_sk_locks).
   int64_t work = tiles;
   if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_slots > 0 &&
@@ -288,12 +288,12 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
     const int k_units = Cfg::kK256 ? ((k_tiles & 1) == 0 ? (k_tiles >> 1) : 1) : k_tiles;
     if (k_units >= 4) {
       if (tiles < max_grid) {
-        if (tiles * 2 <= max_grid && tiles <= args.sk.max_sk_locks &&
+        if (tiles * 3 <= max_grid * 2 && tiles <= args.sk.max_sk_locks &&
             args.sk.max_sk_slots >= tiles + 1) {
           const int64_t g_cap = int64_t(args.sk.max_sk_slots) - tiles + 1;
           const int64_t sk_work = tiles * int64_t(k_units);
           const int64_t capped = sk_work < g_cap ? sk_work : g_cap;
-          if (capped >= tiles * 2) work = capped;
+          if (capped * 2 >= tiles * 3) work = capped;
         }
       } else {
         work = tiles * int64_t(k_units);

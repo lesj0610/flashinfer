@@ -617,8 +617,8 @@ __device__ __forceinline__ uint32_t a_load_sf_chunk(uint32_t st, const AFragRows
     const uint32_t v = ptx::lds_u8(st + f.sf1 + uint32_t(g2));
     return u | (v << 8);
   } else {
-    const uint32_t off = (uint32_t(g2 & 1) << 1) +
-                         (sf_bulk ? (uint32_t(g2 >> 1) << 9) : (uint32_t(g2 >> 1) << 2));
+    const uint32_t off =
+        (uint32_t(g2 & 1) << 1) + (sf_bulk ? (uint32_t(g2 >> 1) << 9) : (uint32_t(g2 >> 1) << 2));
     const uint32_t u = ptx::lds_u16(st + f.sf0 + off);
     const uint32_t v = ptx::lds_u16(st + f.sf1 + off);
     return ptx::prmt(u, v, 0x5140u);
@@ -752,7 +752,7 @@ inline void encode_a_map(CUtensorMap* map, const void* base, uint32_t rank, cons
   const CUtensorMapSwizzle swz = wide_row ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
   const CUresult r = fp4_sm90_encode_tiled()(
       map, CU_TENSOR_MAP_DATA_TYPE_UINT8, rank, const_cast<void*>(base), dims, strides, box, elem,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, swz, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, swz, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TVM_FFI_CHECK(r == CUDA_SUCCESS, RuntimeError)
       << "cuTensorMapEncodeTiled failed for the SM90 FP4 " << what << " map, CUresult "

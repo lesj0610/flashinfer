@@ -552,18 +552,18 @@ struct Cfg {
   //    40/232 otherwise.
   static constexpr int kProducerRegs =
       kTwoCta ? 0
-              : (kCtaM == 512 ? 32
-                              : (kK256 ? 80 : ((kN <= 32 && kAccPerThread <= 32) ? 56 : 40)));
+              : (kCtaM == 512
+                     ? 32
+                     : ((kK256 && kN <= 32) ? 80 : ((kN <= 32 && kAccPerThread <= 32) ? 56 : 40)));
   static constexpr int kConsumerRegs =
-      kTwoCta ? 128
-              : (kCtaM == 512 ? 112
-                              : ((kN <= 32 && kAccPerThread <= 32) ? 200 : 232));
+      kTwoCta ? 128 : (kCtaM == 512 ? 112 : ((kN <= 32 && kAccPerThread <= 32) ? 200 : 232));
 
   static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
   static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0, "N must be a multiple of 8 in [8, 256]");
   static_assert(!kK256 || (!kTwoCta && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
-                           (kCtaM == 128 || kCtaM == 256) && kN <= 32),
-                "kK256 is kN1 FP16 small-N (CTA_M in {128, 256}, N <= 32)");
+                           ((kCtaM == 128 && kN <= 32) || (kCtaM == 256 && kN <= 64) ||
+                            (kCtaM == 512 && kN <= 16))),
+                "kK256 is kN1 FP16 (128x<=32, 256x<=64, or 512x<=16)");
   static_assert(!kTwoCta || (kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
                              kCtaM == 256 && kN <= 24),
                 "kTwoCta is kN1 FP16 with CTA_M == 256 and N <= 24");
@@ -579,8 +579,7 @@ struct Cfg {
                 "again)");
   static_assert(kTwoCta ? (kThreads == 256 && kConsumerRegs * kThreads * kMinBlocks <= 65536)
                 : kCtaM == 512
-                    ? (kProducerRegs * 128 + kConsumerRegs * 512 <= 96 * 640 &&
-                       kConsumerRegs >= 96)
+                    ? (kProducerRegs * 128 + kConsumerRegs * 512 <= 96 * 640 && kConsumerRegs >= 96)
                     : (kProducerRegs * 128 + kConsumerRegs * 256 <= 168 * 384 &&
                        kConsumerRegs >= 168),
                 "register file (setmaxnreg.inc must be covered by what setmaxnreg.dec releases)");

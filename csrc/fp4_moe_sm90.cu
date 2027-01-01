@@ -173,9 +173,9 @@ struct VariantOf {
 
 // Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, kM64PerWarpGroup * N / 2 <= 128.
 // Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32/40/48/64}),
-// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32}), and 2 CTAs/SM (mode 2:
-// {256, 8/16/24}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx,
-// non-cross. {128, 24} is unused.
+// K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32/40/48/64}, {512, 8/16}), and 2 CTAs/SM
+// (mode 2: {256, 8/16/24}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross.
+// {128, 24} is unused.
 struct Shape {
   int cta_m, n;
   uint8_t mode;  // 0 = K=128, 1 = K=256, 2 = K=128 with 2 CTAs/SM (Cfg::kTwoCta)
@@ -186,7 +186,8 @@ constexpr Shape kShapes[] = {
     {256, 48, 0},  {256, 64, 0},  {256, 72, 0}, {256, 80, 0}, {256, 88, 0}, {256, 96, 0},
     {256, 112, 0}, {256, 128, 0}, {512, 8, 0},  {512, 16, 0}, {512, 24, 0}, {512, 32, 0},
     {512, 40, 0},  {512, 48, 0},  {512, 64, 0}, {128, 8, 1},  {128, 16, 1}, {256, 8, 1},
-    {256, 16, 1},  {256, 24, 1},  {256, 32, 1}, {256, 8, 2},  {256, 16, 2}, {256, 24, 2}};
+    {256, 16, 1},  {256, 24, 1},  {256, 32, 1}, {256, 40, 1}, {256, 48, 1}, {256, 64, 1},
+    {512, 8, 1},   {512, 16, 1},  {256, 8, 2},  {256, 16, 2}, {256, 24, 2}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -1141,11 +1142,11 @@ void fp4_moe_sm90_run(
       << "cudaDeviceGetAttribute(SM count)";
   int l2_bytes_attr = 0;
   cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, x.device().device_id);
-  // Reserve half of L2 for streaming weights and epilogue traffic when choosing flat activation
-  // gather; larger batches fall back to tiled TMA bulk. Cap at 0xFFFFFFF0ULL so b_gather_moe's
-  // 32-bit row byte offset never overflows.
-  const size_t l2_flat_raw =
-      l2_bytes_attr > 0 ? (size_t(l2_bytes_attr) / 2) : (size_t(24) * 1024 * 1024);
+  // Use flat L2-warm [tokens, hidden] FP16 activation gather whenever the flat footprint fits
+  // inside the device L2 cache (e.g. M=8192, H=2048 -> 32 MiB <= 50 MiB L2 vs 256 MiB tiled
+  // expansion at top_k=8). Cap at 0xFFFFFFF0ULL so b_gather_moe's 32-bit row byte offset never
+  // overflows.
+  const size_t l2_flat_raw = l2_bytes_attr > 0 ? size_t(l2_bytes_attr) : (size_t(48) * 1024 * 1024);
   const size_t l2_flat_budget = l2_flat_raw < 0xFFFFFFF0ULL ? l2_flat_raw : 0xFFFFFFF0ULL;
   TVM_FFI_ICHECK(!localized || (loc_stream[0] != loc_stream[1] && loc_stream[0] != stream &&
                                 loc_stream[1] != stream))

@@ -339,7 +339,7 @@ __global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int tot
 // is its expert's first row plus the number of earlier entries of that expert, whatever the round
 // size), so a small call pays one launch for the routing instead of three.
 constexpr int kRouteWarps = kScanThreads / 32;
-constexpr int kRouteSmallMax = 2048;
+constexpr int kRouteSmallMax = 4096;
 // An expert's rows (low 16 bits) and tiles (high 16 bits) are scanned together: the rows sum to at
 // most kRouteSmallMax, so they never carry into the tiles.
 static_assert(kRouteSmallMax < (1 << 16), "the packed row and tile counts have 16 bits each");

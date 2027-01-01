@@ -835,7 +835,7 @@ struct Epilogue {
               }
             }
           };
-          constexpr bool kSplitG2Fast = !(kCtaM == 512 && kN >= 40);
+          constexpr bool kSplitG2Fast = !(kCtaM == 512 && kN >= 48);
           if (kSplitG2Fast && !pt && bias == nullptr && !fin_red) {
             // Common NVFP4 MoE GEMM2 fast path: hoist !pt, !bias, and !fin_red outside the
             // unrolled chunk loop to eliminate per-element predicated loads, branches, and REDG.

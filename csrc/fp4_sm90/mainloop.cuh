@@ -217,10 +217,9 @@ __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const Str
   };
   int sk_tiles = 0;
   if (total < g) {
-    // Single-wave regime: only split when SM occupancy is <= 50% (2x+ parallelism headroom).
-    // Near-full single waves (e.g. 96..128 tiles on 132 SMs) lose more to FP32 partial HBM
-    // write+read than they gain from filling the few idle SMs.
-    if (total * 2 > g) return p;
+    // Single-wave regime: split whenever SM occupancy is <= 67% (matches the multi-wave
+    // rem * 3 >= g * 2 DP threshold, filling idle SMs e.g. M=1 256x8 G2 with 64 tiles on 114 SMs).
+    if (total * 3 > g * 2) return p;
     sk_tiles = total;
   } else if (rem * 3 >= g * 2) {
     // High-occupancy tail (>= 67% of a full wave): plain DP avoids FP32 partial-reduction HBM
@@ -862,11 +861,12 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
 
   // Skip fence.proxy.async only at compile time: a runtime branch inside the K loop while the
   // previous stage's final wgmma is in flight triggers ptxas C7518. Whenever B arrives via TMA
-  // bulk (tiled == 1, async proxy — always true for GEMM2 and for tiled GEMM1), wgmma reads B
-  // in the same async proxy, so no generic->async fence is needed. Dispatch outside the K loop
-  // (keeping a single shared Epilogue::apply) to eliminate MEMBAR/FENCE in tiled GEMM1 too.
+  // bulk (tiled == 1, async proxy — always true for GEMM2 and for tiled GEMM1) or via on-the-fly
+  // FP4 gather (tiled == 2, where the producer already executes fence.proxy.async.shared::cta
+  // before mbar_arrive), wgmma reads B without a redundant consumer-side generic->async fence.
   constexpr bool kAlwaysSkipProxyFence = epi_gemm2(Cfg::kEpi) && !Cfg::kRaw && !Cfg::kQ8;
-  const bool b_is_tma = kAlwaysSkipProxyFence || (!Cfg::kRaw && !Cfg::kQ8 && g.b.tiled == 1);
+  const bool b_is_tma =
+      kAlwaysSkipProxyFence || (!Cfg::kRaw && !Cfg::kQ8 && (g.b.tiled == 1 || g.b.tiled == 2));
   float acc[Cfg::kAccPerThread];
   uint32_t areg[2][kM64][4];
   int it = 0;
@@ -902,16 +902,19 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
           const uint32_t prev_empty =
               bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
 
-          uint32_t sf[2][kM64][4];
+          uint32_t sf[kM64][4];
 #pragma unroll
           for (int mi = 0; mi < kM64; ++mi) {
-            a_load_sf<Cfg>(st, fr[mi], sf[0][mi], sf_bulk, 0);
-            a_load_sf<Cfg>(st, fr[mi], sf[1][mi], sf_bulk, 1);
+            a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk, 0);
           }
 
-          uint4 ch[2][kM64][2];
+          constexpr bool kK256Recomp = (Cfg::kCtaM == 512);
+          constexpr int kK256ChBuf = kK256Recomp ? 1 : 2;
+          uint4 ch[kK256ChBuf][kM64][2];
 #pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) a_load_chunk(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+          for (int mi = 0; mi < kM64; ++mi) {
+            a_load_chunk<kK256Recomp, true>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+          }
           uint32_t b_lo0 = ptx::b_desc_lo<kN>(b_st, 0);
           uint32_t b_lo1 = ptx::b_desc_lo<kN>(b_st, 1);
 
@@ -919,22 +922,31 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
             constexpr int s = decltype(step)::value;
             constexpr int sl = s & 7;
             if constexpr (s == 8) {
+#pragma unroll
+              for (int mi = 0; mi < kM64; ++mi) {
+                a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk, 1);
+              }
               const uint32_t b_hi = b_st + uint32_t(P::kBHalfBytes);
               b_lo0 = ptx::b_desc_lo<kN>(b_hi, 0);
               b_lo1 = ptx::b_desc_lo<kN>(b_hi, 1);
             }
-            if constexpr ((s & 1) == 0 && s < 14) {
+            if constexpr (kK256ChBuf == 2 && (s & 1) == 0 && s < 14) {
 #pragma unroll
               for (int mi = 0; mi < kM64; ++mi) {
-                a_load_chunk(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
-                             ch[((s >> 1) + 1) & 1][mi][1]);
+                a_load_chunk<false, true>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
+                                          ch[((s >> 1) + 1) & 1][mi][1]);
+              }
+            } else if constexpr (kK256ChBuf == 1 && (s & 1) == 0 && s > 0) {
+#pragma unroll
+              for (int mi = 0; mi < kM64; ++mi) {
+                a_load_chunk<true, true>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
               }
             }
-            constexpr int cbuf = (s >> 1) & 1;
+            constexpr int cbuf = kK256ChBuf == 1 ? 0 : ((s >> 1) & 1);
 #pragma unroll
             for (int mi = 0; mi < kM64; ++mi) {
               const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
-              dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[s >> 3][mi], sl)), areg[s & 1][mi]);
+              dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], sl)), areg[s & 1][mi]);
             }
             const uint64_t desc =
                 ptx::make_b_desc_from_lo((sl < 4 ? b_lo0 : b_lo1) + uint32_t((sl & 3) * 2));
