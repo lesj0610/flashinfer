@@ -93,13 +93,17 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
     static_assert(Cfg::kThreads == 384 || Cfg::kThreads == 640,
                   "one producer and two or four consumer warp groups");
     if (tid == 0) {
-      // full: TMA-only path needs only thread 0 (expect_tx); otherwise thread 0 + 128 cp.async
+      // full: TMA-only needs only thread 0 (expect_tx); decoupled TMA+FP4 gather (N == 8) uses
+      // thread 0 (expect_tx) + 64 gather threads (Warps 1..2); otherwise thread 0 + 128 cp.async
       // noinc (+ 128 byte-loaded scale / fp4 gather stores).
       const bool tma_only = producer_is_tma_only<Cfg>(args);
+      const bool tma_fp4 = !tma_only && producer_is_tma_fp4<Cfg>(args);
       const bool need_sts_arrive =
-          !tma_only && ((a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
-                        (kFp4Gather<Cfg> && args.b.tiled == 2));
-      const uint32_t full_count = tma_only ? 1u : (129u + (need_sts_arrive ? 128u : 0u));
+          !tma_only && !tma_fp4 &&
+          ((a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
+           (kFp4Gather<Cfg> && args.b.tiled == 2));
+      const uint32_t full_count =
+          tma_only ? 1u : (tma_fp4 ? 65u : (129u + (need_sts_arrive ? 128u : 0u)));
 #pragma unroll 1
       for (int s = 0; s < Cfg::kStages; ++s) {
         ptx::mbar_init(bars.full + 8u * s, full_count);
