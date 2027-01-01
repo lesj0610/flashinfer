@@ -2107,6 +2107,10 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
       for (int p = 0; p < n_pref; ++p) {
         issue_stage(it + p, cur_ti, cur_sf, cur_mt0, cur_mt1, cur_ft0, cur_task.kt_start + p);
       }
+    } else if (tid == 0) {
+      // Last tile's K-loop is done and no more stages will be issued; trigger PDL before the
+      // final epilogue so dependent kernels overlap prologue setup (matching WS producers).
+      ptx::pdl_launch_dependents();
     }
     if (sk_reduce_consumers<Cfg>(g, plan, epi_task, total, k_tiles, epi_ti.n_valid, acc, smem, wg,
                                  warp, lane)) {
@@ -2116,7 +2120,6 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
     if (!has_next) break;
   }
   if (need_cp) ptx::cp_async_wait_all();
-  ptx::pdl_launch_dependents();
 }
 
 template <class Cfg>
