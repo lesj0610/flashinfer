@@ -163,8 +163,13 @@ __global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
   const int hv = (a.hidden + V - 1) / V;
   const int64_t total = static_cast<int64_t>(a.tokens) * hv;
   const bool one_tok_per_cta = (hv >= kBlock) && ((hv % kBlock) == 0);
-  const bool use_smem_meta = one_tok_per_cta && (a.top_k <= kSmemMaxSlots);
+  // Warp-shuffle metadata broadcast avoids 2 __syncthreads() per token and uses 0 shared memory;
+  // keep shared-memory broadcast for the register-tight S == 8, kBlock == 256 instance.
+  constexpr bool kUseWarpMeta = (kBlock == kSmallThreads) || (S < kSlots);
+  const bool use_warp_meta = kUseWarpMeta && one_tok_per_cta && (a.top_k <= 32);
+  const bool use_smem_meta = !kUseWarpMeta && one_tok_per_cta && (a.top_k <= kSmemMaxSlots);
   const int ctas_per_tok = one_tok_per_cta ? (hv / kBlock) : 1;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
   __shared__ int s_row[kSmemMaxSlots];
   __shared__ float s_wk[kSmemMaxSlots];
   using Seg = std::conditional_t<V == 8, Seg8<YT>, YT>;
@@ -179,13 +184,15 @@ __global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
       t = static_cast<int>(blk / ctas_per_tok);
       const int chunk = static_cast<int>(blk - static_cast<int64_t>(t) * ctas_per_tok);
       c0 = (chunk * kBlock + static_cast<int>(threadIdx.x)) * V;
-      if (use_smem_meta) {
-        if (static_cast<int>(threadIdx.x) < a.top_k) {
-          const int64_t sidx = static_cast<int64_t>(t) * a.top_k + threadIdx.x;
-          s_row[threadIdx.x] = __ldg(a.src_permuted + sidx);
-          s_wk[threadIdx.x] = w != nullptr ? ldg1(w + sidx) : 1.f;
+      if constexpr (!kUseWarpMeta) {
+        if (use_smem_meta) {
+          if (static_cast<int>(threadIdx.x) < a.top_k) {
+            const int64_t sidx = static_cast<int64_t>(t) * a.top_k + threadIdx.x;
+            s_row[threadIdx.x] = __ldg(a.src_permuted + sidx);
+            s_wk[threadIdx.x] = w != nullptr ? ldg1(w + sidx) : 1.f;
+          }
+          __syncthreads();
         }
-        __syncthreads();
       }
     } else if (active) {
       t = static_cast<int>(i / hv);
@@ -193,17 +200,40 @@ __global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
     }
     if (active) {
       const int64_t slot0 = static_cast<int64_t>(t) * a.top_k;
+      int w_row = -1;
+      float w_wk = 1.f;
+      if constexpr (kUseWarpMeta) {
+        if (use_warp_meta && lane < a.top_k) {
+          w_row = __ldg(a.src_permuted + slot0 + lane);
+          w_wk = w != nullptr ? ldg1(w + slot0 + lane) : 1.f;
+        }
+      }
+      auto get_meta = [&](int slot, int& r_out, float& w_out) {
+        if constexpr (kUseWarpMeta) {
+          if (use_warp_meta) {
+            r_out = __shfl_sync(0xFFFFFFFFu, w_row, slot);
+            w_out = __shfl_sync(0xFFFFFFFFu, w_wk, slot);
+            return;
+          }
+        } else if (use_smem_meta) {
+          r_out = s_row[slot];
+          w_out = s_wk[slot];
+          return;
+        }
+        r_out = __ldg(a.src_permuted + slot0 + slot);
+        w_out = w != nullptr ? ldg1(w + slot0 + slot) : 1.f;
+      };
       float acc[V];
 #pragma unroll
       for (int v = 0; v < V; ++v) acc[v] = 0.f;
       bool routed = false;
       if constexpr (S == 1) {
         for (int k = 0; k < a.top_k; ++k) {
-          const int row = use_smem_meta ? s_row[k] : __ldg(a.src_permuted + slot0 + k);
+          int row;
+          float wk;
+          get_meta(k, row, wk);
           if (row < 0) continue;
           routed = true;
-          const float wk =
-              use_smem_meta ? s_wk[k] : (w != nullptr ? ldg1(w + slot0 + k) : 1.f);
           const YT* src = y + static_cast<int64_t>(row) * a.y_ld + c0;
           float f[V];
           if constexpr (V == 8) {
@@ -218,8 +248,7 @@ __global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
             continue;
           }
 #pragma unroll
-          for (int v = 0; v < V; ++v)
-            acc[v] = k == 0 ? mul_rn(f[v], wk) : fma_rn(f[v], wk, acc[v]);
+          for (int v = 0; v < V; ++v) acc[v] = k == 0 ? mul_rn(f[v], wk) : fma_rn(f[v], wk, acc[v]);
 #else
 #pragma unroll
           for (int v = 0; v < V; ++v) acc[v] = fmaf(wk, f[v], acc[v]);
@@ -231,12 +260,12 @@ __global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
           float wk[S];
 #pragma unroll
           for (int j = 0; j < S; ++j) {
-            const bool in = k0 + j < a.top_k;
-            row[j] = in ? (use_smem_meta ? s_row[k0 + j] : __ldg(a.src_permuted + slot0 + k0 + j))
-                        : -1;
-            wk[j] = in ? (use_smem_meta ? s_wk[k0 + j]
-                                        : (w != nullptr ? ldg1(w + slot0 + k0 + j) : 1.f))
-                       : 1.f;
+            if (k0 + j < a.top_k) {
+              get_meta(k0 + j, row[j], wk[j]);
+            } else {
+              row[j] = -1;
+              wk[j] = 1.f;
+            }
           }
           Seg seg[S];
 #pragma unroll
@@ -287,7 +316,9 @@ __global__ void __launch_bounds__(kBlock) finalize_kernel(FinalizeArgs a) {
         }
       }
     }
-    if (use_smem_meta) __syncthreads();
+    if constexpr (!kUseWarpMeta) {
+      if (use_smem_meta) __syncthreads();
+    }
   }
   if (threadIdx.x == 0) ptx::pdl_launch_dependents();
 }
@@ -325,15 +356,17 @@ void launch_v(const FinalizeArgs& a, bool vec, cudaStream_t stream) {
     // 64-thread CTAs (4x more blocks) to saturate memory latency across all SMs.
     const int wave256 = one_wave_blocks<YT, WT, OT, 8, kThreads>();
     if (hv >= kSmallThreads && (hv % kSmallThreads) == 0 && grid256 < wave256) {
-      const int grid64 = static_cast<int>(
-          std::min<int64_t>((total + kSmallThreads - 1) / kSmallThreads, 1 << 20));
+      const int grid64 =
+          static_cast<int>(std::min<int64_t>((total + kSmallThreads - 1) / kSmallThreads, 1 << 20));
       ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, kSlots, kSmallThreads>, dim3(grid64),
                              dim3(kSmallThreads), 0, stream, true, a);
-    } else if (a.top_k <= kSlots || grid256 <= wave256) {
-      // Issuing all <= kSlots routed loads together maximizes memory-level parallelism on HBM.
+    } else if (grid256 <= wave256) {
+      // Single-wave regime: issue up to kSlots loads together to hide latency.
       ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, kSlots, kThreads>, dim3(grid256),
                              dim3(kThreads), 0, stream, true, a);
     } else if (a.top_k >= 4) {
+      // Multi-wave regime: S = 4 (~58 regs, 50% occupancy = 4 CTAs/SM) sustains higher HBM
+      // bandwidth than S = 8 (86 regs, 25% occupancy = 2 CTAs/SM).
       ptx::launch_kernel_pdl(finalize_kernel<YT, WT, OT, 8, 4, kThreads>, dim3(grid256),
                              dim3(kThreads), 0, stream, true, a);
     } else {

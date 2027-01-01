@@ -565,8 +565,8 @@ struct Cfg {
                             (kCtaM == 512 && kN <= 16))),
                 "kK256 is kN1 FP16 (128x<=32, 256x<=64, or 512x<=16)");
   static_assert(!kTwoCta || (kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
-                             kCtaM == 256 && kN <= 24),
-                "kTwoCta is kN1 FP16 with CTA_M == 256 and N <= 24");
+                             (kCtaM == 128 || kCtaM == 256) && kN <= 24),
+                "kTwoCta is kN1 FP16 with CTA_M in {128, 256} and N <= 24");
   static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,
                 "kRaw, kQ8 and kCrossN require power-of-two N");
   static_assert(!afmt_fp8(AF_) || (kQ8 && kAPath == APath::kN1),

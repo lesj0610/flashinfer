@@ -174,8 +174,8 @@ struct VariantOf {
 // Tactic shapes: CTA_M in {128, 256, 512} x N in {8, ..., 256}, kM64PerWarpGroup * N / 2 <= 128.
 // Non-power-of-two N ({256, 24/40/48/72/80/88/96/112}), CTA_M == 512 ({512, 8/16/24/32/40/48/64}),
 // K_TILE == 256 (mode 1: {128, 8/16}, {256, 8/16/24/32/40/48/64}, {512, 8/16}), and 2 CTAs/SM
-// (mode 2: {256, 8/16/24}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx, non-cross.
-// {128, 24} is unused.
+// (mode 2: {128, 8/16}, {256, 8/16/24}) are instantiated for kN1 FP16 non-raw, non-Q8, non-Mx,
+// non-cross. {128, 24} is unused.
 struct Shape {
   int cta_m, n;
   uint8_t mode;  // 0 = K=128, 1 = K=256, 2 = K=128 with 2 CTAs/SM (Cfg::kTwoCta)
@@ -187,7 +187,8 @@ constexpr Shape kShapes[] = {
     {256, 112, 0}, {256, 128, 0}, {512, 8, 0},  {512, 16, 0}, {512, 24, 0}, {512, 32, 0},
     {512, 40, 0},  {512, 48, 0},  {512, 64, 0}, {128, 8, 1},  {128, 16, 1}, {256, 8, 1},
     {256, 16, 1},  {256, 24, 1},  {256, 32, 1}, {256, 40, 1}, {256, 48, 1}, {256, 64, 1},
-    {512, 8, 1},   {512, 16, 1},  {256, 8, 2},  {256, 16, 2}, {256, 24, 2}};
+    {512, 8, 1},   {512, 16, 1},  {128, 8, 2},  {128, 16, 2}, {256, 8, 2},  {256, 16, 2},
+    {256, 24, 2}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
@@ -196,7 +197,9 @@ constexpr bool raw_shape(int cta_m, int n) { return n >= 16 && (cta_m / 128) * n
 
 // Stage counts of the 2-CTA/SM shapes: within Cfg::kSmemBudget and distinct from the stage counts
 // of the other modes of the same (cta_m, n), which the tactic tells apart by them.
-constexpr int two_cta_stages(int n) { return n <= 16 ? 4 : 3; }
+constexpr int two_cta_stages(int cta_m, int n) {
+  return cta_m == 128 ? (n <= 8 ? 8 : 6) : (n <= 16 ? 4 : 3);
+}
 
 // Largest stage count whose shared memory fits; 0 when fewer than two stages fit (shape dropped).
 template <int CM, int N, int V, APath AP, uint8_t Mode = 0, int S = kMaxStages>
@@ -210,7 +213,7 @@ constexpr int max_stages() {
                   (V == kG1TensorSwz && (kModuleRecipe != 0 || epi::kExact))) {
       return 0;
     } else {
-      constexpr int kS = two_cta_stages(N);
+      constexpr int kS = two_cta_stages(CM, N);
       using C = Cfg<CM, N, kS, VariantOf<V>::kA, kModuleF16, VariantOf<V>::kEpi, AP, false, false,
                     false, false, true>;
       return fp4_sm90_gemm_smem_bytes<C>() <= size_t(C::kSmemBudget) ? kS : 0;

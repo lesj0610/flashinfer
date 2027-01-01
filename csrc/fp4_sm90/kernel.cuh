@@ -71,15 +71,19 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
                                   (Cfg::kAFmt == AFmt::kNvfp4Swz128x4);
       const bool a_is_tma = a_code_load_is_tma(a_code_load(args.a, Cfg::kAFmt, kGated));
       const bool sf_bulk =
-          kCanSfBulk && a_is_tma && a_sf_bulk_ok(args.a, Cfg::kAFmt, kGated, Cfg::kCtaM);
+          kCanSfBulk && a_is_tma && a_sf_bulk_ok(args.a, Cfg::kAFmt, kGated, Cfg::kCtaM, Cfg::kN);
       const bool b_bulk = (args.b.tiled == 1);
       const bool b_fp4 = kFp4Gather<Cfg> && (args.b.tiled == 2);
-      const bool need_cp = !a_is_tma || !sf_bulk || !b_bulk;
-      const bool need_sts = (!sf_bulk && a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || b_fp4;
-      const uint32_t full_count = 1u + (need_cp ? 256u : 0u) + (need_sts ? 256u : 0u);
+      const bool fast_fp4 = (Cfg::kN == 8) && b_fp4 && a_is_tma && sf_bulk;
+      const bool need_cp = !fast_fp4 && (!a_is_tma || !sf_bulk || !b_bulk);
+      const bool need_sts =
+          !fast_fp4 && ((!sf_bulk && a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || b_fp4);
+      const uint32_t full_count =
+          1u + (fast_fp4 ? 128u : ((need_cp ? 256u : 0u) + (need_sts ? 256u : 0u)));
 #pragma unroll 1
       for (int s = 0; s < Cfg::kStages; ++s) {
         ptx::mbar_init(bars.full + 8u * s, full_count);
+        ptx::mbar_init(bars.empty + 8u * s, uint32_t(Cfg::kConsumerWarpGroups * 4));
       }
       ptx::fence_mbar_init();
     }

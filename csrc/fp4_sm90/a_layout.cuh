@@ -244,8 +244,10 @@ FP4_SM90_HD bool a_code_load_is_tma(ACodeLoad m) {
 
 // AFmt::kNvfp4Swz128x4 scale bulk-copy eligibility: each 128-row x 8-scale (K=128) tile is a
 // single contiguous, 16-byte-aligned 1024 B slice in 128x4-swizzled order when physical rows are
-// bijective with tile rows (non-gated or Pair::kGroupInterleave with pair_g dividing 64).
-FP4_SM90_HD bool a_sf_bulk_ok(const ASrc& a, AFmt f, bool gated, int cta_m) {
+// bijective with tile rows (non-gated or Pair::kGroupInterleave with pair_g dividing 64), or for
+// Pair::kUpGateHalves when half_rows is a multiple of 128 (with cta_m == 128, cta_n <= 32 loading
+// both 128-row up/gate SF blocks and indexing the active 64-row half via a_sf_sub).
+FP4_SM90_HD bool a_sf_bulk_ok(const ASrc& a, AFmt f, bool gated, int cta_m, int cta_n = 0) {
   if (f != AFmt::kNvfp4Swz128x4) return false;
   if (a.rows_phys < a.rows || (a.rows % cta_m) != 0 || (a.rows_phys % 128) != 0) return false;
   if ((a.k % 128) != 0 || a.k_phys != a.k) return false;
@@ -254,10 +256,52 @@ FP4_SM90_HD bool a_sf_bulk_ok(const ASrc& a, AFmt f, bool gated, int cta_m) {
   }
   if (!gated) return true;
   if (a.pair == Pair::kUpGateHalves) {
-    return ((a.half_rows % 128) == 0) && (((cta_m / 2) % 128) == 0);
+    return ((a.half_rows % 128) == 0) &&
+           (((cta_m / 2) % 128) == 0 || (cta_m == 128 && cta_n > 0 && cta_n <= 32));
   }
   return (a.pair == Pair::kGroupInterleave) && (a.pair_g > 0) && (a.pair_g <= 64) &&
          ((64 % a.pair_g) == 0);
+}
+
+// Stage A layout (forward-declared helpers below depend on ASmem<Cfg>::kSfHalfPair128).
+template <class Cfg>
+struct ASmem {
+  static constexpr int kRowBytes = Cfg::kWideRow ? 128 : 64;
+  static constexpr int kSfRowBytes = Cfg::kK256 ? 16 : 8;
+  static constexpr int kCodeBytes = Cfg::kCtaM * kRowBytes;
+  static constexpr int kSfOff = kCodeBytes;
+  // Gated CTA_M == 128 (N <= 32) Pair::kUpGateHalves bulk-copies one 128-row SF block per half
+  // (up + gate = 2 blocks) so 128x{8,16} K256 / 2-CTA G1 stay on the TMA+bulk fast path without
+  // shrinking 128x256 S=3 stages.
+  static constexpr bool kSfHalfPair128 = (Cfg::kCtaM == 128) && (Cfg::kN <= 32) &&
+                                         epi_gated(Cfg::kEpi) &&
+                                         (Cfg::kAFmt == AFmt::kNvfp4Swz128x4) &&
+                                         (Cfg::kAPath == APath::kN1) && !Cfg::kQ8 && !Cfg::kRaw;
+  static constexpr int kSfBytes =
+      kSfHalfPair128 ? (2 * (Cfg::kK256 ? 2048 : 1024)) : (Cfg::kCtaM * kSfRowBytes);
+  static constexpr int kNativeBytes = kCodeBytes + kSfBytes;
+  static constexpr int kBlockBytes = 4608;  // (n2) 64 rows x K 128
+  static constexpr int kPrepackOff = kNativeBytes;
+  static constexpr int kPrepackBytes = Cfg::kCtaM / 64 * kBlockBytes;
+  static constexpr int kBytes = kNativeBytes + (Cfg::kAPath == APath::kN2 ? kPrepackBytes : 0);
+  static_assert(kNativeBytes % 1024 == 0 && kBytes % 1024 == 0, "stage A keeps 1024-byte steps");
+};
+
+template <class Cfg>
+FP4_SM90_HD uint32_t a_sf_bulk_tx(const ASrc& a, bool has_hi = true) {
+  const uint32_t blk_bytes = Cfg::kK256 ? (has_hi ? 2048u : 1024u) : 1024u;
+  if constexpr (ASmem<Cfg>::kSfHalfPair128) {
+    return (a.pair == Pair::kUpGateHalves ? 2u : 1u) * blk_bytes;
+  }
+  return uint32_t(Cfg::kCtaM / 128) * blk_bytes;
+}
+
+template <class Cfg>
+FP4_SM90_HD uint32_t a_sf_sub(const ASrc& a, bool sf_bulk, int m0) {
+  if constexpr (ASmem<Cfg>::kSfHalfPair128) {
+    return (sf_bulk && a.pair == Pair::kUpGateHalves) ? uint32_t((m0 & 128) >> 4) : 0u;
+  }
+  return 0u;
 }
 
 template <class Cfg>
@@ -268,6 +312,15 @@ __device__ __forceinline__ void a_issue_sf_bulk(const ASrc& a, uint32_t dst_sf, 
   const uint32_t blk_bytes = Cfg::kK256 ? (has_hi ? 2048u : 1024u) : 1024u;
   const uint8_t* base =
       a.sf + int64_t(e) * a.sf_expert_stride + int64_t(kt * (Cfg::kK256 ? 4 : 2)) * 512;
+  if constexpr (ASmem<Cfg>::kSfHalfPair128) {
+    if (a.pair == Pair::kUpGateHalves) {
+      const int up_blk = (m0 >> 1) >> 7;
+      const int gate_blk = (a.half_rows + (m0 >> 1)) >> 7;
+      ptx::bulk_g2s(dst_sf, base + int64_t(up_blk) * row_blk_stride, blk_bytes, bar);
+      ptx::bulk_g2s(dst_sf + kDstStep, base + int64_t(gate_blk) * row_blk_stride, blk_bytes, bar);
+      return;
+    }
+  }
   constexpr int kBlks = Cfg::kCtaM / 128;
 #pragma unroll
   for (int mb = 0; mb < kBlks; ++mb) {
@@ -300,23 +353,7 @@ FP4_SM90_HD uint32_t a_code_row_xor(int rho) {
   return kWideRow ? uint32_t(rho & 7) : uint32_t((rho >> 1) & 3);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Stage A layout
-// ---------------------------------------------------------------------------------------------
-template <class Cfg>
-struct ASmem {
-  static constexpr int kRowBytes = Cfg::kWideRow ? 128 : 64;
-  static constexpr int kSfRowBytes = Cfg::kK256 ? 16 : 8;
-  static constexpr int kCodeBytes = Cfg::kCtaM * kRowBytes;
-  static constexpr int kSfOff = kCodeBytes;
-  static constexpr int kSfBytes = Cfg::kCtaM * kSfRowBytes;
-  static constexpr int kNativeBytes = kCodeBytes + kSfBytes;
-  static constexpr int kBlockBytes = 4608;  // (n2) 64 rows x K 128
-  static constexpr int kPrepackOff = kNativeBytes;
-  static constexpr int kPrepackBytes = Cfg::kCtaM / 64 * kBlockBytes;
-  static constexpr int kBytes = kNativeBytes + (Cfg::kAPath == APath::kN2 ? kPrepackBytes : 0);
-  static_assert(kNativeBytes % 1024 == 0 && kBytes % 1024 == 0, "stage A keeps 1024-byte steps");
-};
+// (ASmem<Cfg> is defined above a_sf_bulk_tx / a_issue_sf_bulk.)
 
 // Byte offset of 16-byte chunk j (0..3 for 64-byte rows, 0..7 for 128-byte rows) of tile row rho
 // (1024-aligned).
@@ -556,10 +593,27 @@ __device__ __forceinline__ AFragRows a_frag_init(Pair pair, int pair_g, int blk,
     f.x1 = a_code_row_xor<Cfg::kWideRow>(rho1);
     if (sf_bulk) {
       constexpr int kBlkBytes = Cfg::kK256 ? 2048 : 1024;
-      f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + (rho0 / 128) * kBlkBytes + (rho0 % 32) * 16 +
-                       ((rho0 % 128) / 32) * 4);
-      f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + (rho1 / 128) * kBlkBytes + (rho1 % 32) * 16 +
-                       ((rho1 % 128) / 32) * 4);
+      if constexpr (ASmem<Cfg>::kSfHalfPair128) {
+        if (pair == Pair::kUpGateHalves) {
+          // rho0 = 64 + i (gate, block 1), rho1 = i (up, block 0), i in [0..63]; m0's active
+          // 64-row half within the 128-row SF block adds a_sf_sub (0 or 8 B) in a_load_sf.
+          const int i0 = rho0 & 63, i1 = rho1 & 63;
+          f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + (rho0 >> 6) * kBlkBytes + (i0 % 32) * 16 +
+                           (i0 / 32) * 4);
+          f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + (rho1 >> 6) * kBlkBytes + (i1 % 32) * 16 +
+                           (i1 / 32) * 4);
+        } else {
+          f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + (rho0 / 128) * kBlkBytes + (rho0 % 32) * 16 +
+                           ((rho0 % 128) / 32) * 4);
+          f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + (rho1 / 128) * kBlkBytes + (rho1 % 32) * 16 +
+                           ((rho1 % 128) / 32) * 4);
+        }
+      } else {
+        f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + (rho0 / 128) * kBlkBytes + (rho0 % 32) * 16 +
+                         ((rho0 % 128) / 32) * 4);
+        f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + (rho1 / 128) * kBlkBytes + (rho1 % 32) * 16 +
+                         ((rho1 % 128) / 32) * 4);
+      }
     } else {
       f.sf0 = uint32_t(ASmem<Cfg>::kSfOff + r0 * ASmem<Cfg>::kSfRowBytes);
       f.sf1 = uint32_t(ASmem<Cfg>::kSfOff + r1 * ASmem<Cfg>::kSfRowBytes);
@@ -571,7 +625,7 @@ __device__ __forceinline__ AFragRows a_frag_init(Pair pair, int pair_g, int blk,
 // Scale words of a K tile half `kh` (0 for K=128; 0/1 for K=256) for one m64 block (stage base st).
 template <class Cfg>
 __device__ __forceinline__ void a_load_sf(uint32_t st, const AFragRows& f, uint32_t (&sf)[4],
-                                          bool sf_bulk = false, int kh = 0) {
+                                          bool sf_bulk = false, int kh = 0, uint32_t sf_sub = 0u) {
   constexpr AFmt kF = Cfg::kAFmt;
   if constexpr (Cfg::kAPath == APath::kN2) {
     const uint4 v = ptx::lds128(st + f.sf0);
@@ -585,7 +639,7 @@ __device__ __forceinline__ void a_load_sf(uint32_t st, const AFragRows& f, uint3
     sf[1] = ptx::prmt(u, v, 0x7362u);
     sf[2] = sf[3] = 0;
   } else if (sf_bulk) {
-    const uint32_t off = Cfg::kK256 ? uint32_t(kh * 1024) : 0u;
+    const uint32_t off = (Cfg::kK256 ? uint32_t(kh * 1024) : 0u) + sf_sub;
     const uint32_t u0 = ptx::lds32(st + f.sf0 + off), v0 = ptx::lds32(st + f.sf1 + off);
     const uint32_t u1 = ptx::lds32(st + f.sf0 + off + 512u),
                    v1 = ptx::lds32(st + f.sf1 + off + 512u);
