@@ -1090,9 +1090,11 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
   const int k_tiles = (g.a.k + 127) / 128;
   const int total = sched_n_tiles(g.sched) * m_tiles;
 
-  // Skip fence.proxy.async at compile time for GEMM2 (always TMA bulk); for GEMM1, guard it at
-  // runtime so TMA bulk (tiled == 1) and on-the-fly FP4 gather (tiled == 2, which fences in the
-  // producer) execute zero consumer fences without duplicating the unrolled K-loop.
+  // Dispatch fence.proxy.async at compile time outside the K-loop so the inner loop has no
+  // runtime branch around the fence while the previous stage's final wgmma is in flight.
+  // GEMM2 (always TMA bulk) instantiates only the skip-fence loop; GEMM1 skips the consumer
+  // fence for TMA bulk (tiled == 1) and producer-fenced FP4 gather (kFp4Gather && tiled == 2),
+  // and keeps the consumer fence for cp.async gather (tiled == 0, 3).
   constexpr bool kAlwaysSkipProxyFence = epi_gemm2(Cfg::kEpi) && !Cfg::kRaw && !Cfg::kQ8;
   const bool need_b_proxy_fence =
       !kAlwaysSkipProxyFence && (g.b.tiled != 1) && !(kFp4Gather<Cfg> && g.b.tiled == 2);
@@ -1127,9 +1129,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
           const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
           const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
           ptx::mbar_wait(bars.full + 8u * s_stage, ph);
-          if constexpr (!kSkipProxyFence) {
-            if (need_b_proxy_fence) ptx::fence_proxy_async_smem();
-          }
+          if constexpr (!kSkipProxyFence) ptx::fence_proxy_async_smem();
           const uint32_t b_st = st + uint32_t(P::kBOff);
           const uint32_t prev_empty =
               bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages);
@@ -1198,7 +1198,13 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
         ptx::wgmma_wait<0>();
       };
       if (k_full_end > task.kt_start) {
-        run_k256_loop(std::bool_constant<kAlwaysSkipProxyFence>{});
+        if constexpr (kAlwaysSkipProxyFence) {
+          run_k256_loop(std::true_type{});
+        } else if (!need_b_proxy_fence) {
+          run_k256_loop(std::true_type{});
+        } else {
+          run_k256_loop(std::false_type{});
+        }
         __syncwarp();
         if (lane == 0) {
           ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
@@ -1287,7 +1293,11 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
           ptx::mbar_wait(bars.full + 8u * s_stage, ph);
           if constexpr (P::kN2) ptx::mbar_wait(bars.full2 + 8u * s_stage, ph);
           if constexpr (!kSkipProxyFence) {
-            if (need_b_proxy_fence) ptx::fence_proxy_async_smem();
+            if constexpr (Cfg::kCtaM == 512 && Cfg::kN >= 64) {
+              if (need_b_proxy_fence) ptx::fence_proxy_async_smem();
+            } else {
+              ptx::fence_proxy_async_smem();
+            }
           }
           const uint32_t b_st = st + uint32_t(P::kBOff);
           const uint32_t prev_empty =
@@ -1428,7 +1438,16 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
           prev_arr = is_lane0;
         }
       };
-      run_k128_loop(std::bool_constant<kAlwaysSkipProxyFence>{});
+      if constexpr (kAlwaysSkipProxyFence) {
+        run_k128_loop(std::true_type{});
+      } else if constexpr (Cfg::kCtaM == 512 && Cfg::kN >= 64) {
+        // Keep single K-loop instance for 96-reg 512x64 G1 to avoid ptxas C7512 serialization.
+        run_k128_loop(std::false_type{});
+      } else if (!need_b_proxy_fence) {
+        run_k128_loop(std::true_type{});
+      } else {
+        run_k128_loop(std::false_type{});
+      }
       ptx::wgmma_wait<0>();
       ptx::fence_operands(acc);
       __syncwarp();
