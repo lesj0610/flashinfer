@@ -294,9 +294,94 @@ __global__ void __launch_bounds__(kSortThreads) prep_pad(PrepArgs a) {
   }
 }
 
+__device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
+  uint32_t w;
+  if (f16) {
+    __half2 const h = __floats2half2_rn(x, y);
+    memcpy(&w, &h, 4);
+  } else {
+    __nv_bfloat162 const b = __floats2bfloat162_rn(x, y);
+    memcpy(&w, &b, 4);
+  }
+  return w;
+}
+
+// code * SF of 16 FP4 values (value i in bits 4i..4i+3). The product is exact in FP32 and in
+// BF16/FP16, so the B value is the exact dequantized value.
+__device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
+                                          uint4& hi) {
+  if (f16) {
+    dequant16_f16_bytes(codes, sf, lo, hi);
+    return;
+  }
+  float const s = tk::e4m3_to_fp32_sw(sf);
+  uint32_t w[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float const x = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i))), s);
+    float const y = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i + 4))), s);
+    w[i] = pack2(false, x, y);
+  }
+  lo = make_uint4(w[0], w[1], w[2], w[3]);
+  hi = make_uint4(w[4], w[5], w[6], w[7]);
+}
+
+// Byte offset of scale j of row tok in the 8x4-swizzled layout of cols scale columns.
+__device__ __forceinline__ int64_t sf_offset_8x4(int tok, int j, int cols) {
+  return (int64_t(tok / 8) * ((cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
+}
+
+// Byte offset of the E4M3 scale of 16-value group j of token tok in the three NVFP4 layouts
+// (linear [T, cols], 128x4-swizzled, 8x4-swizzled).
+__device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j) {
+  if (a.x_fmt == XFmt::kNvfp4Linear) return int64_t(tok) * a.x_sf_cols + j;
+  if (a.x_fmt == XFmt::kNvfp4Swz8x4) return sf_offset_8x4(tok, j, a.x_sf_cols);
+  return tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
+}
+
+// Dequantize one flat NVFP4 activation row `tok` into `a.x_tiles[tok, 0..k)` (and zero `zero_out`
+// when requested). Independent of routing outputs, so it fuses into extra CTAs of
+// prep_route_tiny / prep_route_small / prep_scatter when a.x_flat != 0.
+__device__ __forceinline__ void prep_fp4_flat_row(PrepArgs const& a, int tok, int lane,
+                                                  int stride) {
+  int const k = a.k;
+  int const k16 = k / 16;
+  uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
+  uint16_t* const orow = static_cast<uint16_t*>(a.x_tiles) + int64_t(tok) * k;
+  for (int j = lane; j < k16; j += stride) {
+    uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
+    int64_t const sf_off = nvfp4_sf_offset(a, tok, j);
+    uint4 lo, hi;
+    dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
+    uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
+    dst[0] = lo;
+    dst[1] = hi;
+    if (a.zero_out != nullptr) {
+      uint4* const z = reinterpret_cast<uint4*>(static_cast<uint16_t*>(a.zero_out) +
+                                                int64_t(tok) * a.zero_out_ld + j * 16);
+      uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
+      z[0] = zero;
+      z[1] = zero;
+    }
+  }
+}
+
 // Stable scatter: entries of a chunk in flat order, a round of kSortThreads at a time; the rank
-// inside a round comes from the warp match and the counts of the warps before.
-__global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int total) {
+// inside a round comes from the warp match and the counts of the warps before. When launched with
+// gridDim.x > chunks (same-N a.x_flat != 0), extra CTAs [chunks, gridDim.x) run flat NVFP4
+// activation dequantization in parallel on idle SMs using 2 x 128-thread sub-groups per CTA.
+__global__ void __launch_bounds__(kSortThreads) prep_scatter(PrepArgs a, int total, int chunks) {
+  if (int(blockIdx.x) >= chunks) {
+    ptx::pdl_wait();
+    int const sub_groups = (int(gridDim.x) - chunks) * 2;
+    int const sg = (int(blockIdx.x) - chunks) * 2 + (int(threadIdx.x) >> 7);
+    int const lane = int(threadIdx.x) & 127;
+    for (int tok = sg; tok < a.tokens; tok += sub_groups) {
+      prep_fp4_flat_row(a, tok, lane, 128);
+    }
+    ptx::pdl_launch_dependents();
+    return;
+  }
   extern __shared__ int smem[];
   int const E = a.num_local_experts;
   int* const run = smem;           // [E] next expanded row of each expert
@@ -352,78 +437,6 @@ using RouteTinyScan = cub::BlockScan<int, kRouteTinyThreads>;
 // The kernel's static shared memory (scan temporaries) with slack for alignment: the 48 KB opt-in
 // has to cover it together with the dynamic part.
 constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 64;
-
-__device__ __forceinline__ uint32_t pack2(bool f16, float x, float y) {
-  uint32_t w;
-  if (f16) {
-    __half2 const h = __floats2half2_rn(x, y);
-    memcpy(&w, &h, 4);
-  } else {
-    __nv_bfloat162 const b = __floats2bfloat162_rn(x, y);
-    memcpy(&w, &b, 4);
-  }
-  return w;
-}
-
-// code * SF of 16 FP4 values (value i in bits 4i..4i+3). The product is exact in FP32 and in
-// BF16/FP16, so the B value is the exact dequantized value.
-__device__ __forceinline__ void dequant16(uint64_t codes, uint8_t sf, bool f16, uint4& lo,
-                                          uint4& hi) {
-  if (f16) {
-    dequant16_f16_bytes(codes, sf, lo, hi);
-    return;
-  }
-  float const s = tk::e4m3_to_fp32_sw(sf);
-  uint32_t w[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float const x = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i))), s);
-    float const y = __fmul_rn(tk::e2m1_to_fp32_sw(uint32_t(codes >> (8 * i + 4))), s);
-    w[i] = pack2(false, x, y);
-  }
-  lo = make_uint4(w[0], w[1], w[2], w[3]);
-  hi = make_uint4(w[4], w[5], w[6], w[7]);
-}
-
-// Byte offset of scale j of row tok in the 8x4-swizzled layout of cols scale columns.
-__device__ __forceinline__ int64_t sf_offset_8x4(int tok, int j, int cols) {
-  return (int64_t(tok / 8) * ((cols + 3) / 4) + j / 4) * 32 + tok % 8 * 4 + j % 4;
-}
-
-// Byte offset of the E4M3 scale of 16-value group j of token tok in the three NVFP4 layouts
-// (linear [T, cols], 128x4-swizzled, 8x4-swizzled).
-__device__ __forceinline__ int64_t nvfp4_sf_offset(PrepArgs const& a, int tok, int j) {
-  if (a.x_fmt == XFmt::kNvfp4Linear) return int64_t(tok) * a.x_sf_cols + j;
-  if (a.x_fmt == XFmt::kNvfp4Swz8x4) return sf_offset_8x4(tok, j, a.x_sf_cols);
-  return tk::get_sf_out_offset_128x4(tok, j, a.x_sf_cols);
-}
-
-// Dequantize one flat NVFP4 activation row `tok` into `a.x_tiles[tok, 0..k)` (and zero `zero_out`
-// when requested). Independent of routing outputs, so it fuses into blockIdx.x >= 1 of
-// prep_route_tiny / prep_route_small when a.x_flat != 0.
-__device__ __forceinline__ void prep_fp4_flat_row(PrepArgs const& a, int tok, int lane,
-                                                  int stride) {
-  int const k = a.k;
-  int const k16 = k / 16;
-  uint8_t const* const xrow = static_cast<uint8_t const*>(a.x) + int64_t(tok) * a.x_ld;
-  uint16_t* const orow = static_cast<uint16_t*>(a.x_tiles) + int64_t(tok) * k;
-  for (int j = lane; j < k16; j += stride) {
-    uint64_t const codes = *reinterpret_cast<uint64_t const*>(xrow + j * 8);
-    int64_t const sf_off = nvfp4_sf_offset(a, tok, j);
-    uint4 lo, hi;
-    dequant16(codes, a.x_sf[sf_off], a.f16, lo, hi);
-    uint4* const dst = reinterpret_cast<uint4*>(orow + j * 16);
-    dst[0] = lo;
-    dst[1] = hi;
-    if (a.zero_out != nullptr) {
-      uint4* const z = reinterpret_cast<uint4*>(static_cast<uint16_t*>(a.zero_out) +
-                                                int64_t(tok) * a.zero_out_ld + j * 16);
-      uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
-      z[0] = zero;
-      z[1] = zero;
-    }
-  }
-}
 
 // Compact 128-thread (4-warp) single-CTA routing for small batches (total <= kRouteTinyMax,
 // E <= 128): cuts shared-memory init by ~6x (3 KB vs 17.4 KB for E=128), runs a 4-warp CUB scan,
@@ -1192,9 +1205,13 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
                          "fp4_sm90 prep: scan launch failed: ", cudaGetErrorString(err));
       }
       if (chunks > 0) {
+        fused_x_flat = (!cross && a.x_flat != 0 && a.tokens > 0 && scatter_smem <= 16 * 1024 &&
+                        a.zero_out == nullptr);
+        int const flat_ctas = fused_x_flat ? std::min((a.tokens + 1) / 2, 256) : 0;
         set_smem(prep_scatter, scatter_smem);
-        cudaError_t const err = ptx::launch_kernel_pdl(
-            prep_scatter, dim3(chunks), dim3(kSortThreads), scatter_smem, stream, true, a, total);
+        cudaError_t const err =
+            ptx::launch_kernel_pdl(prep_scatter, dim3(chunks + flat_ctas), dim3(kSortThreads),
+                                   scatter_smem, stream, true, a, total, chunks);
         FLASHINFER_CHECK(err == cudaSuccess,
                          "fp4_sm90 prep: scatter launch failed: ", cudaGetErrorString(err));
       }
