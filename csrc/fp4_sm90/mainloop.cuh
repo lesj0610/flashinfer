@@ -1260,6 +1260,9 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
                                    lane)) {
         Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
       }
+      // Re-converge warps after per-lane epilogue branches so ptxas keeps outer tile-loop stage
+      // state (`it`, `smem`, `st`, `b_lo`) in uniform registers (UR) instead of R2UR per wgmma.
+      __syncwarp();
     }
   } else {
     const SkPlan plan = make_sk_plan<Cfg::kN, false>(total, k_tiles, g.sk, true);
@@ -1436,6 +1439,9 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
                                    lane)) {
         Epi::apply(acc, g, ti.e, ti.m0, ti.t, ti.n0, ti.n_valid, wg, warp, lane, staging);
       }
+      // Re-converge warps after per-lane epilogue branches so ptxas keeps outer tile-loop stage
+      // state (`it`, `smem`, `st`, `b_lo`) in uniform registers (UR) instead of R2UR per wgmma.
+      __syncwarp();
     }
   }
 }

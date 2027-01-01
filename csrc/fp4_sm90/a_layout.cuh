@@ -638,22 +638,17 @@ __device__ __forceinline__ void a_load_sf(uint32_t st, const AFragRows& f, uint3
     sf[0] = ptx::prmt(u, v, 0x5140u);
     sf[1] = ptx::prmt(u, v, 0x7362u);
     sf[2] = sf[3] = 0;
-  } else if (sf_bulk) {
-    const uint32_t off = (Cfg::kK256 ? uint32_t(kh * 1024) : 0u) + sf_sub;
-    const uint32_t u0 = ptx::lds32(st + f.sf0 + off), v0 = ptx::lds32(st + f.sf1 + off);
-    const uint32_t u1 = ptx::lds32(st + f.sf0 + off + 512u),
-                   v1 = ptx::lds32(st + f.sf1 + off + 512u);
+  } else {
+    const uint32_t off = sf_bulk ? ((Cfg::kK256 ? uint32_t(kh * 1024) : 0u) + sf_sub)
+                                 : (Cfg::kK256 ? uint32_t(kh * 8) : 0u);
+    const uint32_t hi_off = sf_bulk ? 512u : 4u;
+    const uint32_t p0 = st + f.sf0 + off, p1 = st + f.sf1 + off;
+    const uint32_t u0 = ptx::lds32(p0), v0 = ptx::lds32(p1);
+    const uint32_t u1 = ptx::lds32(p0 + hi_off), v1 = ptx::lds32(p1 + hi_off);
     sf[0] = ptx::prmt(u0, v0, 0x5140u);
     sf[1] = ptx::prmt(u0, v0, 0x7362u);
     sf[2] = ptx::prmt(u1, v1, 0x5140u);
     sf[3] = ptx::prmt(u1, v1, 0x7362u);
-  } else {
-    const uint32_t off = Cfg::kK256 ? uint32_t(kh * 8) : 0u;
-    const uint2 u = ptx::lds64(st + f.sf0 + off), v = ptx::lds64(st + f.sf1 + off);
-    sf[0] = ptx::prmt(u.x, v.x, 0x5140u);
-    sf[1] = ptx::prmt(u.x, v.x, 0x7362u);
-    sf[2] = ptx::prmt(u.y, v.y, 0x5140u);
-    sf[3] = ptx::prmt(u.y, v.y, 0x7362u);
   }
 }
 
