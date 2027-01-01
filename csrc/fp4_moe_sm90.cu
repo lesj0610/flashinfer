@@ -1139,12 +1139,37 @@ void fp4_moe_sm90_run(
   ffi::CUDADeviceGuard guard(x.device().device_id);
   const cudaStream_t stream = get_stream(x.device());
   int num_sms = 0;
-  TVM_FFI_ICHECK_EQ(
-      cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, x.device().device_id),
-      cudaSuccess)
-      << "cudaDeviceGetAttribute(SM count)";
   int l2_bytes_attr = 0;
-  cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, x.device().device_id);
+  {
+    const int dev = x.device().device_id;
+    constexpr int kMaxCachedDevs = 64;
+    static std::atomic<int> sms_cache[kMaxCachedDevs]{};
+    static std::atomic<int> l2_cache[kMaxCachedDevs]{};
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+      num_sms = sms_cache[dev].load(std::memory_order_acquire);
+      if (num_sms > 0) {
+        l2_bytes_attr = l2_cache[dev].load(std::memory_order_relaxed);
+      } else {
+        TVM_FFI_ICHECK_EQ(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev),
+                          cudaSuccess)
+            << "cudaDeviceGetAttribute(SM count)";
+        if (cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
+            l2_bytes_attr > 0) {
+          l2_cache[dev].store(l2_bytes_attr, std::memory_order_relaxed);
+          sms_cache[dev].store(num_sms, std::memory_order_release);
+        } else {
+          l2_bytes_attr = 0;
+        }
+      }
+    } else {
+      TVM_FFI_ICHECK_EQ(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev),
+                        cudaSuccess)
+          << "cudaDeviceGetAttribute(SM count)";
+      if (cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
+        l2_bytes_attr = 0;
+      }
+    }
+  }
   // Use flat L2-warm [tokens, hidden] FP16 activation gather whenever the flat footprint fits
   // inside the device L2 cache (e.g. M=8192, H=2048 -> 32 MiB <= 50 MiB L2 vs 256 MiB tiled
   // expansion at top_k=8). Cap at 0xFFFFFFF0ULL so b_gather_moe's 32-bit row byte offset never

@@ -282,8 +282,7 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   CUtensorMap map0, map1;
   make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kWideRow);
   auto* kernel = fp4_sm90_gemm<Cfg>;
-  cudaError_t err =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem));
+  cudaError_t err = ptx::set_fixed_dyn_smem_cached<kSmem>(kernel);
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
       << "SM90 FP4 GEMM: cudaFuncSetAttribute failed: " << cudaGetErrorString(err);
   const int64_t max_grid = int64_t(num_sms) * Cfg::kMinBlocks;

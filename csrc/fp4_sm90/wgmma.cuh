@@ -22,7 +22,10 @@
 
 #include <cuda.h>
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 // B operand type of the k32 FP8 wgmma (WgmmaRS8): the activation bytes as they are. A (the
 // weight codes) is e4m3 either way.
@@ -1354,6 +1357,97 @@ __device__ __forceinline__ int32_t atom_add_acq_rel_gpu_s32(int32_t* ptr, int32_
 
 __device__ __forceinline__ void st_relaxed_gpu_s32(int32_t* ptr, int32_t v) {
   asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" ::"l"(ptr), "r"(v) : "memory");
+}
+
+// Unique 64-bit ID of the current CUDA context (never recycled across context destroy/recreate).
+// Uses cudaGetDriverEntryPoint to avoid adding a direct libcuda link dependency; returns 0 if
+// unavailable or if no context is current yet (callers fall back to uncached driver/runtime API).
+inline uint64_t current_cuda_ctx_id() {
+  using PfnCtxGetCurrent = CUresult(CUDAAPI*)(CUcontext*);
+  using PfnCtxGetId = CUresult(CUDAAPI*)(CUcontext, unsigned long long*);
+  struct Fns {
+    PfnCtxGetCurrent get_cur = nullptr;
+    PfnCtxGetId get_id = nullptr;
+  };
+  static const Fns fns = [] {
+    Fns f{};
+    void* p0 = nullptr;
+    void* p1 = nullptr;
+    cudaDriverEntryPointQueryResult s0 = cudaDriverEntryPointSymbolNotFound;
+    cudaDriverEntryPointQueryResult s1 = cudaDriverEntryPointSymbolNotFound;
+#if (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 5))
+    cudaGetDriverEntryPointByVersion("cuCtxGetCurrent", &p0, 12000, cudaEnableDefault, &s0);
+    cudaGetDriverEntryPointByVersion("cuCtxGetId", &p1, 12000, cudaEnableDefault, &s1);
+#else
+    cudaGetDriverEntryPoint("cuCtxGetCurrent", &p0, cudaEnableDefault, &s0);
+    cudaGetDriverEntryPoint("cuCtxGetId", &p1, cudaEnableDefault, &s1);
+#endif
+    if (s0 == cudaDriverEntryPointSuccess && p0 != nullptr)
+      f.get_cur = reinterpret_cast<PfnCtxGetCurrent>(p0);
+    if (s1 == cudaDriverEntryPointSuccess && p1 != nullptr)
+      f.get_id = reinterpret_cast<PfnCtxGetId>(p1);
+    return f;
+  }();
+  if (fns.get_cur == nullptr || fns.get_id == nullptr) return 0;
+  CUcontext ctx = nullptr;
+  if (fns.get_cur(&ctx) != CUDA_SUCCESS || ctx == nullptr) return 0;
+  unsigned long long id = 0;
+  if (fns.get_id(ctx, &id) != CUDA_SUCCESS) return 0;
+  return static_cast<uint64_t>(id);
+}
+
+// Context-lifetime-safe cache for fixed-size cudaFuncAttributeMaxDynamicSharedMemorySize, keyed by
+// (kernel symbol address, 64-bit CUDA context ID). Restricted to kernels whose dynamic shared
+// memory requirement is a single compile-time constant `kBytes` (so no call on any thread or
+// unbound-context path can shrink the configured limit), serializes slow-path updates, and never
+// caches failed calls so retries always execute.
+template <size_t kBytes, class Kernel>
+inline cudaError_t set_fixed_dyn_smem_cached(Kernel kernel) {
+  struct Key {
+    const void* kernel;
+    uint64_t ctx_id;
+    bool operator==(const Key& o) const { return kernel == o.kernel && ctx_id == o.ctx_id; }
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const {
+      return std::hash<const void*>{}(k.kernel) ^
+             (std::hash<uint64_t>{}(k.ctx_id) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+  constexpr int kTlSlots = 4;
+  thread_local Key tl[kTlSlots]{};
+  thread_local int tl_next = 0;
+
+  const void* const kptr = reinterpret_cast<const void*>(kernel);
+  uint64_t ctx_id = current_cuda_ctx_id();
+  if (ctx_id != 0) {
+    for (int i = 0; i < kTlSlots; ++i) {
+      if (tl[i].kernel == kptr && tl[i].ctx_id == ctx_id) {
+        return cudaSuccess;
+      }
+    }
+  }
+  static std::mutex mu;
+  static std::unordered_map<Key, size_t, Hash> by_ctx;
+  std::lock_guard<std::mutex> lock(mu);
+  if (ctx_id != 0) {
+    auto it = by_ctx.find(Key{kptr, ctx_id});
+    if (it != by_ctx.end() && it->second == kBytes) {
+      tl[tl_next] = Key{kptr, ctx_id};
+      tl_next = (tl_next + 1) & (kTlSlots - 1);
+      return cudaSuccess;
+    }
+  }
+  cudaError_t const err =
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kBytes));
+  if (err != cudaSuccess) return err;
+  if (ctx_id == 0) ctx_id = current_cuda_ctx_id();
+  if (ctx_id != 0) {
+    by_ctx[Key{kptr, ctx_id}] = kBytes;
+    tl[tl_next] = Key{kptr, ctx_id};
+    tl_next = (tl_next + 1) & (kTlSlots - 1);
+  }
+  return cudaSuccess;
 }
 
 inline bool launch_pdl_supported(int dev) {
