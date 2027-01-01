@@ -197,18 +197,19 @@ __device__ __forceinline__ int sk_cta_of_k(int k, int base, int extra) {
   return extra + (k - split) / base;
 }
 
+template <int kN = 128, bool kK256 = false>
 __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const StreamK& sk,
                                                bool allow_sk = true) {
-  SkPlan p{total, 0, 0};
   const int g = gridDim.x;
-  const int bid = blockIdx.x;
-  // Require k_units >= 4 so each K-split slice amortizes the wait-free FP32 partial HBM round-trip.
+  // Single-wave small-N (kN <= 16) allows k_units >= 3 (e.g. M=1 256x8 K256 G2 with K=768);
+  // multi-wave and larger-N require k_units >= 4.
+  constexpr int kMinSingleK = (kN <= 16) ? 3 : 4;
   if (!allow_sk || sk.partials == nullptr || sk.locks == nullptr || sk.max_sk_slots <= 0 ||
-      sk.max_sk_locks <= 0 || total <= 0 || k_units < 4 || g <= 1) {
-    return p;
+      sk.max_sk_locks <= 0 || total <= 0 || k_units < kMinSingleK || g <= 1) {
+    return SkPlan{total, 0, 0};
   }
   const int rem = total % g;
-  if (rem == 0) return p;
+  if (rem == 0) return SkPlan{total, 0, 0};
   auto fits = [&](int st) {
     if (st <= 0 || st > sk.max_sk_locks) return false;
     const int sk_k = st * k_units;
@@ -218,31 +219,40 @@ __device__ __forceinline__ SkPlan make_sk_plan(int total, int k_units, const Str
   int sk_tiles = 0;
   if (total < g) {
     // Single-wave regime: split whenever SM occupancy is <= 67% (matches the multi-wave
-    // rem * 3 >= g * 2 DP threshold, filling idle SMs e.g. M=1 256x8 G2 with 64 tiles on 114 SMs).
-    if (total * 3 > g * 2) return p;
+    // rem * 3 >= g * 2 DP threshold, filling idle SMs e.g. M=1 256x8 G1/G2 on 114 SMs).
+    if (total * 3 > g * 2 || !fits(total)) return SkPlan{total, 0, 0};
     sk_tiles = total;
-  } else if (rem * 3 >= g * 2) {
-    // High-occupancy tail (>= 67% of a full wave): plain DP avoids FP32 partial-reduction HBM
-    // traffic that outweighs the small tail imbalance.
-    return p;
-  } else if (rem * 10 <= g && fits(rem + g)) {
-    // Tiny tail (<= 10% of a wave): merge with one full wave so K-slices stay balanced.
-    sk_tiles = rem + g;
   } else {
-    sk_tiles = rem;
+    // Amdahl wave-tail gate: >= 5% fractional wave-tail saving ((g - rem) / ((waves+1)*g)),
+    // algebraically equivalent to total <= 19 * (g - rem) (pure 32-bit, no division).
+    const int idle = g - rem;
+    if (k_units < 4 || rem * 3 >= g * 2 || total > 19 * idle) {
+      return SkPlan{total, 0, 0};
+    }
+    const int cand = (rem * 10 <= g && fits(rem + g)) ? (rem + g) : rem;
+    // Require >= 2 K-units/CTA and saved work >= FP32 partial HBM round-trip (CTA_M cancels):
+    //   saved work per K128 unit ~ (72 + 0.8 * kN) * k_scale bytes-eq (÷8 -> (90 + kN) * k_scale)
+    //   partial write+read traffic ~ 8 * kN * (1 + cand / g) bytes    (÷8 -> 10 * kN * (g + cand))
+    // Since rem * 3 < g * 2 implies idle / g > 1/3, k_units >= 90 guarantees delta_k >= 30, which
+    // unconditionally satisfies delta_k * (90 + kN) * g >= 30 * kN * g > 10 * kN * (g + cand).
+    if (!fits(cand) || (k_units < 2 * g && cand * k_units < 2 * g)) {
+      return SkPlan{total, 0, 0};
+    }
+    if (k_units < 90) {
+      const int delta_k = (k_units * idle) / g;
+      constexpr int kWorkPerUnit = (90 + kN) * (kK256 ? 2 : 1);
+      if (delta_k < 30 && delta_k * kWorkPerUnit * g < (10 * kN) * (g + cand)) {
+        return SkPlan{total, 0, 0};
+      }
+    }
+    sk_tiles = cand;
   }
-  if (!fits(sk_tiles)) return p;
-  // In the multi-wave regime, require at least 4 K-units of total Stream-K work per CTA (512 K
-  // for K128, 1024 K for K256) to amortize the wait-free FP32 partial HBM round-trip and strided
-  // 256 B L2 TMA fetch burst (avoids splitting short-K tails such as K=768 into 2-K-tile slices).
-  if (total >= g && int64_t(sk_tiles) * int64_t(k_units) < int64_t(4) * int64_t(g)) return p;
-  p.dp_tiles = total - sk_tiles;
+  const int bid = blockIdx.x;
   const int sk_total_k = sk_tiles * k_units;
   const int base = sk_total_k / g;
   const int extra = sk_total_k % g;
-  p.sk_k_start = bid * base + (bid < extra ? bid : extra);
-  p.sk_k_end = p.sk_k_start + base + (bid < extra ? 1 : 0);
-  return p;
+  const int start = bid * base + (bid < extra ? bid : extra);
+  return SkPlan{total - sk_tiles, start, start + base + (bid < extra ? 1 : 0)};
 }
 
 __device__ __forceinline__ bool sk_pop_task(const SkPlan& p, int k_units, int& dp_tile, int& sk_cur,
@@ -518,7 +528,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
   int it = 0;
   if constexpr (Cfg::kK256) {
     const int k_stages = (k_tiles + 1) / 2;
-    const SkPlan plan = make_sk_plan(total, k_stages, g.sk, (k_tiles & 1) == 0);
+    const SkPlan plan = make_sk_plan<Cfg::kN, true>(total, k_stages, g.sk, (k_tiles & 1) == 0);
     int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
     SkTask task;
 #pragma unroll 1
@@ -636,7 +646,7 @@ __device__ __forceinline__ void producer_loop_mode(const GemmArgs& g, const CUte
     const uint32_t tx = (a_tma ? uint32_t(ASmem<Cfg>::kCodeBytes) : 0u) +
                         (kSfBulk ? a_sf_bulk_tx<Cfg>(g.a) : 0u) +
                         ((!kBFp4 && !kNoBBulk && b_bulk) ? uint32_t(P::kBBytes + P::kSaBytes) : 0u);
-    const SkPlan plan = make_sk_plan(total, k_tiles, g.sk, !Cfg::kRaw && !Cfg::kQ8);
+    const SkPlan plan = make_sk_plan<Cfg::kN, false>(total, k_tiles, g.sk, !Cfg::kRaw && !Cfg::kQ8);
     int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
     SkTask task;
 #pragma unroll 1
@@ -777,7 +787,7 @@ __device__ __forceinline__ void producer_loop_tma_only(const GemmArgs& g, const 
   int it = 0;
   if constexpr (Cfg::kK256) {
     const int k_stages = (k_tiles + 1) / 2;
-    const SkPlan plan = make_sk_plan(total, k_stages, g.sk, (k_tiles & 1) == 0);
+    const SkPlan plan = make_sk_plan<Cfg::kN, true>(total, k_stages, g.sk, (k_tiles & 1) == 0);
     int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
     SkTask task;
 #pragma unroll 1
@@ -807,7 +817,7 @@ __device__ __forceinline__ void producer_loop_tma_only(const GemmArgs& g, const 
   } else {
     const uint32_t tx =
         uint32_t(ASmem<Cfg>::kCodeBytes) + a_sf_bulk_tx<Cfg>(g.a) + uint32_t(P::kBBytes);
-    const SkPlan plan = make_sk_plan(total, k_tiles, g.sk, true);
+    const SkPlan plan = make_sk_plan<Cfg::kN, false>(total, k_tiles, g.sk, true);
     int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
     SkTask task;
 #pragma unroll 1
@@ -923,7 +933,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
     const int k_full = k_tiles >> 1;
     const bool k_odd = (k_tiles & 1) != 0;
     const int k_stages = (k_tiles + 1) / 2;
-    const SkPlan plan = make_sk_plan(total, k_stages, g.sk, !k_odd);
+    const SkPlan plan = make_sk_plan<Cfg::kN, true>(total, k_stages, g.sk, !k_odd);
     int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
     SkTask task;
 #pragma unroll 1
@@ -1084,7 +1094,7 @@ __device__ __forceinline__ void consumer_loop_std(const GemmArgs& g, uint32_t sm
       }
     }
   } else {
-    const SkPlan plan = make_sk_plan(total, k_tiles, g.sk, true);
+    const SkPlan plan = make_sk_plan<Cfg::kN, false>(total, k_tiles, g.sk, true);
     int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
     SkTask task;
 #pragma unroll 1
@@ -1830,7 +1840,7 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
                       (sf_bulk ? a_sf_bulk_tx<Cfg>(g.a) : 0u) +
                       (b_bulk ? uint32_t(P::kBBytes) : 0u);
 
-  const SkPlan plan = make_sk_plan(total, k_tiles, g.sk, true);
+  const SkPlan plan = make_sk_plan<Cfg::kN, false>(total, k_tiles, g.sk, true);
   int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
 
   auto issue_stage = [&](int it_target, const TileInfo& ti, const ASfRows<Cfg>& sf_rows, int m_tok0,
