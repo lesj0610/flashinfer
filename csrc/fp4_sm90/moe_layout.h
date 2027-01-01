@@ -26,7 +26,7 @@ namespace fp4_sm90 {
 namespace moe_layout {
 
 constexpr size_t kAlign = 256;
-constexpr int kPrepChunk = 1024;  // routing entries per prep sort CTA
+constexpr int kPrepChunk = 1024;   // routing entries per prep sort CTA
 constexpr int kMaxSkLocks = 1024;  // 512 locks for GEMM1 + 512 locks for GEMM2 (4 KiB total)
 // Bytes a query adds so that a 128 B aligned buffer holds the scratch from a kAlign boundary.
 constexpr size_t kQueryLead = 128;
