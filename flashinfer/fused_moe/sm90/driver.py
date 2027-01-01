@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import math
 import operator
+import statistics
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -432,6 +433,178 @@ def _bytes(t: torch.Tensor) -> torch.Tensor:
     return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
 
+def _balanced_dyadic_place(q_counts: Sequence[int]) -> List[int]:
+    """Place expert counts into ``[0, E)`` via top-down dyadic load balancing so every
+    contiguous power-of-two split (``EP=2, 4, 8, ...`` and non-power-of-two halves) stays
+    balanced simultaneously."""
+    num_experts = len(q_counts)
+    # Each node stores [lo, hi, cur_sum, filled, left_idx, right_idx].
+    nodes: List[List[int]] = []
+
+    def build(lo: int, hi: int) -> int:
+        idx = len(nodes)
+        nodes.append([lo, hi, 0, 0, -1, -1])
+        if hi - lo > 1:
+            mid = (lo + hi) // 2
+            nodes[idx][4] = build(lo, mid)
+            nodes[idx][5] = build(mid, hi)
+        return idx
+
+    root = build(0, num_experts)
+    counts = [0] * num_experts
+    for cnt in sorted(q_counts, reverse=True):
+        u = root
+        while nodes[u][4] != -1:
+            left_idx, right_idx = nodes[u][4], nodes[u][5]
+            left_len = nodes[left_idx][1] - nodes[left_idx][0]
+            right_len = nodes[right_idx][1] - nodes[right_idx][0]
+            left_cap = left_len - nodes[left_idx][3]
+            right_cap = right_len - nodes[right_idx][3]
+            nodes[u][2] += cnt
+            nodes[u][3] += 1
+            if left_cap == 0:
+                u = right_idx
+            elif right_cap == 0 or (
+                nodes[left_idx][2] * right_len,
+                nodes[left_idx][3],
+            ) <= (
+                nodes[right_idx][2] * left_len,
+                nodes[right_idx][3],
+            ):
+                u = left_idx
+            else:
+                u = right_idx
+        nodes[u][2] += cnt
+        nodes[u][3] += 1
+        counts[nodes[u][0]] = cnt
+    return counts
+
+
+def _quantile_topk_ids(
+    num_experts: int, shape: Sequence[int], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Deterministic uniform-routing quantile-approximation topk_ids for autotuning.
+
+    Approximates per-expert loads via ``Binomial(tokens, top_k / E)`` order-statistic quantiles
+    ``F^-1((r + 0.5) / E)`` (with a standard-normal fallback for very large batches) to avoid
+    single-seed wave aliasing without guaranteeing the exact n-tile median for every ``(E, M, N)``
+    (e.g. ``E=2, K=1, M=512, N=8`` yields 64 tiles vs exact uniform median 65). Places counts via
+    top-down dyadic balancing so contiguous domain/EP slices stay balanced, lays out
+    ``flat.reshape(top_k, tokens).T`` for strictly distinct experts per token, shuffles columns
+    per token, and applies deterministic column-wise swaps preserving both per-expert counts and
+    per-token distinctness so gather/scatter/finalize locality and expert-pair co-occurrence match
+    uniform routing. All intermediates are constructed on CPU so ambient default devices
+    (e.g. ``torch.device('cuda')`` or ``'meta'``) do not break autotuning.
+    """
+    tokens, top_k = int(shape[0]), int(shape[1])
+    if tokens == 0 or top_k == 0:
+        return torch.empty(tuple(shape), dtype=dtype, device=device)
+    if num_experts <= 1:
+        return torch.zeros(tuple(shape), dtype=dtype, device=device)
+    total = tokens * top_k
+    if top_k > num_experts:
+        return (torch.arange(total, dtype=dtype, device=device) % num_experts).reshape(
+            tokens, top_k
+        )
+    if top_k == num_experts:
+        q_counts = [tokens] * num_experts
+    else:
+        p = top_k / num_experts
+        mu = tokens * p
+        sd = math.sqrt(tokens * p * (1.0 - p))
+        if tokens <= 65536 and sd <= 128.0:
+            mode = min(tokens, max(0, int(mu)))
+            log_pmf = (
+                math.lgamma(tokens + 1)
+                - math.lgamma(mode + 1)
+                - math.lgamma(tokens - mode + 1)
+                + mode * math.log(p)
+                + (tokens - mode) * math.log(1.0 - p)
+            )
+            pmf = {mode: math.exp(log_pmf)}
+            odds = p / (1.0 - p)
+            cur = pmf[mode]
+            hi_k = mode
+            for k in range(mode + 1, tokens + 1):
+                cur *= (tokens - k + 1) / k * odds
+                pmf[k] = cur
+                hi_k = k
+                if cur < 1e-15:
+                    break
+            inv_odds = (1.0 - p) / p
+            cur = pmf[mode]
+            lo_k = mode
+            for k in range(mode - 1, -1, -1):
+                cur *= (k + 1) / (tokens - k) * inv_odds
+                pmf[k] = cur
+                lo_k = k
+                if cur < 1e-15:
+                    break
+            cdf: List[Tuple[int, float]] = []
+            s = 0.0
+            for k in range(lo_k, hi_k + 1):
+                s += pmf.get(k, 0.0)
+                cdf.append((k, s))
+            q_counts = []
+            lo = 0
+            for r in range(num_experts):
+                u = (r + 0.5) / num_experts
+                while lo + 1 < len(cdf) and cdf[lo][1] < u:
+                    lo += 1
+                q_counts.append(min(tokens, cdf[lo][0]))
+        else:
+            norm = statistics.NormalDist()
+            q_counts = [
+                min(
+                    tokens,
+                    max(0, int(round(mu + sd * norm.inv_cdf((r + 0.5) / num_experts)))),
+                )
+                for r in range(num_experts)
+            ]
+    diff = total - sum(q_counts)
+    mid = num_experts // 2
+    step = 1 if diff > 0 else -1
+    rem = abs(diff)
+    order = [
+        idx
+        for d in range(num_experts)
+        if 0 <= (idx := mid + (d // 2 if (d & 1) == 0 else -(d // 2 + 1))) < num_experts
+    ]
+    while rem > 0:
+        for idx in order:
+            nv = q_counts[idx] + step
+            if 0 <= nv <= tokens:
+                q_counts[idx] = nv
+                rem -= 1
+                if rem == 0:
+                    break
+    counts = _balanced_dyadic_place(q_counts)
+    flat = torch.repeat_interleave(
+        torch.arange(num_experts, dtype=dtype, device="cpu"),
+        torch.tensor(counts, dtype=torch.long, device="cpu"),
+    )
+    ids = flat.reshape(top_k, tokens).transpose(0, 1).contiguous()
+    if tokens >= 2 and top_k < num_experts:
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        if top_k > 1:
+            col_perm = torch.argsort(
+                torch.rand((tokens, top_k), generator=gen, device="cpu"), dim=1
+            )
+            ids = ids.gather(1, col_perm)
+        half = tokens // 2
+        for _ in range(3):
+            for col in range(top_k):
+                perm = torch.randperm(tokens, generator=gen, device="cpu")
+                a, b = perm[:half], perm[half : 2 * half]
+                va, vb = ids[a, col].clone(), ids[b, col].clone()
+                ok = (ids[a] != vb[:, None]).all(dim=1) & (ids[b] != va[:, None]).all(
+                    dim=1
+                )
+                ids[a[ok], col] = vb[ok]
+                ids[b[ok], col] = va[ok]
+    return ids.to(device)
+
+
 def _tuning(
     num_experts: int,
     num_tokens: int,
@@ -440,7 +613,8 @@ def _tuning(
     x_sf_swizzled: bool,
 ) -> TuningConfig:
     """Tuning of ``Sm90Fp4MoeRunner``'s inputs [x, topk_ids, topk_weights, x_sf, token_scale,
-    out] at ``num_tokens``' bucket: seeded inputs, ids and softmaxed weights, cold L2."""
+    out] at ``num_tokens``' bucket: seeded inputs, deterministic quantile ids and softmaxed
+    weights, cold L2."""
 
     def seeded(fn, *args):
         def init(shape, dtype, device):
@@ -460,7 +634,7 @@ def _tuning(
     dynamic += [4] * given(4) + [5] * given(5)
     initializers = [
         (0, seeded(torch.randint, 0, 256) if codes else randn),
-        (1, seeded(torch.randint, 0, num_experts)),
+        (1, lambda s, dtype, d: _quantile_topk_ids(num_experts, s, dtype, d)),
     ]
     if given(2):
         initializers.append((2, lambda *args: randn(*args).softmax(-1)))
@@ -624,6 +798,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             self.a_path,
             self.epi2.out_dtype,
             self.localized is not None,
+            "quantile_routing_v3",
         )
 
     def _module_tactics(self) -> Tuple[SM90_TACTIC, ...]:
