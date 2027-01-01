@@ -640,10 +640,14 @@ struct Epilogue {
     // A dense module of its own (row-major FP32 output): out_f16 is not read.
     run<float>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
 #else
-    if (args.epi.out_f16)
+    if constexpr (kFqNvfp4) {
+      using T = std::conditional_t<Cfg::kF16, half, __nv_bfloat16>;
+      run<T>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
+    } else if (args.epi.out_f16) {
       run<half>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
-    else
+    } else {
       run<__nv_bfloat16>(acc, args, expert, m0, tile, n0, n_valid, wg, warp, lane, staging_smem);
+    }
 #endif
   }
 

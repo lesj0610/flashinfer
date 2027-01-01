@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
           kCanSfBulk && a_is_tma && a_sf_bulk_ok(args.a, Cfg::kAFmt, kGated, Cfg::kCtaM, Cfg::kN);
       const bool b_bulk = (args.b.tiled == 1);
       const bool b_fp4 = kFp4Gather<Cfg> && (args.b.tiled == 2);
-      const bool fast_fp4 = (Cfg::kN == 8) && b_fp4 && a_is_tma && sf_bulk;
+      const bool fast_fp4 = two_cta_is_fast_fp4<Cfg>(args);
       const bool need_cp = !fast_fp4 && (!a_is_tma || !sf_bulk || !b_bulk);
       const bool need_sts =
           !fast_fp4 && ((!sf_bulk && a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || b_fp4);
@@ -98,10 +98,9 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
       // noinc (+ 128 byte-loaded scale / fp4 gather stores).
       const bool tma_only = producer_is_tma_only<Cfg>(args);
       const bool tma_fp4 = !tma_only && producer_is_tma_fp4<Cfg>(args);
-      const bool need_sts_arrive =
-          !tma_only && !tma_fp4 &&
-          ((a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
-           (kFp4Gather<Cfg> && args.b.tiled == 2));
+      const bool need_sts_arrive = !tma_only && !tma_fp4 &&
+                                   ((a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) ||
+                                    (kFp4Gather<Cfg> && args.b.tiled == 2));
       const uint32_t full_count =
           tma_only ? 1u : (tma_fp4 ? 65u : (129u + (need_sts_arrive ? 128u : 0u)));
 #pragma unroll 1
@@ -250,6 +249,8 @@ inline void check_fp4_sm90_gemm_args(const GemmArgs& g) {
   if constexpr (epi_fq(Cfg::kEpi) == Fq::kNvfp4) {
     TVM_FFI_CHECK(g.epi.tok_scale == nullptr, ValueError)
         << "SM90 FP4 GEMM: NVFP4 epilogue quantization is per-tensor and requires null tok_scale";
+    TVM_FFI_CHECK(bool(g.epi.out_f16) == Cfg::kF16, ValueError)
+        << "SM90 FP4 GEMM: NVFP4 epilogue output dtype must match Cfg::kF16";
   }
   TVM_FFI_CHECK(g.sched.max_tiles >= 0, ValueError) << "SM90 FP4 GEMM: negative max_tiles";
   TVM_FFI_CHECK(g.sched.tile_expert == nullptr || g.sched.expert_offset != nullptr, ValueError)
