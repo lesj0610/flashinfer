@@ -66,20 +66,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocks)
   if constexpr (Cfg::kTwoCta) {
     static_assert(Cfg::kThreads == 256, "non-WS 2-CTA kernel uses 256 threads (2 consumer WGs)");
     if (tid == 0) {
-      constexpr bool kGated = epi_gated(Cfg::kEpi);
-      constexpr bool kCanSfBulk = (Cfg::kAPath == APath::kN1) && !Cfg::kQ8 && !Cfg::kRaw &&
-                                  (Cfg::kAFmt == AFmt::kNvfp4Swz128x4);
-      const bool a_is_tma = a_code_load_is_tma(a_code_load(args.a, Cfg::kAFmt, kGated));
-      const bool sf_bulk =
-          kCanSfBulk && a_is_tma && a_sf_bulk_ok(args.a, Cfg::kAFmt, kGated, Cfg::kCtaM, Cfg::kN);
-      const bool b_bulk = (args.b.tiled == 1);
-      const bool b_fp4 = kFp4Gather<Cfg> && (args.b.tiled == 2);
-      const bool fast_fp4 = two_cta_is_fast_fp4<Cfg>(args);
-      const bool need_cp = !fast_fp4 && (!a_is_tma || !sf_bulk || !b_bulk);
-      const bool need_sts =
-          !fast_fp4 && ((!sf_bulk && a_sf_load(args.a, Cfg::kAFmt) == ASfLoad::kBytes) || b_fp4);
-      const uint32_t full_count =
-          1u + (fast_fp4 ? 128u : ((need_cp ? 256u : 0u) + (need_sts ? 256u : 0u)));
+      const uint32_t full_count = two_cta_full_count<Cfg>(args);
 #pragma unroll 1
       for (int s = 0; s < Cfg::kStages; ++s) {
         ptx::mbar_init(bars.full + 8u * s, full_count);
@@ -280,7 +267,8 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   if (tiles == 0) return;
   TVM_FFI_CHECK(num_sms > 0, ValueError) << "SM90 FP4 GEMM: num_sms must be positive";
   CUtensorMap map0, map1;
-  make_a_tmaps(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1, Cfg::kWideRow);
+  make_a_tmaps_rb(args.a, Cfg::kAFmt, epi_gated(Cfg::kEpi), Cfg::kCtaM, &map0, &map1,
+                  ASmem<Cfg>::kRowBytes);
   auto* kernel = fp4_sm90_gemm<Cfg>;
   cudaError_t err = ptx::set_fixed_dyn_smem_cached<kSmem>(kernel);
   TVM_FFI_CHECK(err == cudaSuccess, RuntimeError)
@@ -292,8 +280,9 @@ void launch_fp4_sm90_gemm(const GemmArgs& args, int num_sms, cudaStream_t stream
   int64_t work = tiles;
   if (args.sk.partials != nullptr && args.sk.locks != nullptr && args.sk.max_sk_slots > 0 &&
       args.sk.max_sk_locks > 0) {
-    const int k_tiles = (args.a.k + 127) / 128;
-    const int k_units = Cfg::kK256 ? ((k_tiles & 1) == 0 ? (k_tiles >> 1) : 1) : k_tiles;
+    const int k_tiles_128 = (args.a.k + 127) / 128;
+    const int k_units = Cfg::kK256 ? ((k_tiles_128 & 1) == 0 ? (k_tiles_128 >> 1) : 1)
+                                   : (Cfg::kK64 ? ((args.a.k + 63) / 64) : k_tiles_128);
     constexpr int kMinSingleK = (Cfg::kN <= 16) ? 3 : 4;
     if (k_units >= kMinSingleK) {
       if (tiles < max_grid) {

@@ -45,10 +45,29 @@ inline size_t b_tiles_bytes(int max_tiles, int k, int n, bool q8 = false) {
   return size_t(max_tiles) * size_t((k + 127) / 128) * size_t(n) * (q8 ? 128 : 256);
 }
 
+// Dynamic sort chunk size for routed multi-CTA prep: smaller chunks (256 / 512) increase SM
+// parallelism and collapse prep_scatter to 1-2 rounds on mid-batch sizes (M=256..2048), while
+// keeping num_chunks <= 64 on large batches.
+inline int prep_chunk_size(int64_t total) {
+  if (total <= 8192) return 256;
+  if (total <= 16384) return 512;
+  return kPrepChunk;
+}
+
+// Monotonically non-decreasing upper bound on the chunk count for any routed call with <= total
+// expanded rows, so a workspace sized for max_tokens safely serves every smaller token count.
+inline int64_t prep_workspace_chunks(int64_t total) {
+  if (total <= 0) return 0;
+  int64_t const c_min = (total + 255) / 256;
+  int64_t const c_cap = c_min < 32 ? c_min : 32;
+  int64_t const c_big = (total + kPrepChunk - 1) / kPrepChunk;
+  return c_big > c_cap ? c_big : c_cap;
+}
+
 // Bytes of the prep workspace of a routed prep: int32 per (sort chunk, local expert).
 inline size_t prep_workspace_bytes(int tokens, int top_k, int num_local_experts) {
   int64_t const total = int64_t(tokens) * top_k;
-  int64_t const chunks = (total + kPrepChunk - 1) / kPrepChunk;
+  int64_t const chunks = prep_workspace_chunks(total);
   return size_t(chunks * num_local_experts) * sizeof(int32_t);
 }
 
@@ -71,7 +90,7 @@ inline size_t sk_partials_bytes(int max_tiles, int max_tiles2, int hidden, int i
                                 int n2) {
   const int mt = max_tiles > max_tiles2 ? max_tiles : max_tiles2;
   if (mt <= 0) return 0;
-  const int max_k = ((hidden > inter ? hidden : inter) + 127) / 128;
+  const int max_k = ((hidden > inter ? hidden : inter) + 63) / 64;
   if (max_k < 2) return 0;
   const int max_m = (2 * inter > hidden ? 2 * inter : hidden);
   const size_t max_m_tiles = size_t((max_m + 127) / 128);

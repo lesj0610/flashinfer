@@ -510,7 +510,7 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 // acc += P * 2^(e_w + e_a + c - 254).
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
           bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false, bool K256_ = false,
-          bool TWO_CTA_ = false>
+          bool TWO_CTA_ = false, bool K64_ = false>
 struct Cfg {
   static constexpr int kCtaM = CTA_M_;
   static constexpr int kN = N_;
@@ -526,11 +526,15 @@ struct Cfg {
   // 2 CTAs per SM: non-warp-specialized 256-thread CTA (2 consumer WGs, 128 regs/thread, half
   // dynamic shared memory, grid up to 2 * num_sms).
   static constexpr bool kTwoCta = TWO_CTA_;
+  // K=64 warp-specialized mode: 32B TMA swizzle + 512B 128x4 SF bulk + single SW128 B half,
+  // 4-5 stages (~85-145 KiB SMEM leaving >100 KiB L1 cache for flat gather and doubling G2
+  // Stream-K granularity).
+  static constexpr bool kK64 = K64_;
   static constexpr bool kQ8 = RAW_ && sf_kind(AF_) == SfKind::kUE8M0;
   // 128 weight-code bytes per row and shared-memory stage (K256 FP4, or K128 FP8) instead of 64.
   static constexpr bool kWideRow = kK256 || afmt_fp8(AF_);
 
-  static constexpr int kTileK = kK256 ? 256 : 128;
+  static constexpr int kTileK = kK256 ? 256 : (kK64 ? 64 : 128);
   static constexpr int kConsumerWarpGroups = (kCtaM == 512) ? 4 : 2;
   // kTwoCta uses a non-warp-specialized 256-thread CTA (2 consumer WGs, 128 regs/thread, 2 CTA/SM)
   // so every thread computes wgmma and participates in cp.async B gather without producer warp/reg
@@ -560,13 +564,17 @@ struct Cfg {
 
   static_assert(kCtaM == 128 || kCtaM == 256 || kCtaM == 512, "CTA_M must be 128, 256, or 512");
   static_assert(kN >= 8 && kN <= 256 && (kN % 8) == 0, "N must be a multiple of 8 in [8, 256]");
-  static_assert(!kK256 || (!kTwoCta && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
+  static_assert(!kK256 || (!kTwoCta && !kK64 && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 &&
+                           !kCrossN &&
                            ((kCtaM == 128 && kN <= 32) || (kCtaM == 256 && kN <= 64) ||
                             (kCtaM == 512 && kN <= 16))),
                 "kK256 is kN1 FP16 (128x<=32, 256x<=64, or 512x<=16)");
-  static_assert(!kTwoCta || (kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
+  static_assert(!kTwoCta || (!kK64 && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 && !kCrossN &&
                              (kCtaM == 128 || kCtaM == 256) && kN <= 24),
                 "kTwoCta is kN1 FP16 with CTA_M in {128, 256} and N <= 24");
+  static_assert(!kK64 || (!kK256 && !kTwoCta && kAPath == APath::kN1 && kF16 && !kRaw && !kQ8 &&
+                          !kCrossN && (kCtaM == 256 || kCtaM == 512) && kN >= 16 && kN <= 128),
+                "kK64 is kN1 FP16 with CTA_M in {256, 512} and N in [16, 128]");
   static_assert((!kRaw && !kQ8 && !kCrossN) || (kN & (kN - 1)) == 0,
                 "kRaw, kQ8 and kCrossN require power-of-two N");
   static_assert(!afmt_fp8(AF_) || (kQ8 && kAPath == APath::kN1),
@@ -587,7 +595,7 @@ struct Cfg {
 
 template <class C>
 using WideCfg = Cfg<C::kCtaM, C::kN, C::kStages, C::kAFmt, C::kF16, C::kEpi, C::kAPath, C::kCrossN,
-                    C::kRaw, true, C::kK256, C::kTwoCta>;
+                    C::kRaw, true, C::kK256, C::kTwoCta, C::kK64>;
 
 }  // namespace fp4_sm90
 }  // namespace flashinfer
