@@ -496,6 +496,10 @@ struct FinalizeArgs {
 // ---------------------------------------------------------------------------------------------
 enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 
+// Columns covered by one consumer warp group in GEMM2 (shared by host fused-finalize alignment
+// guard and Epilogue::kWgCols).
+__host__ __device__ constexpr int fin_red_wg_cols(int cta_m) { return cta_m == 128 ? 64 : 128; }
+
 // CROSS_N_: GEMM1 writes GEMM2's B tiles of another n (CrossN); a separate instance, so that a
 // call whose GEMMs share n runs the kernels without it.
 // WIDE_: the weight scale row terms do not fit the 32-bit unit table (a_sf_wide); their own
@@ -508,10 +512,6 @@ enum class APath : uint8_t { kN1 = 0, kN2 = 1 };
 // (or, with MXFP4 weights, MXFP4) activations, e4m3 wgmma m64nNk32 on FP4 codes embedded as they
 // are (E2M1 * 2^-6) and FP8 bytes unchanged, every k32 step an independent partial P,
 // acc += P * 2^(e_w + e_a + c - 254).
-// Columns covered by one consumer warp group in GEMM2 (shared by host fused-finalize alignment
-// guard and Epilogue::kWgCols).
-__host__ __device__ constexpr int fin_red_wg_cols(int cta_m) { return cta_m == 128 ? 64 : 128; }
-
 template <int CTA_M_, int N_, int STAGES_, AFmt AF_, bool F16_, int EPI_, APath AP_ = APath::kN1,
           bool CROSS_N_ = false, bool RAW_ = false, bool WIDE_ = false, bool K256_ = false,
           bool TWO_CTA_ = false, bool K64_ = false>

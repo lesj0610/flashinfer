@@ -1095,8 +1095,9 @@ void fp4_moe_sm90_run(
     CHECK_DEVICE(o, x);
     TVM_FFI_ICHECK(o.dtype() == dl_bfloat16 || o.dtype() == dl_float16)
         << "out must be BF16 or FP16";
-    TVM_FFI_ICHECK(o.size(0) == tokens && o.size(1) >= 1 && o.size(1) <= hidden && o.stride(1) == 1)
-        << "out must be [num_tokens, <= hidden] with unit column stride";
+    TVM_FFI_ICHECK(o.size(0) == tokens && o.size(1) >= 1 && o.size(1) <= hidden &&
+                   o.stride(1) == 1 && o.stride(0) >= o.size(1))
+        << "out must be [num_tokens, <= hidden] with unit column stride and non-overlapping rows";
     if (topk_weights.has_value()) {
       const TensorView w = topk_weights.value();
       CHECK_INPUT(w);
@@ -1276,23 +1277,46 @@ void fp4_moe_sm90_run(
     auto span = [](const TensorView& t) {
       const uintptr_t p = reinterpret_cast<uintptr_t>(t.data_ptr());
       const size_t elem = size_t(t.dtype().bits) * size_t(t.dtype().lanes) / 8;
-      size_t max_off = 0;
+      int64_t lo = 0, hi = 0;
       for (int i = 0; i < t.ndim(); ++i) {
         if (t.size(i) <= 0) return std::pair<uintptr_t, uintptr_t>{p, p};
-        max_off += size_t(t.size(i) - 1) * size_t(t.stride(i));
+        const int64_t delta = (t.size(i) - 1) * t.stride(i);
+        if (delta < 0)
+          lo += delta;
+        else
+          hi += delta;
       }
-      return std::pair<uintptr_t, uintptr_t>{p, p + (max_off + 1) * elem};
+      return std::pair<uintptr_t, uintptr_t>{
+          static_cast<uintptr_t>(intptr_t(p) + lo * intptr_t(elem)),
+          static_cast<uintptr_t>(intptr_t(p) + (hi + 1) * intptr_t(elem))};
     };
     const auto [a0, a1] = span(a);
     const auto [b0, b1] = span(b);
     return a1 <= b0 || b1 <= a0;
   };
   const size_t out_bytes = size_t(tokens) * size_t(hidden) * 2;
-  const bool out_disjoint =
-      out.has_value() && ranges_disjoint(out.value(), x) &&
-      (!x_sf.has_value() || ranges_disjoint(out.value(), x_sf.value())) &&
-      ranges_disjoint(out.value(), topk_ids) &&
-      (!topk_weights.has_value() || ranges_disjoint(out.value(), topk_weights.value()));
+  bool out_disjoint = out.has_value();
+  if (out_disjoint) {
+    const TensorView o = out.value();
+    const TensorView* const req_tensors[] = {&x,     &topk_ids,  &w1_codes,     &w1_sf, &w2_codes,
+                                             &w2_sf, &workspace, &src_permuted, &y};
+    for (const TensorView* t : req_tensors) {
+      if (!ranges_disjoint(o, *t)) {
+        out_disjoint = false;
+        break;
+      }
+    }
+    const Optional<TensorView>* const opt_tensors[] = {
+        &x_sf,      &x_global, &token_scale, &topk_weights, &alpha1, &alpha2, &alpha1_up,
+        &act_x,     &act_y,    &act_z,       &fq_global,    &bias1,  &bias2,  &out_scale1,
+        &fc2_codes, &fc2_sf,   &fc2_tok,     &lora,         &act_out};
+    for (const Optional<TensorView>* t : opt_tensors) {
+      if (out_disjoint && t->has_value() && !ranges_disjoint(o, t->value())) {
+        out_disjoint = false;
+        break;
+      }
+    }
+  }
   const bool g2_fused_fin =
       !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
       out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
@@ -1508,7 +1532,6 @@ void fp4_moe_sm90_run(
 #endif
   }
 
-  // GEMM2: per (token, slot) rows, summed by finalize
   if (g2_fused_fin && !zero_done_in_prep && tokens > 0) {
     const TensorView o = out.value();
     if (o.stride(0) == hidden) {
@@ -1522,6 +1545,7 @@ void fp4_moe_sm90_run(
           << "fused finalize cudaMemset2DAsync";
     }
   }
+  // GEMM2: per (token, slot) rows, summed by finalize
   GemmArgs g2{};
   g2.a = a2;
   g2.b.x = per_token ? at(l.x2_tiles) : at(l.act);

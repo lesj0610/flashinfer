@@ -374,9 +374,9 @@ def sm90_fp4_valid_tactics(
     a_path: int = 0,
     w4a16: bool = False,
 ) -> List[SM90_TACTIC]:
-    """Tactics of ``entry``'s (``"trtllm"``, ``"cutlass"`` or ``"cute_dsl"``) M3 tuple, as
-    ``Sm90Fp4MoeRunner.get_valid_tactics`` reports them (builds the module); TRT-LLM's with
-    ``w4a16`` on its MXFP4 weights."""
+    """Single-shape tactics of ``entry``'s (``"trtllm"``, ``"cutlass"`` or ``"cute_dsl"``) M3
+    tuple (builds the module; excludes per-GEMM pairs emitted by
+    ``Sm90Fp4MoeRunner.get_valid_tactics``); TRT-LLM's with ``w4a16`` on its MXFP4 weights."""
     fmt = (
         AFmt.MXFP4_TRTLLM_SHUFFLED
         if w4a16 and entry == "trtllm"
@@ -873,12 +873,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
                 return False
             if t1[1] != t2[1]:
                 return False
-            try:
-                m1 = self._module_tactics(1)
-                m2 = self._module_tactics(2)
-            except TypeError:
-                m1 = m2 = self._module_tactics()
-            return t1 in m1 and t2 in m2
+            return t1 in self._module_tactics(1) and t2 in self._module_tactics(2)
         return False
 
     def gemm_tactics(
