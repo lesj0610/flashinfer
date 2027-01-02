@@ -2339,9 +2339,9 @@ __device__ __forceinline__ void nonws_two_cta_fast(const GemmArgs& g, const CUte
   }
   const uint32_t selq = sel_q(lane & 3);
   const uint32_t staging = smem + uint32_t(P::kStagingOff);
-  // Thread-0-only 32B SMEM scratch at bars.full2 (unused since !P::kN2): holds tile-invariant
+  // Thread-0-only 32B SMEM scratch past sk_flag_smem (bars.full2 + 0..7): holds tile-invariant
   // SF/B pointers and TMA coordinates so 0 extra registers stay live across the K-loop.
-  const uint32_t t0_smem = bars.full2;
+  const uint32_t t0_smem = bars.full2 + 8u;
 
   ptx::pdl_wait();
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
