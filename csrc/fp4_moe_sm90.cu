@@ -1323,7 +1323,6 @@ void fp4_moe_sm90_run(
         {&w2_sf, w2s_bytes},
         {&workspace, l.total},
         {&src_permuted, size_t(rows) * sizeof(int32_t)},
-        {&y, 0},
     };
     for (const auto& [t, min_b] : req_tensors) {
       if (!ranges_disjoint(o, *t, min_b)) {
@@ -1360,6 +1359,13 @@ void fp4_moe_sm90_run(
       out.value().size(1) == hidden && (hidden % fin_red_wg_cols(static_cast<int>(cta_m2))) == 0 &&
       (hidden % 8) == 0 && (out.value().stride(1) == 1) && (out.value().stride(0) % 8) == 0 &&
       ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) && out_disjoint;
+  if (out.has_value() && !g2_fused_fin) {
+    const TensorView o = out.value();
+    TVM_FFI_ICHECK(ranges_disjoint(o, y) &&
+                   ranges_disjoint(o, src_permuted, size_t(rows) * sizeof(int32_t)) &&
+                   (!topk_weights.has_value() || ranges_disjoint(o, topk_weights.value())))
+        << "out must not alias y, src_permuted, or topk_weights in unfused finalize";
+  }
   prep.x_tiles = g1_fp4_gather ? nullptr : at(l.x_tiles);
   prep.x_flat = g1_fp4_flat ? 1 : 0;
   const bool enable_sk = !localized && !cross && !kModuleRaw && !kModuleQ8 && l.sk_buf_bytes > 0;
