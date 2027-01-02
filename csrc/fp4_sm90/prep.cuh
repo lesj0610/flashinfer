@@ -495,13 +495,17 @@ __global__ void __launch_bounds__(kSortThreads)
 // (an entry's row is its expert's first row plus the number of earlier entries of that expert,
 // whatever the round size), so a small call pays one launch for the routing instead of three.
 constexpr int kRouteWarps = kScanThreads / 32;
-constexpr int kRouteSmallMax = 1024;
+// Stride 34 uint16_t = 68 B = 17 banks (gcd(17, 32) == 1, 4-byte aligned): eliminates the
+// 16-way SMEM bank conflict when 32 lanes in a warp index wc[e * stride + warp] across distinct e.
+constexpr int kRouteWcStride = kRouteWarps + 2;
+constexpr int kRouteSmallMax = 2048;
 constexpr int kRouteTinyThreads = 128;
 constexpr int kRouteTinyWarps = kRouteTinyThreads / 32;
 constexpr int kRouteTinyMax = 256;
 // An expert's rows (low 16 bits) and tiles (high 16 bits) are scanned together: the rows sum to at
 // most kRouteSmallMax, so they never carry into the tiles.
 static_assert(kRouteSmallMax < (1 << 16), "the packed row and tile counts have 16 bits each");
+static_assert(kScanThreads <= 32767, "local expert index fits in int16_t");
 static_assert(kRouteTinyMax <= kRouteSmallMax, "tiny routing is a subset of small routing");
 using RouteScan = cub::BlockScan<int, kScanThreads>;
 using RouteTinyScan = cub::BlockScan<int, kRouteTinyThreads>;
@@ -509,9 +513,10 @@ using RouteTinyScan = cub::BlockScan<int, kRouteTinyThreads>;
 // has to cover it together with the dynamic part.
 constexpr size_t kRouteStaticSmem = sizeof(typename RouteScan::TempStorage) + 64;
 
-inline size_t route_small_smem_bytes(int num_local_experts) {
+inline size_t route_small_smem_bytes(int num_local_experts, int total) {
   return size_t(num_local_experts) * 2 * sizeof(int) +
-         size_t(num_local_experts) * kRouteWarps * sizeof(uint16_t);
+         size_t(num_local_experts) * kRouteWcStride * sizeof(uint16_t) +
+         size_t(total) * sizeof(uint16_t);
 }
 
 // Compact 128-thread (4-warp) single-CTA routing for small batches (total <= kRouteTinyMax,
@@ -634,16 +639,21 @@ __global__ void __launch_bounds__(kRouteTinyThreads) prep_route_tiny(PrepArgs a,
   }
   ptx::pdl_launch_dependents();
 }
-// Single-pass zero-atomic 1024-thread routing for total <= kRouteSmallMax (1024): reads each
-// topk_id once, records per-warp counts in uint16_t[E][32] via __match_any_sync (zero SMEM
-// atomics), scans per-expert warp prefixes + totals, runs one BlockScan, and scatters in 3
-// __syncthreads() total.
+// Single-pass zero-atomic 1024-thread routing for total <= kRouteSmallMax (2048): assigns each
+// warp a contiguous range of 32 * kPasses flat entries so one warp-prefix scan over
+// uint16_t[E][kRouteWcStride] preserves strict ascending flat order bit-identical to the 3-kernel
+// path, stages permuted_src in SMEM for coalesced global writes, and uses 0 SMEM atomics.
+template <int kPasses>
 __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int total) {
+  static_assert(kPasses == 1 || kPasses == 2, "kPasses must be 1 or 2");
   if (blockIdx.x > 0) {
     ptx::pdl_wait();
-    // Split 1024 threads into 8 independent 128-thread sub-groups (8 tokens per CTA).
-    int const tok = (int(blockIdx.x) - 1) * 8 + (threadIdx.x >> 7);
-    if (tok < a.tokens) prep_fp4_flat_row(a, tok, threadIdx.x & 127, 128);
+    // Split 1024 threads into 8 independent 128-thread sub-groups (8 tokens per CTA, grid-stride).
+    int const stride_tok = (int(gridDim.x) - 1) * 8;
+    for (int tok = (int(blockIdx.x) - 1) * 8 + (threadIdx.x >> 7); tok < a.tokens;
+         tok += stride_tok) {
+      prep_fp4_flat_row(a, tok, threadIdx.x & 127, 128);
+    }
     ptx::pdl_launch_dependents();
     return;
   }
@@ -653,23 +663,55 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
   int const E = a.num_local_experts, n = a.n;
   int* const run = smem;            // [E] expert count, then first expanded row
   int* const tile_base = smem + E;  // [E] first tile of each expert
-  uint16_t* const wc = reinterpret_cast<uint16_t*>(smem + 2 * E);  // [E][kRouteWarps]
+  uint16_t* const wc = reinterpret_cast<uint16_t*>(smem + 2 * E);  // [E][kRouteWcStride]
+  // Stage permuted_src scatter in SMEM (uint16_t flat < kRouteSmallMax) then flush coalesced.
+  uint16_t* const s_perm = wc + E * kRouteWcStride;
   int const tid = threadIdx.x;
   int const warp = tid >> 5, lane = tid & 31;
   uint32_t* const wc32 = reinterpret_cast<uint32_t*>(wc);
-  int const wc_words = (E * kRouteWarps) >> 1;
-  for (int i = tid; i < wc_words; i += kScanThreads) wc32[i] = 0u;
+  int const wc_words = (E * kRouteWcStride) >> 1;
   ptx::pdl_wait();  // launched with PDL: topk_ids may come from the preceding kernel
+  // Overlap all coalesced topk_ids loads with SMEM wc zeroing + first __syncthreads().
+  int e_vals[kPasses];
+  if constexpr (kPasses == 1) {
+    e_vals[0] = tid < total ? local_expert(a, tid) : -1;
+  } else {
+    int const warp_base = warp * (32 * kPasses);
+#pragma unroll
+    for (int r = 0; r < kPasses; ++r) {
+      int const flat = warp_base + r * 32 + lane;
+      e_vals[r] = flat < total ? local_expert(a, flat) : -1;
+    }
+  }
+  for (int i = tid; i < wc_words; i += kScanThreads) wc32[i] = 0u;
   __syncthreads();
 
-  int const e0 = tid < total ? local_expert(a, tid) : -1;
-  unsigned const peers = __match_any_sync(0xffffffffu, e0);
-  int const rk0 = __popc(peers & ((1u << lane) - 1u));
-  if (e0 >= 0 && rk0 == 0) wc[e0 * kRouteWarps + warp] = uint16_t(__popc(peers));
+  uint32_t packed_rk[kPasses];
+  if constexpr (kPasses == 1) {
+    int const e0 = e_vals[0];
+    unsigned const peers = __match_any_sync(0xffffffffu, e0);
+    int const rk0 = __popc(peers & ((1u << lane) - 1u));
+    if (e0 >= 0 && rk0 == 0) wc[e0 * kRouteWcStride + warp] = uint16_t(__popc(peers));
+    packed_rk[0] = uint32_t(uint16_t(e0)) | (uint32_t(uint16_t(rk0)) << 16);
+  } else {
+#pragma unroll
+    for (int r = 0; r < kPasses; ++r) {
+      int const e = e_vals[r];
+      unsigned const peers = __match_any_sync(0xffffffffu, e);
+      int const in_rk = __popc(peers & ((1u << lane) - 1u));
+      int const prev = (r > 0 && e >= 0) ? int(wc[e * kRouteWcStride + warp]) : 0;
+      if (r > 0) __syncwarp();
+      if (e >= 0 && in_rk == 0) {
+        wc[e * kRouteWcStride + warp] = uint16_t(prev + __popc(peers));
+      }
+      if (r + 1 < kPasses) __syncwarp();
+      packed_rk[r] = uint32_t(uint16_t(e)) | (uint32_t(uint16_t(prev + in_rk)) << 16);
+    }
+  }
   __syncthreads();
 
   for (int ee = warp; ee < E; ee += kRouteWarps) {
-    uint16_t* const row = wc + ee * kRouteWarps;
+    uint16_t* const row = wc + ee * kRouteWcStride;
     int const v = int(row[lane]);
     int inc = v;
 #pragma unroll
@@ -714,12 +756,35 @@ __global__ void __launch_bounds__(kScanThreads) prep_route_small(PrepArgs a, int
     if (a.tile_expert) a.tile_expert[t] = e;
     if (a.tile_n0) a.tile_n0[t] = run[e] + (t - tile_base[e]) * n;
   }
-  int p = -1;
-  if (e0 >= 0) {
-    p = run[e0] + int(wc[e0 * kRouteWarps + warp]) + rk0;
-    a.permuted_src[p] = tid;
+  int const routed_cnt = total_rt & 0xffff;
+  if constexpr (kPasses == 1) {
+    int const e0 = int(int16_t(packed_rk[0] & 0xFFFFu));
+    int const rk0 = int(packed_rk[0] >> 16);
+    int p = -1;
+    if (e0 >= 0) {
+      p = run[e0] + int(wc[e0 * kRouteWcStride + warp]) + rk0;
+      s_perm[p - lead] = uint16_t(tid);
+    }
+    if (tid < total) a.src_permuted[tid] = p;
+  } else {
+    int const warp_base = warp * (32 * kPasses);
+#pragma unroll
+    for (int r = 0; r < kPasses; ++r) {
+      int const flat = warp_base + r * 32 + lane;
+      int const e = int(int16_t(packed_rk[r] & 0xFFFFu));
+      int const rk = int(packed_rk[r] >> 16);
+      int p = -1;
+      if (e >= 0) {
+        p = run[e] + int(wc[e * kRouteWcStride + warp]) + rk;
+        s_perm[p - lead] = uint16_t(flat);
+      }
+      if (flat < total) a.src_permuted[flat] = p;
+    }
   }
-  if (tid < total) a.src_permuted[tid] = p;
+  __syncthreads();
+  for (int i = tid; i < routed_cnt; i += kScanThreads) {
+    a.permuted_src[lead + i] = int(s_perm[i]);
+  }
   if (a.zero_out != nullptr && a.x_flat == 0) {
     uint4 const zero = make_uint4(0u, 0u, 0u, 0u);
     int const cols_v = a.k >> 3;
@@ -1233,7 +1298,7 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
     FLASHINFER_CHECK(chunks == 0 || a.workspace != nullptr, "fp4_sm90 prep: workspace");
     size_t const count_smem = size_t(E) * sizeof(int);
     size_t const scatter_smem = size_t(E) * (1 + kSortWarps) * sizeof(int);
-    size_t const route_smem = route_small_smem_bytes(E);
+    size_t const route_smem = route_small_smem_bytes(E, total);
     size_t const route_tiny_smem = size_t(E) * (2 + kRouteTinyWarps) * sizeof(int);
     if (total <= kRouteTinyMax && !cross && E <= kRouteTinyThreads) {
       fused_x_flat = (a.x_flat != 0 && a.tokens > 0);
@@ -1245,13 +1310,22 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
                        "fp4_sm90 prep: tiny route launch failed: ", cudaGetErrorString(err));
     } else if (total <= kRouteSmallMax && !cross && E <= kScanThreads && route_smem <= 96 * 1024) {
       fused_x_flat = (a.x_flat != 0 && a.tokens > 0);
-      int const grid_small = fused_x_flat ? (1 + (a.tokens + 7) / 8) : 1;
-      set_smem(prep_route_small, route_smem + kRouteStaticSmem);
-      cudaError_t const err =
-          ptx::launch_kernel_pdl(prep_route_small, dim3(grid_small), dim3(kScanThreads), route_smem,
-                                 stream, true, a, total);
-      FLASHINFER_CHECK(err == cudaSuccess,
-                       "fp4_sm90 prep: route launch failed: ", cudaGetErrorString(err));
+      int const flat_ctas = fused_x_flat ? std::min((a.tokens + 7) / 8, 256) : 0;
+      int const grid_small = 1 + flat_ctas;
+      auto launch_small = [&](auto passes_tag) {
+        constexpr int kP = decltype(passes_tag)::value;
+        set_smem(prep_route_small<kP>, route_smem + kRouteStaticSmem);
+        cudaError_t const err =
+            ptx::launch_kernel_pdl(prep_route_small<kP>, dim3(grid_small), dim3(kScanThreads),
+                                   route_smem, stream, true, a, total);
+        FLASHINFER_CHECK(err == cudaSuccess,
+                         "fp4_sm90 prep: route launch failed: ", cudaGetErrorString(err));
+      };
+      if (total <= 1024) {
+        launch_small(std::integral_constant<int, 1>{});
+      } else {
+        launch_small(std::integral_constant<int, 2>{});
+      }
     } else {
       if (chunks > 0) {
         set_smem(prep_count, count_smem);
