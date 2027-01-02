@@ -67,7 +67,7 @@ struct SmemPlan {
   static constexpr int kStageBytes = (kBOff + kBBytes + kSaBytes + 1023) / 1024 * 1024;
   static constexpr int kStagingOff = Cfg::kStages * kStageBytes;
   static constexpr int kBarsPerStage = kN2 ? 3 : 2;
-  static constexpr int kBarBytes = Cfg::kStages * kBarsPerStage * 8 + 8;
+  static constexpr int kBarBytes = Cfg::kStages * kBarsPerStage * 8 + 8 + (Cfg::kTwoCta ? 32 : 0);
   // (n2) re-staging lag in iterations (see above).
   static constexpr int kLag = Cfg::kStages >= 3 ? Cfg::kStages - 2 : 0;
 };
@@ -2270,7 +2270,7 @@ __device__ __forceinline__ void b_gather_256(const BSrc& b, uint32_t dst, int n0
   }
 }
 
-enum class TwoCtaMode : uint8_t { kTmaBulk = 0, kTmaFlat = 1, kTmaFp4 = 2, kFallback = 3 };
+enum class TwoCtaMode : uint8_t { kTmaBulk = 0, kTmaFlat = 1, kFallback = 2 };
 
 template <class Cfg>
 __device__ __forceinline__ TwoCtaMode two_cta_mode(const GemmArgs& g) {
@@ -2283,9 +2283,6 @@ __device__ __forceinline__ TwoCtaMode two_cta_mode(const GemmArgs& g) {
       if (g.b.tiled == 1) return TwoCtaMode::kTmaBulk;
       if constexpr (!epi_gemm2(Cfg::kEpi)) {
         if (g.b.tiled == 3) return TwoCtaMode::kTmaFlat;
-        if constexpr (kFp4Gather<Cfg>) {
-          if (g.b.tiled == 2) return TwoCtaMode::kTmaFp4;
-        }
       }
     }
   }
@@ -2297,7 +2294,6 @@ __device__ __forceinline__ uint32_t two_cta_full_count(const GemmArgs& g) {
   const TwoCtaMode mode = two_cta_mode<Cfg>(g);
   if (mode == TwoCtaMode::kTmaBulk) return 1u;
   if (mode == TwoCtaMode::kTmaFlat) return 1u + (Cfg::kN == 8 ? 128u : 256u);
-  if (mode == TwoCtaMode::kTmaFp4) return 1u + 128u;
   constexpr bool kGated = epi_gated(Cfg::kEpi);
   constexpr bool kCanSfBulk = (Cfg::kAPath == APath::kN1) && !Cfg::kQ8 && !Cfg::kRaw &&
                               (Cfg::kAFmt == AFmt::kNvfp4Swz128x4);
@@ -2311,10 +2307,10 @@ __device__ __forceinline__ uint32_t two_cta_full_count(const GemmArgs& g) {
   return 1u + (need_cp ? 256u : 0u) + (need_sts ? 256u : 0u);
 }
 
-template <class Cfg, TwoCtaMode kMode>
-__device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const CUtensorMap* map0,
-                                                        const CUtensorMap* map1, uint32_t smem,
-                                                        const Bars& bars, int tid) {
+template <class Cfg>
+__device__ __forceinline__ void nonws_two_cta_fast(const GemmArgs& g, const CUtensorMap* map0,
+                                                   const CUtensorMap* map1, uint32_t smem,
+                                                   const Bars& bars, int tid, TwoCtaMode mode) {
   using P = SmemPlan<Cfg>;
   using Epi = Epilogue<EpiCfg<Cfg>>;
   constexpr AFmt kF = Cfg::kAFmt;
@@ -2323,12 +2319,352 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
   constexpr bool kGated = epi_gated(Cfg::kEpi);
   constexpr bool kUseEmptyBar = (Cfg::kStages >= 4);
   constexpr int kPref = kUseEmptyBar ? (Cfg::kStages - 2) : (Cfg::kStages - 1);
-  constexpr bool kIsBulk = (kMode == TwoCtaMode::kTmaBulk);
-  constexpr bool kIsFlat = (kMode == TwoCtaMode::kTmaFlat);
-  constexpr bool kIsFp4 = (kMode == TwoCtaMode::kTmaFp4);
-  constexpr bool kIsFallback = (kMode == TwoCtaMode::kFallback);
-  constexpr bool kFixedSfBulk = !kIsFallback;
   constexpr int kFlatThreads = (kN == 8) ? 128 : 256;
+  static_assert(!Cfg::kK256 && !Cfg::kK64 && (Cfg::kCtaM == 128 || Cfg::kCtaM == 256),
+                "non-WS 2-CTA loop targets K=128 with CTA_M in {128, 256}");
+  static_assert(!P::kN2, "non-WS 2-CTA loop requires kAPath != kN2");
+  using Mma = ptx::WgmmaRS<kN, true>;
+
+  const int wg = tid >> 7;
+  const int warp = (tid >> 5) & 3;
+  const int lane = tid & 31;
+  const bool is_warp0 = (wg == 0 && warp == 0);
+  const bool is_flat = !epi_gemm2(Cfg::kEpi) && (mode == TwoCtaMode::kTmaFlat);
+  const bool a_halves = kGated && (a_code_load(g.a, kF, kGated) == ACodeLoad::kTmaHalves);
+
+  AFragRows fr[kM64];
+#pragma unroll
+  for (int mi = 0; mi < kM64; ++mi) {
+    fr[mi] = a_frag_init<Cfg>(g.a.pair, g.a.pair_g, wg * kM64 + mi, warp, lane, true);
+  }
+  const uint32_t selq = sel_q(lane & 3);
+  const uint32_t staging = smem + uint32_t(P::kStagingOff);
+  // Thread-0-only 32B SMEM scratch at bars.full2 (unused since !P::kN2): holds tile-invariant
+  // SF/B pointers and TMA coordinates so 0 extra registers stay live across the K-loop.
+  const uint32_t t0_smem = bars.full2;
+
+  ptx::pdl_wait();
+  const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
+  const int k_tiles = (g.a.k + 127) / 128;
+  const int b_k_tiles = (g.b.k + 127) / 128;
+  const int total = sched_n_tiles(g.sched) * m_tiles;
+  if (is_warp0 && ptx::elect_one_sync()) {
+    ptx::prefetch_tmap(map0);
+    if constexpr (kGated) {
+      if (a_halves) ptx::prefetch_tmap(map1);
+    }
+  }
+
+  const uint32_t tx = uint32_t(ASmem<Cfg>::kCodeBytes) + a_sf_bulk_tx<Cfg>(g.a) +
+                      (is_flat ? 0u : uint32_t(P::kBBytes));
+  const SkPlan plan = make_sk_plan<Cfg::kN, 128>(total, k_tiles, g.sk, true);
+  int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
+
+  auto prep_meta = [&](const TileInfo& ti, uint32_t& m_off0, uint32_t& m_off1) {
+    if (is_warp0 && ptx::elect_one_sync()) {
+      const int64_t row_blk_stride = int64_t((a_sf_cols(g.a, kF) + 3) / 4) * 512;
+      const uint8_t* ebase = g.a.sf + int64_t(ti.e) * g.a.sf_expert_stride;
+      const uint8_t* sf0 = nullptr;
+      const uint8_t* sf1 = nullptr;
+      if constexpr (ASmem<Cfg>::kSfHalfPair128) {
+        if (g.a.pair == Pair::kUpGateHalves) {
+          sf0 = ebase + int64_t((ti.m0 >> 1) >> 7) * row_blk_stride;
+          sf1 = ebase + int64_t((g.a.half_rows + (ti.m0 >> 1)) >> 7) * row_blk_stride;
+        } else {
+          sf0 = ebase + int64_t(ti.m0 >> 7) * row_blk_stride;
+        }
+      } else if constexpr (Cfg::kCtaM == 256) {
+        int b0 = ti.m0 >> 7;
+        int b1 = b0 + 1;
+        if constexpr (kGated) {
+          if (g.a.pair == Pair::kUpGateHalves) {
+            b0 = (ti.m0 >> 1) >> 7;
+            b1 = (g.a.half_rows + (ti.m0 >> 1)) >> 7;
+          }
+        }
+        sf0 = ebase + int64_t(b0) * row_blk_stride;
+        sf1 = ebase + int64_t(b1) * row_blk_stride;
+      } else {
+        sf0 = ebase + int64_t(ti.m0 >> 7) * row_blk_stride;
+      }
+      const uint64_t p0 = reinterpret_cast<uint64_t>(sf0);
+      const uint64_t p1 = reinterpret_cast<uint64_t>(sf1);
+      ptx::sts64(t0_smem, uint32_t(p0), uint32_t(p0 >> 32));
+      ptx::sts64(t0_smem + 8u, uint32_t(p1), uint32_t(p1 >> 32));
+      if (!is_flat) {
+        const uint64_t pb = reinterpret_cast<uint64_t>(
+            static_cast<const uint8_t*>(g.b.x) + b_tile_byte(ti.t, b_k_tiles, 0, 0, kN, 0, 0));
+        ptx::sts64(t0_smem + 16u, uint32_t(pb), uint32_t(pb >> 32));
+      }
+      const int a_m_coord = a_halves ? (ti.m0 >> 1) : ti.m0;
+      ptx::sts64(t0_smem + 24u, uint32_t(a_m_coord), uint32_t(ti.e));
+    }
+    if constexpr (!epi_gemm2(Cfg::kEpi) && !Cfg::kRaw && !Cfg::kQ8) {
+      m_off0 = m_off1 = 0xFFFFFFFFu;
+      if (is_flat && (kFlatThreads == 256 || wg == 0)) {
+        const uint32_t row_bytes = uint32_t(g.b.x_ld) * 2u;
+        const int nb = tid >> 4;
+        if (nb < ti.n_valid) {
+          const int tok = __ldg(g.b.permuted_src + ti.n0 + nb) / g.b.top_k;
+          if (tok >= 0) m_off0 = uint32_t(tok) * row_bytes;
+        }
+        if constexpr (kN > 16) {
+          if (nb + 16 < ti.n_valid) {
+            const int tok = __ldg(g.b.permuted_src + ti.n0 + nb + 16) / g.b.top_k;
+            if (tok >= 0) m_off1 = uint32_t(tok) * row_bytes;
+          }
+        }
+      }
+    }
+  };
+
+  auto issue_tma_and_sf = [&](uint32_t st, uint32_t full, int kt) {
+    const uint2 mc_e = ptx::lds64(t0_smem + 24u);
+    const int a_m_coord = int(mc_e.x);
+    const int e = int(mc_e.y);
+    constexpr int kStep = ASmem<Cfg>::kRowBytes;
+    const int k_byte = kt * kStep;
+    if constexpr (kGated) {
+      if (a_halves) {
+        ptx::tma_3d(st, map0, k_byte, a_m_coord, e, full);
+        ptx::tma_3d(st + uint32_t(Cfg::kCtaM / 2) * uint32_t(kStep), map1, k_byte, a_m_coord, e,
+                    full);
+      } else {
+        ptx::tma_3d(st, map0, k_byte, a_m_coord, e, full);
+      }
+    } else {
+      ptx::tma_3d(st, map0, k_byte, a_m_coord, e, full);
+    }
+    const int64_t sf_off = int64_t(kt) * 1024;
+    const uint2 p0 = ptx::lds64(t0_smem);
+    const uint8_t* sf0 = reinterpret_cast<const uint8_t*>(uint64_t(p0.x) | (uint64_t(p0.y) << 32));
+    ptx::bulk_g2s(st + uint32_t(ASmem<Cfg>::kSfOff), sf0 + sf_off, 1024u, full);
+    if constexpr (Cfg::kCtaM == 256) {
+      const uint2 p1 = ptx::lds64(t0_smem + 8u);
+      const uint8_t* sf1 =
+          reinterpret_cast<const uint8_t*>(uint64_t(p1.x) | (uint64_t(p1.y) << 32));
+      ptx::bulk_g2s(st + uint32_t(ASmem<Cfg>::kSfOff + 1024), sf1 + sf_off, 1024u, full);
+    } else if constexpr (ASmem<Cfg>::kSfHalfPair128) {
+      const uint2 p1 = ptx::lds64(t0_smem + 8u);
+      const uint64_t u1 = uint64_t(p1.x) | (uint64_t(p1.y) << 32);
+      if (u1 != 0u) {
+        ptx::bulk_g2s(st + uint32_t(ASmem<Cfg>::kSfOff + 1024),
+                      reinterpret_cast<const uint8_t*>(u1) + sf_off, 1024u, full);
+      }
+    }
+  };
+
+  auto issue_stage = [&](auto flat_c, int it_target, uint32_t m_off0, uint32_t m_off1, int kt) {
+    constexpr bool kFlat = decltype(flat_c)::value;
+    const int s = it_target % Cfg::kStages;
+    [[maybe_unused]] const uint32_t ph_t = uint32_t(it_target / Cfg::kStages) & 1u;
+    const uint32_t st = smem + uint32_t(s * P::kStageBytes);
+    const uint32_t full = bars.full + 8u * s;
+    [[maybe_unused]] const uint32_t empty = bars.empty + 8u * s;
+    if constexpr (!kFlat) {
+      if (is_warp0 && ptx::elect_one_sync()) {
+        if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
+        ptx::mbar_arrive_expect_tx(full, tx);
+        issue_tma_and_sf(st, full, kt);
+        const uint2 pb = ptx::lds64(t0_smem + 16u);
+        const uint8_t* b_base =
+            reinterpret_cast<const uint8_t*>(uint64_t(pb.x) | (uint64_t(pb.y) << 32));
+        ptx::bulk_g2s(st + uint32_t(P::kBOff), b_base + int64_t(kt) * int64_t(P::kBBytes),
+                      uint32_t(P::kBBytes), full);
+      }
+    } else {
+      if (kFlatThreads == 256 || wg == 0) {
+        if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
+        if (is_warp0 && ptx::elect_one_sync()) {
+          ptx::mbar_arrive_expect_tx(full, tx);
+          issue_tma_and_sf(st, full, kt);
+        }
+        b_gather_moe_256<Cfg>(g.b, st + uint32_t(P::kBOff), m_off0, m_off1, kt, tid);
+        ptx::cp_async_arrive_noinc(full);
+      }
+    }
+  };
+
+  auto prefetch_tile = [&](int it0, const SkTask& task, uint32_t m_off0, uint32_t m_off1) {
+    const int n_kt = task.kt_end - task.kt_start;
+    const int n_pref = n_kt < kPref ? n_kt : kPref;
+    if constexpr (epi_gemm2(Cfg::kEpi)) {
+#pragma unroll 1
+      for (int p = 0; p < n_pref; ++p) {
+        issue_stage(std::false_type{}, it0 + p, m_off0, m_off1, task.kt_start + p);
+      }
+    } else {
+      if (!is_flat) {
+#pragma unroll 1
+        for (int p = 0; p < n_pref; ++p) {
+          issue_stage(std::false_type{}, it0 + p, m_off0, m_off1, task.kt_start + p);
+        }
+      } else {
+#pragma unroll 1
+        for (int p = 0; p < n_pref; ++p) {
+          issue_stage(std::true_type{}, it0 + p, m_off0, m_off1, task.kt_start + p);
+        }
+      }
+    }
+  };
+
+  SkTask cur_task;
+  if (!sk_pop_task(plan, k_tiles, dp_tile, sk_cur, cur_task)) {
+    ptx::pdl_launch_dependents();
+    return;
+  }
+  TileInfo cur_ti = tile_info<Cfg>(g, cur_task.tile, m_tiles);
+  uint32_t cur_mo0 = 0xFFFFFFFFu, cur_mo1 = 0xFFFFFFFFu;
+  prep_meta(cur_ti, cur_mo0, cur_mo1);
+
+  int it = 0;
+  prefetch_tile(it, cur_task, cur_mo0, cur_mo1);
+  __syncwarp();
+
+  float acc[Cfg::kAccPerThread];
+  uint32_t areg[2][kM64][4];
+
+  auto run_k_loop = [&](auto flat_c, int n_kt, uint32_t sf_sub) {
+    constexpr bool kFlat = decltype(flat_c)::value;
+    constexpr int kChBuf2 = (kN <= 16) ? 2 : 1;
+    constexpr bool kRecomp2 = (kChBuf2 == 1);
+#pragma unroll 1
+    for (int k = 0; k < n_kt; ++k, ++it) {
+      const int s_stage = it % Cfg::kStages;
+      const uint32_t ph = uint32_t(it / Cfg::kStages) & 1u;
+      const uint32_t st = smem + uint32_t(s_stage * P::kStageBytes);
+      ptx::mbar_wait(bars.full + 8u * s_stage, ph);
+      const uint32_t b_st = st + uint32_t(P::kBOff);
+
+      uint32_t sf[kM64][4];
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], true, 0, sf_sub);
+
+      uint4 ch[kChBuf2][kM64][2];
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) {
+        a_load_chunk<kRecomp2>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
+      }
+
+#pragma unroll
+      for (int mi = 0; mi < kM64; ++mi) {
+        if constexpr (kChBuf2 == 2) {
+          a_load_chunk<false>(st, fr[mi], 1, ch[1][mi][0], ch[1][mi][1]);
+        }
+        const uint32_t p = p_from_rows(ch[0][mi][0], ch[0][mi][1], 0, selq);
+        dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], 0)), areg[0][mi]);
+      }
+
+      ptx::wgmma_wait<0>();
+      if constexpr (kFlat) ptx::fence_proxy_async_smem();
+      if constexpr (kUseEmptyBar) {
+        if (k > 0 && ptx::elect_one_sync()) {
+          ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
+        }
+      }
+      if (k + kPref < n_kt) {
+        if constexpr (!kUseEmptyBar) {
+          if (k > 0) __syncthreads();
+        }
+        issue_stage(flat_c, it + kPref, cur_mo0, cur_mo1, cur_task.kt_start + k + kPref);
+      }
+      const uint32_t b_lo0 = __shfl_sync(0xFFFFFFFFu, ptx::b_desc_lo<kN>(b_st, 0), 0);
+      const uint32_t b_lo1 = b_lo0 + uint32_t((kN * 128) >> 4);
+
+      static_for<0, 8>([&](auto step) {
+        constexpr int s = decltype(step)::value;
+        if constexpr (kChBuf2 == 2 && (s & 1) == 0 && s > 0 && s < 6) {
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            a_load_chunk<false>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
+                                ch[((s >> 1) + 1) & 1][mi][1]);
+          }
+        } else if constexpr (kChBuf2 == 1 && (s & 1) == 0 && s > 0) {
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            a_load_chunk<true>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
+          }
+        }
+        if constexpr (s > 0) {
+          constexpr int cbuf = kChBuf2 == 1 ? 0 : ((s >> 1) & 1);
+#pragma unroll
+          for (int mi = 0; mi < kM64; ++mi) {
+            const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+            dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
+          }
+        }
+        const uint64_t desc =
+            ptx::make_b_desc_from_lo((s < 4 ? b_lo0 : b_lo1) + uint32_t((s & 3) * 2));
+        ptx::wgmma_fence();
+        static_for<0, kM64>([&](auto mi_c) {
+          constexpr int mi = decltype(mi_c)::value;
+          Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
+        });
+        ptx::wgmma_commit();
+        ptx::wgmma_wait<1>();
+      });
+    }
+  };
+
+#pragma unroll 1
+  while (true) {
+#pragma unroll
+    for (int i = 0; i < Cfg::kAccPerThread; ++i) acc[i] = 0.f;
+    ptx::fence_operands(acc);
+    const int n_kt = cur_task.kt_end - cur_task.kt_start;
+    const uint32_t sf_sub = a_sf_sub<Cfg>(g.a, true, cur_ti.m0);
+    if constexpr (epi_gemm2(Cfg::kEpi)) {
+      run_k_loop(std::false_type{}, n_kt, sf_sub);
+    } else {
+      if (!is_flat) {
+        run_k_loop(std::false_type{}, n_kt, sf_sub);
+      } else {
+        run_k_loop(std::true_type{}, n_kt, sf_sub);
+      }
+    }
+    ptx::wgmma_wait<0>();
+    ptx::fence_operands(acc);
+    if constexpr (kUseEmptyBar) {
+      if (ptx::elect_one_sync()) {
+        ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
+      }
+    }
+    const TileInfo epi_ti = cur_ti;
+    const SkTask epi_task = cur_task;
+    const bool has_next = sk_pop_task(plan, k_tiles, dp_tile, sk_cur, cur_task);
+    if (has_next) {
+      cur_ti = tile_info<Cfg>(g, cur_task.tile, m_tiles);
+      prep_meta(cur_ti, cur_mo0, cur_mo1);
+      if constexpr (!kUseEmptyBar) __syncthreads();
+      prefetch_tile(it, cur_task, cur_mo0, cur_mo1);
+    } else if (is_warp0 && ptx::elect_one_sync()) {
+      ptx::pdl_launch_dependents();
+    }
+    if (sk_reduce_consumers<Cfg>(g, plan, epi_task, total, k_tiles, epi_ti.n_valid, acc, smem, wg,
+                                 warp, lane)) {
+      Epi::apply(acc, g, epi_ti.e, epi_ti.m0, epi_ti.t, epi_ti.n0, epi_ti.n_valid, wg, warp, lane,
+                 staging);
+    }
+    __syncwarp();
+    if (!has_next) break;
+  }
+  if constexpr (!epi_gemm2(Cfg::kEpi)) {
+    if (is_flat && (kFlatThreads == 256 || wg == 0)) ptx::cp_async_wait_all();
+  }
+}
+
+template <class Cfg>
+__device__ __forceinline__ void nonws_two_cta_fallback(const GemmArgs& g, const CUtensorMap* map0,
+                                                       const CUtensorMap* map1, uint32_t smem,
+                                                       const Bars& bars, int tid) {
+  using P = SmemPlan<Cfg>;
+  using Epi = Epilogue<EpiCfg<Cfg>>;
+  constexpr AFmt kF = Cfg::kAFmt;
+  constexpr int kN = Cfg::kN;
+  constexpr int kM64 = Cfg::kM64PerWarpGroup;
+  constexpr bool kGated = epi_gated(Cfg::kEpi);
+  constexpr bool kUseEmptyBar = (Cfg::kStages >= 4);
+  constexpr int kPref = kUseEmptyBar ? (Cfg::kStages - 2) : (Cfg::kStages - 1);
   using Mma = ptx::WgmmaRS<kN, true>;
 
   const int wg = tid >> 7;
@@ -2337,21 +2673,15 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
 
   const ACodeLoad cmode = a_code_load(g.a, kF, kGated);
   const bool a_halves = cmode == ACodeLoad::kTmaHalves;
-  [[maybe_unused]] const ASfLoad smode = kFixedSfBulk ? ASfLoad::kCp4 : a_sf_load(g.a, kF);
-  [[maybe_unused]] const bool a_tma = kFixedSfBulk ? true : a_code_load_is_tma(cmode);
-  const bool sf_bulk =
-      kFixedSfBulk ? true : (a_tma && a_sf_bulk_ok(g.a, kF, kGated, Cfg::kCtaM, Cfg::kN));
-  [[maybe_unused]] const bool b_bulk = kIsBulk ? true : (kIsFallback && (g.b.tiled == 1));
-  [[maybe_unused]] const bool b_moe_flat =
-      kIsFlat ? true : (kIsFallback && !Cfg::kRaw && !Cfg::kQ8 && (g.b.tiled == 3));
-  [[maybe_unused]] const bool b_fp4 =
-      kIsFp4 ? true : (kIsFallback && kFp4Gather<Cfg> && (g.b.tiled == 2));
-  [[maybe_unused]] const bool need_cp =
-      kIsFlat ? true : (kIsFallback && (!a_tma || !sf_bulk || !b_bulk));
-  [[maybe_unused]] const bool need_sts =
-      kIsFallback && ((!sf_bulk && smode == ASfLoad::kBytes) || b_fp4);
-  [[maybe_unused]] const bool need_b_proxy_fence =
-      kIsFlat ? true : (kIsFallback && !b_bulk && !b_fp4);
+  const ASfLoad smode = a_sf_load(g.a, kF);
+  const bool a_tma = a_code_load_is_tma(cmode);
+  const bool sf_bulk = a_tma && a_sf_bulk_ok(g.a, kF, kGated, Cfg::kCtaM, Cfg::kN);
+  const bool b_bulk = (g.b.tiled == 1);
+  const bool b_moe_flat = !Cfg::kRaw && !Cfg::kQ8 && (g.b.tiled == 3);
+  const bool b_fp4 = kFp4Gather<Cfg> && (g.b.tiled == 2);
+  const bool need_cp = !a_tma || !sf_bulk || !b_bulk;
+  const bool need_sts = (!sf_bulk && smode == ASfLoad::kBytes) || b_fp4;
+  const bool need_b_proxy_fence = !b_bulk && !b_fp4;
 
   AFragRows fr[kM64];
 #pragma unroll
@@ -2364,7 +2694,7 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
   ptx::pdl_wait();
   const int m_tiles = (g.a.rows + Cfg::kCtaM - 1) / Cfg::kCtaM;
   const int k_tiles = (g.a.k + 127) / 128;
-  [[maybe_unused]] const int b_k_tiles = (g.b.k + 127) / 128;
+  const int b_k_tiles = (g.b.k + 127) / 128;
   const int total = sched_n_tiles(g.sched) * m_tiles;
   if (tid == 0 && a_tma) {
     ptx::prefetch_tmap(map0);
@@ -2374,121 +2704,80 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
   const uint32_t tx = (a_tma ? uint32_t(ASmem<Cfg>::kCodeBytes) : 0u) +
                       (sf_bulk ? a_sf_bulk_tx<Cfg>(g.a) : 0u) +
                       (b_bulk ? uint32_t(P::kBBytes) : 0u);
-
   const SkPlan plan = make_sk_plan<Cfg::kN, 128>(total, k_tiles, g.sk, true);
   int dp_tile = blockIdx.x, sk_cur = plan.sk_k_start;
 
   auto issue_stage = [&](int it_target, const TileInfo& ti, const ASfRows<Cfg>& sf_rows,
                          uint32_t m_off0, uint32_t m_off1, int f_tok0, int kt) {
     const int s = it_target % Cfg::kStages;
-    const uint32_t ph_t = uint32_t(it_target / Cfg::kStages) & 1u;
+    [[maybe_unused]] const uint32_t ph_t = uint32_t(it_target / Cfg::kStages) & 1u;
     const uint32_t st = smem + uint32_t(s * P::kStageBytes);
     const uint32_t full = bars.full + 8u * s;
-    const uint32_t empty = bars.empty + 8u * s;
-    if constexpr (kIsBulk) {
-      if (tid == 0) {
-        if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
+    [[maybe_unused]] const uint32_t empty = bars.empty + 8u * s;
+    if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
+    if (tid == 0) {
+      if (tx != 0) {
         ptx::mbar_arrive_expect_tx(full, tx);
-        a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
+      } else {
+        ptx::mbar_arrive(full);
+      }
+      if (a_tma) a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
+      if (sf_bulk) {
         a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, full);
+      }
+      if (b_bulk) {
         const uint8_t* src =
             static_cast<const uint8_t*>(g.b.x) + b_tile_byte(ti.t, b_k_tiles, kt, 0, kN, 0, 0);
         ptx::bulk_g2s(st + uint32_t(P::kBOff), src, uint32_t(P::kBBytes), full);
       }
-      return;
-    } else if constexpr (kIsFlat) {
-      if (kFlatThreads == 256 || tid < kFlatThreads) {
-        if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
-        if (tid == 0) {
-          ptx::mbar_arrive_expect_tx(full, tx);
-          a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
-          a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, full);
+    }
+    if (!a_tma && tid < 128) a_codes_cp_async<Cfg>(g.a, st, ti.e, ti.m0, kt, tid);
+    if (!sf_bulk && tid < 128) {
+      a_sf_load_stage<Cfg, Cfg::kWide>(g.a, smode, sf_rows, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e,
+                                       kt, tid);
+    }
+    if constexpr (kFp4Gather<Cfg>) {
+      if (b_fp4) {
+        if (need_cp) ptx::cp_async_arrive_noinc(full);
+        if (tid < 128) {
+          b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), f_tok0, -1, kt, tid);
+          ptx::fence_proxy_async_smem();
         }
-        b_gather_moe_256<Cfg>(g.b, st + uint32_t(P::kBOff), m_off0, m_off1, kt, tid);
-        ptx::cp_async_arrive_noinc(full);
-      }
-      return;
-    } else if constexpr (kIsFp4) {
-      if (tid < 128) {
-        if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
-        if (tid == 0) {
-          ptx::mbar_arrive_expect_tx(full, tx);
-          a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
-          a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, full);
-        }
-        b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), f_tok0, -1, kt, tid);
-        ptx::fence_proxy_async_smem();
         ptx::mbar_arrive(full);
+        return;
       }
-      return;
-    } else {
-      if constexpr (kUseEmptyBar) ptx::mbar_wait(empty, ph_t ^ 1u);
-      if (tid == 0) {
-        if (tx != 0) {
-          ptx::mbar_arrive_expect_tx(full, tx);
-        } else {
-          ptx::mbar_arrive(full);
-        }
-        if (a_tma) a_issue_tma<Cfg>(a_halves, map0, map1, st, ti.e, ti.m0, kt, full);
-        if (sf_bulk) {
-          a_issue_sf_bulk<Cfg>(g.a, st + uint32_t(ASmem<Cfg>::kSfOff), ti.e, ti.m0, kt, full);
-        }
-        if (b_bulk) {
-          const uint8_t* src =
-              static_cast<const uint8_t*>(g.b.x) + b_tile_byte(ti.t, b_k_tiles, kt, 0, kN, 0, 0);
-          ptx::bulk_g2s(st + uint32_t(P::kBOff), src, uint32_t(P::kBBytes), full);
-        }
-      }
-      if (!a_tma && tid < 128) a_codes_cp_async<Cfg>(g.a, st, ti.e, ti.m0, kt, tid);
-      if (!sf_bulk && tid < 128) {
-        a_sf_load_stage<Cfg, Cfg::kWide>(g.a, smode, sf_rows, st + uint32_t(ASmem<Cfg>::kSfOff),
-                                         ti.e, kt, tid);
-      }
-      if constexpr (kFp4Gather<Cfg>) {
-        if (b_fp4) {
-          if (need_cp) ptx::cp_async_arrive_noinc(full);
-          if (tid < 128) {
-            b_gather_fp4<Cfg>(g.b, st + uint32_t(P::kBOff), f_tok0, -1, kt, tid);
-            ptx::fence_proxy_async_smem();
-          }
-          ptx::mbar_arrive(full);
-          return;
-        }
-      }
-      if (!b_bulk) {
-        if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
-          if (b_moe_flat) {
-            b_gather_moe_256<Cfg>(g.b, st + uint32_t(P::kBOff), m_off0, m_off1, kt, tid);
-          } else {
-            b_gather_256<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
-          }
+    }
+    if (!b_bulk) {
+      if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
+        if (b_moe_flat) {
+          b_gather_moe_256<Cfg>(g.b, st + uint32_t(P::kBOff), m_off0, m_off1, kt, tid);
         } else {
           b_gather_256<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
         }
+      } else {
+        b_gather_256<Cfg>(g.b, st + uint32_t(P::kBOff), ti.n0, kt, tid);
       }
-      if (need_cp) ptx::cp_async_arrive_noinc(full);
-      if (need_sts) ptx::mbar_arrive(full);
     }
+    if (need_cp) ptx::cp_async_arrive_noinc(full);
+    if (need_sts) ptx::mbar_arrive(full);
   };
 
   auto prep_tile_meta = [&](const TileInfo& ti, ASfRows<Cfg>& sf_rows, uint32_t& m_off0,
                             uint32_t& m_off1, int& f_tok0) {
     m_off0 = m_off1 = 0xFFFFFFFFu;
     f_tok0 = -1;
-    if constexpr (kIsFallback) {
-      if (!sf_bulk && tid < 128) {
-        sf_rows = a_sf_rows<Cfg, Cfg::kWide>(g.a, smode, ti.m0, tid);
-      }
+    if (!sf_bulk && tid < 128) {
+      sf_rows = a_sf_rows<Cfg, Cfg::kWide>(g.a, smode, ti.m0, tid);
     }
-    if constexpr ((kIsFp4 || kIsFallback) && kFp4Gather<Cfg>) {
+    if constexpr (kFp4Gather<Cfg>) {
       if (b_fp4 && tid < 128) {
         const int j = tid & 7, rb = tid >> 3;
         const int r0 = rb + 16 * j;
         if (r0 < ti.n_valid) f_tok0 = __ldg(g.b.permuted_src + ti.n0 + r0) / g.b.top_k;
       }
     }
-    if constexpr ((kIsFlat || kIsFallback) && !Cfg::kRaw && !Cfg::kQ8) {
-      if (b_moe_flat && (kFlatThreads == 256 || tid < kFlatThreads)) {
+    if constexpr (!Cfg::kRaw && !Cfg::kQ8) {
+      if (b_moe_flat) {
         const uint32_t row_bytes = uint32_t(g.b.x_ld) * 2u;
         const int nb = tid >> 4;
         if (nb < ti.n_valid) {
@@ -2535,8 +2824,6 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
     for (int i = 0; i < Cfg::kAccPerThread; ++i) acc[i] = 0.f;
     ptx::fence_operands(acc);
     const int n_kt = cur_task.kt_end - cur_task.kt_start;
-    constexpr int kChBuf2 = (!kIsFallback && kN <= 16) ? 2 : 1;
-    constexpr bool kRecomp2 = (kChBuf2 == 1);
     const uint32_t sf_sub = a_sf_sub<Cfg>(g.a, sf_bulk, cur_ti.m0);
 #pragma unroll 1
     for (int k = 0; k < n_kt; ++k, ++it) {
@@ -2550,37 +2837,19 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
 #pragma unroll
       for (int mi = 0; mi < kM64; ++mi) a_load_sf<Cfg>(st, fr[mi], sf[mi], sf_bulk, 0, sf_sub);
 
-      uint4 ch[kChBuf2][kM64][2];
+      uint4 ch[1][kM64][2];
 #pragma unroll
       for (int mi = 0; mi < kM64; ++mi) {
-        a_load_chunk<kRecomp2>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
-      }
-
-      // Prefetch chunk 1 (when kChBuf2 == 2) and dequantize step 0 into areg[0] while previous
-      // K-tile's step 7 wgmma (reading areg[1] from the previous stage) drains in the background.
-#pragma unroll
-      for (int mi = 0; mi < kM64; ++mi) {
-        if constexpr (kChBuf2 == 2) {
-          a_load_chunk<false>(st, fr[mi], 1, ch[1][mi][0], ch[1][mi][1]);
-        }
+        a_load_chunk<true>(st, fr[mi], 0, ch[0][mi][0], ch[0][mi][1]);
         const uint32_t p = p_from_rows(ch[0][mi][0], ch[0][mi][1], 0, selq);
         dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], 0)), areg[0][mi]);
       }
 
-      // Retire previous K-tile's step 7 wgmma (0 stall cycles: hidden behind mbar_wait + LDS + dq0)
-      // so zero wgmmas are in flight across the fence/prefetch branches (avoids ptxas C7513/C7518).
       ptx::wgmma_wait<0>();
-      if constexpr (kIsFlat) {
-        ptx::fence_proxy_async_smem();
-      } else if constexpr (kIsFallback) {
-        if (need_b_proxy_fence) ptx::fence_proxy_async_smem();
-      }
+      if (need_b_proxy_fence) ptx::fence_proxy_async_smem();
       if constexpr (kUseEmptyBar) {
-        if (k > 0) {
-          __syncwarp();
-          if (lane == 0) {
-            ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
-          }
+        if (k > 0 && ptx::elect_one_sync()) {
+          ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
         }
       }
       if (k + kPref < n_kt) {
@@ -2590,31 +2859,21 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
         issue_stage(it + kPref, cur_ti, cur_sf, cur_mo0, cur_mo1, cur_ft0,
                     cur_task.kt_start + k + kPref);
       }
-      // Broadcast stage B pointer across the warp so ptxas proves warp uniformity and keeps
-      // b_lo0 / b_lo1 in uniform registers (UR) instead of emitting R2UR per wgmma.
-      const uint32_t b_st_u = __shfl_sync(0xFFFFFFFFu, b_st, 0);
-      const uint32_t b_lo0 = ptx::b_desc_lo<kN>(b_st_u, 0);
-      const uint32_t b_lo1 = ptx::b_desc_lo<kN>(b_st_u, 1);
+      const uint32_t b_lo0 = __shfl_sync(0xFFFFFFFFu, ptx::b_desc_lo<kN>(b_st, 0), 0);
+      const uint32_t b_lo1 = b_lo0 + uint32_t((kN * 128) >> 4);
 
       static_for<0, 8>([&](auto step) {
         constexpr int s = decltype(step)::value;
-        if constexpr (kChBuf2 == 2 && (s & 1) == 0 && s > 0 && s < 6) {
-#pragma unroll
-          for (int mi = 0; mi < kM64; ++mi) {
-            a_load_chunk<false>(st, fr[mi], (s >> 1) + 1, ch[((s >> 1) + 1) & 1][mi][0],
-                                ch[((s >> 1) + 1) & 1][mi][1]);
-          }
-        } else if constexpr (kChBuf2 == 1 && (s & 1) == 0 && s > 0) {
+        if constexpr ((s & 1) == 0 && s > 0) {
 #pragma unroll
           for (int mi = 0; mi < kM64; ++mi) {
             a_load_chunk<true>(st, fr[mi], s >> 1, ch[0][mi][0], ch[0][mi][1]);
           }
         }
         if constexpr (s > 0) {
-          constexpr int cbuf = kChBuf2 == 1 ? 0 : ((s >> 1) & 1);
 #pragma unroll
           for (int mi = 0; mi < kM64; ++mi) {
-            const uint32_t p = p_from_rows(ch[cbuf][mi][0], ch[cbuf][mi][1], (s & 1) * 2, selq);
+            const uint32_t p = p_from_rows(ch[0][mi][0], ch[0][mi][1], (s & 1) * 2, selq);
             dq_nvfp4_bytes<0>(p, uint16_t(sf_pair<kF>(sf[mi], s)), areg[s & 1][mi]);
           }
         }
@@ -2626,22 +2885,16 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
           Mma::template run<mi*(kN / 2)>(acc, areg[s & 1][mi], desc);
         });
         ptx::wgmma_commit();
-        // Also retire step 6 after step 7 commits so only step 7 (reading areg[1]) remains in
-        // flight across the K-tile boundary when the next iteration's dq0 writes areg[0].
         ptx::wgmma_wait<1>();
       });
     }
     ptx::wgmma_wait<0>();
     ptx::fence_operands(acc);
     if constexpr (kUseEmptyBar) {
-      __syncwarp();
-      if (lane == 0) {
+      if (ptx::elect_one_sync()) {
         ptx::mbar_arrive(bars.empty + 8u * uint32_t((it + Cfg::kStages - 1) % Cfg::kStages));
       }
     }
-    // Pop next task AFTER the K-loop (zero extra live regs in K-loop) and prefetch its first kPref
-    // stages BEFORE running `cur_task`'s epilogue (which uses disjoint staging SMEM at
-    // kStagingOff).
     const TileInfo epi_ti = cur_ti;
     const SkTask epi_task = cur_task;
     const bool has_next = sk_pop_task(plan, k_tiles, dp_tile, sk_cur, cur_task);
@@ -2656,8 +2909,6 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
         issue_stage(it + p, cur_ti, cur_sf, cur_mo0, cur_mo1, cur_ft0, cur_task.kt_start + p);
       }
     } else if (tid == 0) {
-      // Last tile's K-loop is done and no more stages will be issued; trigger PDL before the
-      // final epilogue so dependent kernels overlap prologue setup (matching WS producers).
       ptx::pdl_launch_dependents();
     }
     if (sk_reduce_consumers<Cfg>(g, plan, epi_task, total, k_tiles, epi_ti.n_valid, acc, smem, wg,
@@ -2665,16 +2916,10 @@ __device__ __forceinline__ void nonws_two_cta_loop_mode(const GemmArgs& g, const
       Epi::apply(acc, g, epi_ti.e, epi_ti.m0, epi_ti.t, epi_ti.n0, epi_ti.n_valid, wg, warp, lane,
                  staging);
     }
-    // Re-converge warps after per-lane epilogue branches so ptxas keeps outer tile-loop state
-    // (`it`, `smem`, `st`, `b_lo`) in uniform registers (UR) instead of R2UR per wgmma.
     __syncwarp();
     if (!has_next) break;
   }
-  if constexpr (kIsFlat) {
-    if (kFlatThreads == 256 || tid < kFlatThreads) ptx::cp_async_wait_all();
-  } else if constexpr (kIsFallback) {
-    if (need_cp) ptx::cp_async_wait_all();
-  }
+  if (need_cp) ptx::cp_async_wait_all();
 }
 
 template <class Cfg>
@@ -2682,23 +2927,11 @@ __device__ __forceinline__ void nonws_two_cta_loop(const GemmArgs& g, const CUte
                                                    const CUtensorMap* map1, uint32_t smem,
                                                    const Bars& bars, int tid) {
   const TwoCtaMode mode = two_cta_mode<Cfg>(g);
-  if (mode == TwoCtaMode::kTmaBulk) {
-    nonws_two_cta_loop_mode<Cfg, TwoCtaMode::kTmaBulk>(g, map0, map1, smem, bars, tid);
+  if (mode != TwoCtaMode::kFallback) {
+    nonws_two_cta_fast<Cfg>(g, map0, map1, smem, bars, tid, mode);
     return;
   }
-  if constexpr (!epi_gemm2(Cfg::kEpi)) {
-    if (mode == TwoCtaMode::kTmaFlat) {
-      nonws_two_cta_loop_mode<Cfg, TwoCtaMode::kTmaFlat>(g, map0, map1, smem, bars, tid);
-      return;
-    }
-    if constexpr (kFp4Gather<Cfg>) {
-      if (mode == TwoCtaMode::kTmaFp4) {
-        nonws_two_cta_loop_mode<Cfg, TwoCtaMode::kTmaFp4>(g, map0, map1, smem, bars, tid);
-        return;
-      }
-    }
-  }
-  nonws_two_cta_loop_mode<Cfg, TwoCtaMode::kFallback>(g, map0, map1, smem, bars, tid);
+  nonws_two_cta_fallback<Cfg>(g, map0, map1, smem, bars, tid);
 }
 
 }  // namespace fp4_sm90
