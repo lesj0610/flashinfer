@@ -1356,25 +1356,16 @@ void fp4_moe_sm90_run(
   const int64_t out_ld =
       out.has_value() ? (tokens > 1 ? out.value().stride(0) : out.value().size(1)) : 0;
   const bool g2_fused_fin =
-      !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
-      out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
+      !kModuleW4a16 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized &&
+      fused_finalize && out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
       out.value().size(1) == hidden && (hidden % fin_red_wg_cols(static_cast<int>(cta_m2))) == 0 &&
       (hidden % 8) == 0 && (out.value().stride(1) == 1) && (out_ld % 8) == 0 &&
       ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) && out_disjoint;
   if (out.has_value() && !g2_fused_fin) {
     const TensorView o = out.value();
     const auto [o0, o1] = span(o, 0);
-    const uintptr_t yp = reinterpret_cast<uintptr_t>(y.data_ptr());
-    const size_t ye = size_t(y.dtype().bits) * size_t(y.dtype().lanes) / 8;
-    const int64_t y_row_span = rows > 1 ? (rows - 1) * y.stride(0) : 0;
-    const int64_t y_col_span = (y.size(1) - 1) * y.stride(1);
-    const int64_t y_lo = (y_row_span < 0 ? y_row_span : 0) + (y_col_span < 0 ? y_col_span : 0);
-    const int64_t y_hi = (y_row_span > 0 ? y_row_span : 0) + (y_col_span > 0 ? y_col_span : 0);
-    const uintptr_t y0 = static_cast<uintptr_t>(intptr_t(yp) + y_lo * intptr_t(ye));
-    const uintptr_t y_strided_end =
-        static_cast<uintptr_t>(intptr_t(yp) + (y_hi + 1) * intptr_t(ye));
-    const uintptr_t y_logical_end = yp + size_t(rows) * size_t(y.size(1)) * ye;
-    const uintptr_t y1 = y_strided_end > y_logical_end ? y_strided_end : y_logical_end;
+    const uintptr_t y0 = reinterpret_cast<uintptr_t>(y.data_ptr());
+    const uintptr_t y1 = y0 + size_t(rows) * size_t(hidden) * 2;
     const bool y_used_disjoint = (o1 <= y0 || y1 <= o0);
     TVM_FFI_ICHECK(y_used_disjoint &&
                    ranges_disjoint(o, src_permuted, size_t(rows) * sizeof(int32_t)) &&
