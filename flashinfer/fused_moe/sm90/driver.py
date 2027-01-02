@@ -27,7 +27,7 @@ import math
 import operator
 import statistics
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -374,9 +374,9 @@ def sm90_fp4_valid_tactics(
     a_path: int = 0,
     w4a16: bool = False,
 ) -> List[SM90_TACTIC]:
-    """Single-shape tactics of ``entry``'s (``"trtllm"``, ``"cutlass"`` or ``"cute_dsl"``) M3
-    tuple (builds the module; excludes per-GEMM pairs emitted by
-    ``Sm90Fp4MoeRunner.get_valid_tactics``); TRT-LLM's with ``w4a16`` on its MXFP4 weights."""
+    """Tactics of ``entry``'s (``"trtllm"``, ``"cutlass"`` or ``"cute_dsl"``) M3 tuple, as
+    ``Sm90Fp4MoeRunner.get_valid_tactics`` reports them (builds the module); TRT-LLM's with
+    ``w4a16`` on its MXFP4 weights."""
     fmt = (
         AFmt.MXFP4_TRTLLM_SHUFFLED
         if w4a16 and entry == "trtllm"
@@ -799,7 +799,7 @@ class Sm90Fp4MoeRunner(TunableRunner):
             self.a_path,
             self.epi2.out_dtype,
             self.localized is not None,
-            "quantile_routing_v4",
+            "quantile_routing_v5",
         )
 
     def _module_tactics(self, gemm: int = 0) -> Tuple[SM90_TACTIC, ...]:
@@ -814,36 +814,8 @@ class Sm90Fp4MoeRunner(TunableRunner):
 
     def get_valid_tactics(
         self, inputs, profile: OptimizationProfile
-    ) -> List[Union[SM90_TACTIC, Sm90GemmTactics]]:
-        base: List[Union[SM90_TACTIC, Sm90GemmTactics]] = list(self._module_tactics())
-        # Targeted same-N decoupled (GEMM1, GEMM2) pairs: n1 == n2 avoids cross-N prep overhead
-        # while letting K=128 GEMM1 pair with K=64 or K=256 GEMM2 where measured faster.
-        t1_by: dict[tuple[int, int], list[SM90_TACTIC]] = {}
-        for t in self._module_tactics(1):
-            t1_by.setdefault((t[0], t[1]), []).append(t)
-        t2_by: dict[tuple[int, int], list[SM90_TACTIC]] = {}
-        for t in self._module_tactics(2):
-            t2_by.setdefault((t[0], t[1]), []).append(t)
-        # kShapes[] emits mode 0 (K=128) first, then mode 1 (K=256), mode 2 (2-CTA), mode 3 (K=64).
-        pair_specs = (
-            ((512, 24), 0, (512, 24), -1),  # K=128 G1 + K=64 G2
-            ((512, 48), 0, (256, 48), 1),  # K=128 G1 + K=256 G2
-            ((512, 48), 0, (256, 48), -1),  # K=128 G1 + K=64 G2
-            ((256, 80), 0, (256, 80), -1),  # K=128 G1 + K=64 G2
-            ((256, 128), 0, (256, 128), -1),  # K=128 G1 + K=64 G2
-        )
-        seen = set()
-        for k1, i1, k2, i2 in pair_specs:
-            l1, l2 = t1_by.get(k1), t2_by.get(k2)
-            if not l1 or not l2 or len(l2) < 2:
-                continue
-            if i2 > 0 and len(l2) <= i2:
-                continue
-            p = (l1[i1], l2[i2])
-            if p[0][1] == p[1][1] and p[0] != p[1] and p not in seen:
-                seen.add(p)
-                base.append(p)
-        return base
+    ) -> List[SM90_TACTIC]:
+        return list(self._module_tactics())
 
     def validate_tactic(self, inputs, tactic) -> bool:
         """Whether a cached ``(cta_m, n, stages)`` or same-``N`` ``(g1, g2)`` pair is built.

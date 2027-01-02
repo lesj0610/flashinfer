@@ -903,53 +903,18 @@ class TestSm90CuteDslFlatDispatch:
         runner = SimpleNamespace(_module_tactics=lambda gemm=0: t_all)
         assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], tactic) is valid
 
-    def test_same_n_decoupled_pairs_and_cache_key(self):
-        """``get_valid_tactics`` emits targeted same-N pairs and cache keys track ``fused_finalize``."""
+    def test_valid_tactics_single_shapes_and_cache_key(self):
+        """``get_valid_tactics`` emits single shapes and cache keys track ``fused_finalize``."""
         from types import SimpleNamespace
 
-        t1 = (
-            (512, 24, 5),
-            (512, 48, 4),
-            (256, 48, 7),
-            (256, 48, 3),
-            (256, 48, 4),
-            (256, 80, 5),
-            (256, 128, 4),
-        )
-        t2 = (
-            (512, 24, 5),
-            (512, 24, 4),
-            (512, 48, 4),
-            (256, 48, 7),
-            (256, 48, 3),
-            (256, 48, 4),
-            (256, 80, 5),
-            (256, 80, 4),
-            (256, 128, 4),
-            (256, 128, 5),
-        )
-        runner = SimpleNamespace(
-            _module_tactics=lambda gemm=0: t1
-            if gemm == 1
-            else (t2 if gemm == 2 else t1)
-        )
+        t1 = ((512, 24, 5), (512, 48, 4), (256, 48, 7), (256, 128, 4))
+        runner = SimpleNamespace(_module_tactics=lambda gemm=0: t1)
         tactics = driver.Sm90Fp4MoeRunner.get_valid_tactics(runner, [], None)
-        pairs = [t for t in tactics if len(t) == 2]
-        assert pairs == [
-            ((512, 24, 5), (512, 24, 4)),
-            ((512, 48, 4), (256, 48, 3)),
-            ((512, 48, 4), (256, 48, 4)),
-            ((256, 80, 5), (256, 80, 4)),
-            ((256, 128, 4), (256, 128, 5)),
-        ]
-        for p in pairs:
-            assert p[0][1] == p[1][1]
-            assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], p)
-            assert driver.Sm90Fp4MoeRunner.validate_tactic(
-                runner, [], [list(p[0]), list(p[1])]
-            )
+        assert tactics == list(t1)
+        for t in tactics:
+            assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], t)
+            assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], list(t))
 
-        # Cache key separates fused_finalize=True vs False
         base = dict(
             x_global=None,
             recipe=None,
@@ -997,9 +962,10 @@ class TestSm90CuteDslFlatDispatch:
         r_fused = SimpleNamespace(fused_finalize=True, **base)
         r_det = SimpleNamespace(fused_finalize=False, **base)
         inp = [torch.empty(1, dtype=torch.bfloat16)]
-        assert driver.Sm90Fp4MoeRunner.get_cache_key_extras(
-            r_fused, inp
-        ) != driver.Sm90Fp4MoeRunner.get_cache_key_extras(r_det, inp)
+        k_fused = driver.Sm90Fp4MoeRunner.get_cache_key_extras(r_fused, inp)
+        k_det = driver.Sm90Fp4MoeRunner.get_cache_key_extras(r_det, inp)
+        assert k_fused != k_det
+        assert "quantile_routing_v5" in k_fused
 
     def test_native_swap_ab(self, monkeypatch):
         from flashinfer.fused_moe import prepare

@@ -1307,7 +1307,19 @@ void fp4_moe_sm90_run(
     return a1 <= b0 || b1 <= a0;
   };
   const size_t out_bytes = size_t(tokens) * size_t(hidden) * 2;
-  bool out_disjoint = out.has_value();
+  const int64_t out_ld =
+      out.has_value() ? (tokens > 1 ? out.value().stride(0) : out.value().size(1)) : 0;
+  // Scatter-atomic BF16x8 finalize wins on ultra-small batches (tokens <= 4, where out stays
+  // L2-resident and eliminates the separate finalize launch), while larger batches regress from
+  // scattered RMW vs token-stationary gather-reduce.
+  const bool g2_fused_cand =
+      !kModuleW4a16 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized &&
+      fused_finalize && out.has_value() && tokens <= 4 && !keep_unrouted &&
+      out.value().dtype() == dl_bfloat16 && out.value().size(1) == hidden &&
+      (hidden % fin_red_wg_cols(static_cast<int>(cta_m2))) == 0 && (hidden % 8) == 0 &&
+      (out.value().stride(1) == 1) && (out_ld % 8) == 0 &&
+      ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0);
+  bool out_disjoint = g2_fused_cand;
   if (out_disjoint) {
     const TensorView o = out.value();
     const size_t w1c_bytes = size_t(num_local_experts) * size_t(a1.codes_expert_stride);
@@ -1331,7 +1343,7 @@ void fp4_moe_sm90_run(
       }
     }
     size_t xsf_bytes = 0;
-    if (x_sf.has_value() && tokens > 0 && prep.x_sf_cols > 0) {
+    if (out_disjoint && x_sf.has_value() && tokens > 0 && prep.x_sf_cols > 0) {
       if (x_fmt == int64_t(XFmt::kNvfp4Linear)) {
         xsf_bytes = size_t(tokens) * size_t(prep.x_sf_cols);
       } else if (x_fmt == int64_t(XFmt::kNvfp4Swz8x4)) {
@@ -1353,14 +1365,7 @@ void fp4_moe_sm90_run(
       }
     }
   }
-  const int64_t out_ld =
-      out.has_value() ? (tokens > 1 ? out.value().stride(0) : out.value().size(1)) : 0;
-  const bool g2_fused_fin =
-      !kModuleW4a16 && !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized &&
-      fused_finalize && out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
-      out.value().size(1) == hidden && (hidden % fin_red_wg_cols(static_cast<int>(cta_m2))) == 0 &&
-      (hidden % 8) == 0 && (out.value().stride(1) == 1) && (out_ld % 8) == 0 &&
-      ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) && out_disjoint;
+  const bool g2_fused_fin = g2_fused_cand && out_disjoint;
   if (out.has_value() && !g2_fused_fin) {
     const TensorView o = out.value();
     const auto [o0, o1] = span(o, 0);
