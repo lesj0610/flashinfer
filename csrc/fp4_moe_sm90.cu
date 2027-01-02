@@ -1384,7 +1384,7 @@ void fp4_moe_sm90_run(
     prep.sk_locks = reinterpret_cast<int32_t*>(at(l.sk_locks));
     prep.sk_max_locks = moe_layout::kMaxSkLocks;
   }
-  const size_t route_smem = prep_detail::route_small_smem_bytes(num_local_experts);
+  const size_t route_smem = prep_detail::route_small_smem_bytes(num_local_experts, rows);
   const bool will_route_small = rows <= prep_detail::kRouteSmallMax && (n1 == n2) &&
                                 num_local_experts <= prep_detail::kScanThreads &&
                                 route_smem <= 96 * 1024;
