@@ -1096,7 +1096,7 @@ void fp4_moe_sm90_run(
     TVM_FFI_ICHECK(o.dtype() == dl_bfloat16 || o.dtype() == dl_float16)
         << "out must be BF16 or FP16";
     TVM_FFI_ICHECK(o.size(0) == tokens && o.size(1) >= 1 && o.size(1) <= hidden &&
-                   o.stride(1) == 1 && o.stride(0) >= o.size(1))
+                   o.stride(1) == 1 && (tokens == 0 || o.stride(0) >= o.size(1)))
         << "out must be [num_tokens, <= hidden] with unit column stride and non-overlapping rows";
     if (topk_weights.has_value()) {
       const TensorView w = topk_weights.value();
@@ -1273,45 +1273,82 @@ void fp4_moe_sm90_run(
       !g1_fp4_gather && (top_k >= 2) && (ap == APath::kN1 && cta_m1 >= 128) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
       (moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)) >= flat_bytes);
-  const auto ranges_disjoint = [](const TensorView& a, const TensorView& b) {
-    auto span = [](const TensorView& t) {
+  const auto ranges_disjoint = [](const TensorView& a, const TensorView& b,
+                                  size_t b_min_bytes = 0) {
+    auto span = [](const TensorView& t, size_t min_bytes) {
       const uintptr_t p = reinterpret_cast<uintptr_t>(t.data_ptr());
       const size_t elem = size_t(t.dtype().bits) * size_t(t.dtype().lanes) / 8;
       int64_t lo = 0, hi = 0;
+      size_t numel = 1;
+      bool empty = false;
       for (int i = 0; i < t.ndim(); ++i) {
-        if (t.size(i) <= 0) return std::pair<uintptr_t, uintptr_t>{p, p};
+        if (t.size(i) <= 0) {
+          empty = true;
+          break;
+        }
+        numel *= size_t(t.size(i));
         const int64_t delta = (t.size(i) - 1) * t.stride(i);
         if (delta < 0)
           lo += delta;
         else
           hi += delta;
       }
-      return std::pair<uintptr_t, uintptr_t>{
-          static_cast<uintptr_t>(intptr_t(p) + lo * intptr_t(elem)),
-          static_cast<uintptr_t>(intptr_t(p) + (hi + 1) * intptr_t(elem))};
+      const size_t logical_bytes = empty ? 0 : (numel * elem);
+      const size_t cover_bytes = logical_bytes > min_bytes ? logical_bytes : min_bytes;
+      const uintptr_t start = empty ? p : static_cast<uintptr_t>(intptr_t(p) + lo * intptr_t(elem));
+      const uintptr_t strided_end =
+          empty ? p : static_cast<uintptr_t>(intptr_t(p) + (hi + 1) * intptr_t(elem));
+      const uintptr_t logical_end = p + cover_bytes;
+      return std::pair<uintptr_t, uintptr_t>{start,
+                                             strided_end > logical_end ? strided_end : logical_end};
     };
-    const auto [a0, a1] = span(a);
-    const auto [b0, b1] = span(b);
+    const auto [a0, a1] = span(a, 0);
+    const auto [b0, b1] = span(b, b_min_bytes);
     return a1 <= b0 || b1 <= a0;
   };
   const size_t out_bytes = size_t(tokens) * size_t(hidden) * 2;
   bool out_disjoint = out.has_value();
   if (out_disjoint) {
     const TensorView o = out.value();
-    const TensorView* const req_tensors[] = {&x,     &topk_ids,  &w1_codes,     &w1_sf, &w2_codes,
-                                             &w2_sf, &workspace, &src_permuted, &y};
-    for (const TensorView* t : req_tensors) {
-      if (!ranges_disjoint(o, *t)) {
+    const size_t w1c_bytes = size_t(num_local_experts) * size_t(a1.codes_expert_stride);
+    const size_t w1s_bytes = size_t(num_local_experts) * size_t(a1.sf_expert_stride);
+    const size_t w2c_bytes = size_t(num_local_experts) * size_t(a2.codes_expert_stride);
+    const size_t w2s_bytes = size_t(num_local_experts) * size_t(a2.sf_expert_stride);
+    const std::pair<const TensorView*, size_t> req_tensors[] = {
+        {&x, 0},
+        {&topk_ids, 0},
+        {&w1_codes, w1c_bytes},
+        {&w1_sf, w1s_bytes},
+        {&w2_codes, w2c_bytes},
+        {&w2_sf, w2s_bytes},
+        {&workspace, l.total},
+        {&src_permuted, size_t(rows) * sizeof(int32_t)},
+        {&y, 0},
+    };
+    for (const auto& [t, min_b] : req_tensors) {
+      if (!ranges_disjoint(o, *t, min_b)) {
         out_disjoint = false;
         break;
       }
     }
-    const Optional<TensorView>* const opt_tensors[] = {
-        &x_sf,      &x_global, &token_scale, &topk_weights, &alpha1, &alpha2, &alpha1_up,
-        &act_x,     &act_y,    &act_z,       &fq_global,    &bias1,  &bias2,  &out_scale1,
-        &fc2_codes, &fc2_sf,   &fc2_tok,     &lora,         &act_out};
-    for (const Optional<TensorView>* t : opt_tensors) {
-      if (out_disjoint && t->has_value() && !ranges_disjoint(o, t->value())) {
+    size_t xsf_bytes = 0;
+    if (x_sf.has_value() && tokens > 0 && prep.x_sf_cols > 0) {
+      if (x_fmt == int64_t(XFmt::kNvfp4Linear)) {
+        xsf_bytes = size_t(tokens) * size_t(prep.x_sf_cols);
+      } else if (x_fmt == int64_t(XFmt::kNvfp4Swz8x4)) {
+        xsf_bytes = size_t((tokens + 7) / 8 * 8) * size_t((prep.x_sf_cols + 3) / 4 * 4);
+      } else {
+        xsf_bytes = size_t((tokens + 127) / 128 * 128) * size_t((prep.x_sf_cols + 3) / 4 * 4);
+      }
+    }
+    const std::pair<const Optional<TensorView>*, size_t> opt_tensors[] = {
+        {&x_sf, xsf_bytes}, {&x_global, 0},  {&token_scale, 0}, {&topk_weights, 0}, {&alpha1, 0},
+        {&alpha2, 0},       {&alpha1_up, 0}, {&act_x, 0},       {&act_y, 0},        {&act_z, 0},
+        {&fq_global, 0},    {&bias1, 0},     {&bias2, 0},       {&out_scale1, 0},   {&fc2_codes, 0},
+        {&fc2_sf, 0},       {&fc2_tok, 0},   {&lora, 0},        {&act_out, 0},
+    };
+    for (const auto& [t, min_b] : opt_tensors) {
+      if (out_disjoint && t->has_value() && !ranges_disjoint(o, t->value(), min_b)) {
         out_disjoint = false;
         break;
       }
