@@ -30,7 +30,9 @@ constexpr int kPrepChunk = 1024;   // routing entries per prep sort CTA
 constexpr int kMaxSkLocks = 1024;  // 512 locks for GEMM1 + 512 locks for GEMM2 (4 KiB total)
 // Bytes a query adds so that a 128 B aligned buffer holds the scratch from a kAlign boundary.
 constexpr size_t kQueryLead = 128;
-constexpr int kMinN = 8, kMaxN = 256;  // n: powers of two in [kMinN, kMaxN]
+constexpr int kMinN = 8, kMaxN = 256;  // n bounds of supported tactics
+// Every N supported by fp4_moe_sm90.cu's kShapes[] (including non-power-of-two N).
+constexpr int kQueryNs[] = {8, 16, 24, 32, 40, 48, 64, 72, 80, 88, 96, 112, 128, 256};
 
 inline size_t align_up(size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
@@ -229,8 +231,8 @@ inline Scratch scratch_layout(size_t layout_bytes, size_t rows, size_t hidden, s
 inline size_t query_bytes(int64_t max_tokens, int64_t top_k, int64_t num_local_experts,
                           int64_t hidden, int64_t inter, int64_t out_bytes) {
   size_t most = 0;
-  for (int n1 = kMinN; n1 <= kMaxN; n1 *= 2) {
-    for (int n2 = kMinN; n2 <= kMaxN; n2 *= 2) {
+  for (int n1 : kQueryNs) {
+    for (int n2 : kQueryNs) {
       for (int per_token = 0; per_token < 2; ++per_token) {
         const Layout l = make_layout(max_tokens, top_k, num_local_experts, hidden, inter, n1, n2,
                                      per_token != 0);

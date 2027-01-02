@@ -192,6 +192,17 @@ constexpr Shape kShapes[] = {
     {256, 24, 2},  {512, 24, 3},  {512, 40, 3}, {512, 48, 3}, {512, 64, 3}, {256, 48, 3},
     {256, 64, 3},  {256, 72, 3},  {256, 80, 3}, {256, 96, 3}, {256, 128, 3}};
 constexpr int kNumShapes = sizeof(kShapes) / sizeof(kShapes[0]);
+constexpr bool all_shape_ns_in_query() {
+  for (int i = 0; i < kNumShapes; ++i) {
+    bool found = false;
+    for (int qn : moe_layout::kQueryNs) {
+      if (qn == kShapes[i].n) found = true;
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+static_assert(all_shape_ns_in_query(), "moe_layout::kQueryNs must cover every N in kShapes[]");
 constexpr bool is_pow2(int n) { return (n & (n - 1)) == 0; }
 
 // The raw path's shapes: n >= 16 and at most 64 accumulators per consumer thread (Cfg::kRaw).
