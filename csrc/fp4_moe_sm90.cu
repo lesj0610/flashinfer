@@ -1096,7 +1096,7 @@ void fp4_moe_sm90_run(
     TVM_FFI_ICHECK(o.dtype() == dl_bfloat16 || o.dtype() == dl_float16)
         << "out must be BF16 or FP16";
     TVM_FFI_ICHECK(o.size(0) == tokens && o.size(1) >= 1 && o.size(1) <= hidden &&
-                   o.stride(1) == 1 && (tokens == 0 || o.stride(0) >= o.size(1)))
+                   o.stride(1) == 1 && (tokens <= 1 || o.stride(0) >= o.size(1)))
         << "out must be [num_tokens, <= hidden] with unit column stride and non-overlapping rows";
     if (topk_weights.has_value()) {
       const TensorView w = topk_weights.value();
@@ -1273,35 +1273,35 @@ void fp4_moe_sm90_run(
       !g1_fp4_gather && (top_k >= 2) && (ap == APath::kN1 && cta_m1 >= 128) && kModuleF16 &&
       !kModuleRaw && !kModuleQ8 && !quantize && fp4_x && (flat_bytes <= l2_flat_budget) &&
       (moe_layout::b_tiles_bytes(shape.max_tiles, hidden, static_cast<int>(n1)) >= flat_bytes);
-  const auto ranges_disjoint = [](const TensorView& a, const TensorView& b,
-                                  size_t b_min_bytes = 0) {
-    auto span = [](const TensorView& t, size_t min_bytes) {
-      const uintptr_t p = reinterpret_cast<uintptr_t>(t.data_ptr());
-      const size_t elem = size_t(t.dtype().bits) * size_t(t.dtype().lanes) / 8;
-      int64_t lo = 0, hi = 0;
-      size_t numel = 1;
-      bool empty = false;
-      for (int i = 0; i < t.ndim(); ++i) {
-        if (t.size(i) <= 0) {
-          empty = true;
-          break;
-        }
-        numel *= size_t(t.size(i));
-        const int64_t delta = (t.size(i) - 1) * t.stride(i);
-        if (delta < 0)
-          lo += delta;
-        else
-          hi += delta;
+  const auto span = [](const TensorView& t, size_t min_bytes) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(t.data_ptr());
+    const size_t elem = size_t(t.dtype().bits) * size_t(t.dtype().lanes) / 8;
+    int64_t lo = 0, hi = 0;
+    size_t numel = 1;
+    bool empty = false;
+    for (int i = 0; i < t.ndim(); ++i) {
+      if (t.size(i) <= 0) {
+        empty = true;
+        break;
       }
-      const size_t logical_bytes = empty ? 0 : (numel * elem);
-      const size_t cover_bytes = logical_bytes > min_bytes ? logical_bytes : min_bytes;
-      const uintptr_t start = empty ? p : static_cast<uintptr_t>(intptr_t(p) + lo * intptr_t(elem));
-      const uintptr_t strided_end =
-          empty ? p : static_cast<uintptr_t>(intptr_t(p) + (hi + 1) * intptr_t(elem));
-      const uintptr_t logical_end = p + cover_bytes;
-      return std::pair<uintptr_t, uintptr_t>{start,
-                                             strided_end > logical_end ? strided_end : logical_end};
-    };
+      numel *= size_t(t.size(i));
+      const int64_t delta = (t.size(i) - 1) * t.stride(i);
+      if (delta < 0)
+        lo += delta;
+      else
+        hi += delta;
+    }
+    const size_t logical_bytes = empty ? 0 : (numel * elem);
+    const size_t cover_bytes = logical_bytes > min_bytes ? logical_bytes : min_bytes;
+    const uintptr_t start = empty ? p : static_cast<uintptr_t>(intptr_t(p) + lo * intptr_t(elem));
+    const uintptr_t strided_end =
+        empty ? p : static_cast<uintptr_t>(intptr_t(p) + (hi + 1) * intptr_t(elem));
+    const uintptr_t logical_end = p + cover_bytes;
+    return std::pair<uintptr_t, uintptr_t>{start,
+                                           strided_end > logical_end ? strided_end : logical_end};
+  };
+  const auto ranges_disjoint = [&](const TensorView& a, const TensorView& b,
+                                   size_t b_min_bytes = 0) {
     const auto [a0, a1] = span(a, 0);
     const auto [b0, b1] = span(b, b_min_bytes);
     return a1 <= b0 || b1 <= a0;
@@ -1353,15 +1353,30 @@ void fp4_moe_sm90_run(
       }
     }
   }
+  const int64_t out_ld =
+      out.has_value() ? (tokens > 1 ? out.value().stride(0) : out.value().size(1)) : 0;
   const bool g2_fused_fin =
       !kModuleW4a16Ref && !kModuleRaw && !kModuleQ8 && !localized && fused_finalize &&
       out.has_value() && !keep_unrouted && out.value().dtype() == dl_bfloat16 &&
       out.value().size(1) == hidden && (hidden % fin_red_wg_cols(static_cast<int>(cta_m2))) == 0 &&
-      (hidden % 8) == 0 && (out.value().stride(1) == 1) && (out.value().stride(0) % 8) == 0 &&
+      (hidden % 8) == 0 && (out.value().stride(1) == 1) && (out_ld % 8) == 0 &&
       ((reinterpret_cast<uintptr_t>(out.value().data_ptr()) & 15) == 0) && out_disjoint;
   if (out.has_value() && !g2_fused_fin) {
     const TensorView o = out.value();
-    TVM_FFI_ICHECK(ranges_disjoint(o, y) &&
+    const auto [o0, o1] = span(o, 0);
+    const uintptr_t yp = reinterpret_cast<uintptr_t>(y.data_ptr());
+    const size_t ye = size_t(y.dtype().bits) * size_t(y.dtype().lanes) / 8;
+    const int64_t y_row_span = rows > 1 ? (rows - 1) * y.stride(0) : 0;
+    const int64_t y_col_span = (y.size(1) - 1) * y.stride(1);
+    const int64_t y_lo = (y_row_span < 0 ? y_row_span : 0) + (y_col_span < 0 ? y_col_span : 0);
+    const int64_t y_hi = (y_row_span > 0 ? y_row_span : 0) + (y_col_span > 0 ? y_col_span : 0);
+    const uintptr_t y0 = static_cast<uintptr_t>(intptr_t(yp) + y_lo * intptr_t(ye));
+    const uintptr_t y_strided_end =
+        static_cast<uintptr_t>(intptr_t(yp) + (y_hi + 1) * intptr_t(ye));
+    const uintptr_t y_logical_end = yp + size_t(rows) * size_t(y.size(1)) * ye;
+    const uintptr_t y1 = y_strided_end > y_logical_end ? y_strided_end : y_logical_end;
+    const bool y_used_disjoint = (o1 <= y0 || y1 <= o0);
+    TVM_FFI_ICHECK(y_used_disjoint &&
                    ranges_disjoint(o, src_permuted, size_t(rows) * sizeof(int32_t)) &&
                    (!topk_weights.has_value() || ranges_disjoint(o, topk_weights.value())))
         << "out must not alias y, src_permuted, or topk_weights in unfused finalize";
@@ -1384,7 +1399,7 @@ void fp4_moe_sm90_run(
     if ((g1_fp4_flat && (flat_bytes + out_bytes <= l2_flat_budget)) ||
         (!g1_fp4_flat && will_route_small && int64_t(tokens) * hidden <= 128 * 1024)) {
       prep.zero_out = out.value().data_ptr();
-      prep.zero_out_ld = out.value().stride(0);
+      prep.zero_out_ld = out_ld;
       zero_done_in_prep = true;
     }
   }
@@ -1577,13 +1592,13 @@ void fp4_moe_sm90_run(
 
   if (g2_fused_fin && !zero_done_in_prep && tokens > 0) {
     const TensorView o = out.value();
-    if (o.stride(0) == hidden) {
+    if (out_ld == hidden) {
       TVM_FFI_ICHECK_EQ(cudaMemsetAsync(o.data_ptr(), 0, size_t(tokens) * hidden * 2, stream),
                         cudaSuccess)
           << "fused finalize cudaMemsetAsync";
     } else {
-      TVM_FFI_ICHECK_EQ(cudaMemset2DAsync(o.data_ptr(), size_t(o.stride(0)) * 2, 0,
-                                          size_t(hidden) * 2, size_t(tokens), stream),
+      TVM_FFI_ICHECK_EQ(cudaMemset2DAsync(o.data_ptr(), size_t(out_ld) * 2, 0, size_t(hidden) * 2,
+                                          size_t(tokens), stream),
                         cudaSuccess)
           << "fused finalize cudaMemset2DAsync";
     }
@@ -1604,7 +1619,7 @@ void fp4_moe_sm90_run(
   if (g2_fused_fin) {
     const TensorView o = out.value();
     g2.epi.out = o.data_ptr();
-    g2.epi.out_ld = o.stride(0);
+    g2.epi.out_ld = out_ld;
     g2.epi.out_f16 = 0;
     g2.epi.out_tiled = 2;
     if (topk_weights.has_value()) {
@@ -1657,7 +1672,7 @@ void fp4_moe_sm90_run(
       fin.w_dtype = w.dtype() == dl_float32 ? 0 : w.dtype() == dl_bfloat16 ? 1 : 2;
     }
     fin.out = o.data_ptr();
-    fin.out_ld = o.stride(0);
+    fin.out_ld = out_ld;
     fin.out_f16 = o.dtype() == dl_float16;
     fin.tokens = tokens;
     fin.top_k = top_k;
