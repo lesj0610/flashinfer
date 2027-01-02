@@ -2849,7 +2849,7 @@ def calculate_fp4_global_scale_factor(tensor, use_ue8m0=False):
     Formula: (448 * 6) represents max representable value in FP4 format.
     """
     if use_ue8m0:
-        return torch.tensor(1.0, dtype=torch.float32)
+        return torch.tensor(1.0, dtype=torch.float32, device=tensor.device)
     else:
         return (448 * 6) / tensor.float().abs().nan_to_num().max()
 
@@ -4079,6 +4079,9 @@ def run_moe_test(
             gemm1_lora_delta if gemm1_lora_delta is not None else gemm1_lora_args
         ),
         moe_gemm_backend=moe_gemm_backend,
+        activation_params=activation_type
+        not in (ActivationType.Swiglu, ActivationType.Situ, ActivationType.SwigluStep)
+        and any(t is not None for t in (gemm1_alpha, gemm1_beta, gemm1_clamp_limit)),
     )
 
     torch.cuda.synchronize()

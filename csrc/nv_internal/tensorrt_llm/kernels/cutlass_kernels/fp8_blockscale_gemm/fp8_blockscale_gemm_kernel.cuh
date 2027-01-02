@@ -1212,6 +1212,7 @@ void fp8_128x128_cs(__nv_fp8_e4m3* mat_quant, float* scales, __nv_bfloat16 const
                                                  div_up(shape_x, 128) * div_up(shape_y, 128), 1);
 }
 
+template <typename ElementD>
 void gemm_dispatch_old(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d, int ld_d,
                        float* scales_a, float* scales_b, int shape_m, int shape_n, int shape_k,
                        cudaStream_t stream) {
@@ -1229,7 +1230,7 @@ void gemm_dispatch_old(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d
 
     auto status = get_status(tile_n);
     auto old_status = get_status(old_block_n);
-    if (status.first != old_status.first) return status.first < old_status.first;
+    if (status.first != old_status.first) return old_status.first > status.first;
     if (status.first == 1) return status.second > old_status.second;
     return tile_n > old_block_n;
   };
@@ -1238,19 +1239,18 @@ void gemm_dispatch_old(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d
   for (auto const& tile_n : {32, 64, 128})
     if (compare(tile_n, best_block_n)) best_block_n = tile_n;
 
-#define DISPATCH_BLOCK_SIZE(TILE_M, TILE_N)                                                      \
-  {                                                                                              \
-    using GemmType =                                                                             \
-        Fp8Gemm<__nv_fp8_e4m3, Layout::RowMajor, __nv_fp8_e4m3, Layout::ColMajor, __nv_bfloat16, \
-                Layout::RowMajor, float, float, float, TILE_M, TILE_N, 128,                      \
-                ScaleType::PerSubChannel, ScaleType::PerBlock, 1, 128, 128, 128>;                \
-    GemmType::run(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), ld_a,                                 \
-                  reinterpret_cast<__nv_fp8_e4m3*>(mat_b), ld_b,                                 \
-                  reinterpret_cast<__nv_bfloat16*>(mat_d), ld_d, scales_a, scales_b, shape_m,    \
-                  shape_n, shape_k, stream                                                       \
-                                                                                                 \
-    );                                                                                           \
-  }                                                                                              \
+#define DISPATCH_BLOCK_SIZE(TILE_M, TILE_N)                                                        \
+  {                                                                                                \
+    using GemmType = Fp8Gemm<__nv_fp8_e4m3, Layout::RowMajor, __nv_fp8_e4m3, Layout::ColMajor,     \
+                             ElementD, Layout::RowMajor, float, float, float, TILE_M, TILE_N, 128, \
+                             ScaleType::PerSubChannel, ScaleType::PerBlock, 1, 128, 128, 128>;     \
+    GemmType::run(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), ld_a,                                   \
+                  reinterpret_cast<__nv_fp8_e4m3*>(mat_b), ld_b,                                   \
+                  reinterpret_cast<ElementD*>(mat_d), ld_d, scales_a, scales_b, shape_m, shape_n,  \
+                  shape_k, stream                                                                  \
+                                                                                                   \
+    );                                                                                             \
+  }                                                                                                \
   break
 
 #define DISPATCH_BLOCK_SIZE_M(TILE_N)     \
@@ -1423,26 +1423,34 @@ void gemm_dispatch_sm89(void* mat_a, void* mat_b, void* mat_d, float* scales_a, 
       shape_m, shape_n, shape_k, mat_a, mat_b, mat_d, scales_a, scales_b);
 }
 
-void fp8_gemm_run(__nv_fp8_e4m3* mat_a, int ld_a, __nv_fp8_e4m3* mat_b, int ld_b,
-                  __nv_bfloat16* mat_d, int ld_d, uint32_t shape_m, uint32_t shape_n,
-                  uint32_t shape_k, float* scales_a, float* scales_b, cudaStream_t stream) {
+template <typename ElementD>
+void fp8_gemm_run(__nv_fp8_e4m3* mat_a, int ld_a, __nv_fp8_e4m3* mat_b, int ld_b, ElementD* mat_d,
+                  int ld_d, uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, float* scales_a,
+                  float* scales_b, cudaStream_t stream) {
   if (shape_m == 0) {
     return;
   }
 #ifndef PLACEHOLDER_KERNELS
-  int arch = tensorrt_llm::common::getSMVersion();
-  if (arch == 89) {
-    gemm_dispatch_sm89(mat_a, mat_b, mat_d, scales_a, scales_b, shape_m, shape_n, shape_k, stream);
-    return;
-  }
-  if (getDeepGemmEnabled()) {
-    gemm_dispatch(mat_a, ld_a, mat_b, ld_b, mat_d, ld_d, scales_a, scales_b, shape_m, shape_n,
-                  shape_k, stream);
+  // The SM89 and DeepGEMM kernels write BF16 only; other output types use the CUTLASS kernel.
+  if constexpr (std::is_same_v<ElementD, __nv_bfloat16>) {
+    int arch = tensorrt_llm::common::getSMVersion();
+    if (arch == 89) {
+      gemm_dispatch_sm89(mat_a, mat_b, mat_d, scales_a, scales_b, shape_m, shape_n, shape_k,
+                         stream);
+      return;
+    }
+    if (getDeepGemmEnabled()) {
+      gemm_dispatch(mat_a, ld_a, mat_b, ld_b, mat_d, ld_d, scales_a, scales_b, shape_m, shape_n,
+                    shape_k, stream);
+      return;
+    }
   } else {
-    gemm_dispatch_old(mat_a, ld_a, mat_b, ld_b, mat_d, ld_d, scales_a, scales_b,
-                      static_cast<int>(shape_m), static_cast<int>(shape_n),
-                      static_cast<int>(shape_k), stream);
+    TLLM_CHECK_WITH_INFO(tensorrt_llm::common::getSMVersion() != 89,
+                         "FP8 block-scaled GEMM writes BF16 only on SM89");
   }
+  gemm_dispatch_old<ElementD>(mat_a, ld_a, mat_b, ld_b, mat_d, ld_d, scales_a, scales_b,
+                              static_cast<int>(shape_m), static_cast<int>(shape_n),
+                              static_cast<int>(shape_k), stream);
 #endif
 }
 
@@ -1513,9 +1521,10 @@ void grouped_gemm_dispatch(__nv_fp8_e4m3* mat_a, __nv_fp8_e4m3* mat_b, __nv_bflo
   }
 }
 
+template <typename ElementD>
 void fp8_grouped_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, float* scales_a,
                           __nv_bfloat16 const* mat_b, __nv_fp8_e4m3* fp8_mat_b, float* scales_b,
-                          __nv_bfloat16* mat_d, int64_t const* problem_m_offsets, int num_problems,
+                          ElementD* mat_d, int64_t const* problem_m_offsets, int num_problems,
                           int64_t expected_m, int64_t max_shape_m, int64_t max_shape_m_padded,
                           int shape_n, int shape_k, cudaStream_t stream,
                           bool internal_quantize_a = true, bool internal_quantize_b = true) {
@@ -1559,18 +1568,21 @@ void fp8_grouped_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, 
     }
   }
 
-  if (getDeepGemmEnabled()) {
-    grouped_gemm_dispatch(fp8_mat_a, fp8_mat_b, mat_d, num_problems, problem_m_offsets, expected_m,
-                          max_shape_m, max_shape_m_padded, shape_n, shape_k, scales_a, scales_b,
-                          stream);
-  } else {
-    using GemmType = Fp8Gemm<__nv_fp8_e4m3, Layout::RowMajor, __nv_fp8_e4m3, Layout::ColMajor,
-                             __nv_bfloat16, Layout::RowMajor, float, float, float, 128, 64, 128,
-                             ScaleType::PerSubChannel, ScaleType::PerBlock, 1, 128, 128, 128>;
-    GemmType::run(fp8_mat_a, fp8_mat_b, mat_d, scales_a, scales_b, num_problems, problem_m_offsets,
-                  shape_n, shape_k, static_cast<int>(max_shape_m), stream, 128,
-                  static_cast<int>(max_shape_m_padded));
+  // DeepGEMM writes BF16 only.
+  if constexpr (std::is_same_v<ElementD, __nv_bfloat16>) {
+    if (getDeepGemmEnabled()) {
+      grouped_gemm_dispatch(fp8_mat_a, fp8_mat_b, mat_d, num_problems, problem_m_offsets,
+                            expected_m, max_shape_m, max_shape_m_padded, shape_n, shape_k, scales_a,
+                            scales_b, stream);
+      return;
+    }
   }
+  using GemmType = Fp8Gemm<__nv_fp8_e4m3, Layout::RowMajor, __nv_fp8_e4m3, Layout::ColMajor,
+                           ElementD, Layout::RowMajor, float, float, float, 128, 64, 128,
+                           ScaleType::PerSubChannel, ScaleType::PerBlock, 1, 128, 128, 128>;
+  GemmType::run(fp8_mat_a, fp8_mat_b, mat_d, scales_a, scales_b, num_problems, problem_m_offsets,
+                shape_n, shape_k, static_cast<int>(max_shape_m), stream, 128,
+                static_cast<int>(max_shape_m_padded));
 }
 
 void strided_batch_gemm_dispatch(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, __nv_fp8_e4m3* mat_b,

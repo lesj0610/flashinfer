@@ -34,11 +34,6 @@ from tests.moe.test_frost_low_latency_fp8_per_tensor import _reference as fp8_re
 
 def make_case(fmt, tokens, finalize, seed):
     _require_gpu(allow_sm120=True, allow_sm90=True)
-    if torch.cuda.get_device_capability() == (9, 0) and fmt not in (
-        QuantFormat.BF16,
-        QuantFormat.FP8PerTensor,
-    ):
-        pytest.skip("SM90 Frost admits dense16 and per-tensor FP8 FMA only")
     torch.manual_seed(seed)
     activation = SwiGLU()
     if fmt == QuantFormat.BF16:
@@ -162,7 +157,7 @@ def test_warm_ffi_fresh_bindings_and_concurrent_streams(
     fmt, tactic, tokens, finalize, monkeypatch
 ):
     _require_gpu(allow_sm120=True, allow_sm90=True)
-    if torch.cuda.get_device_capability()[0] in (8, 12) and not isinstance(
+    if torch.cuda.get_device_capability()[0] in (8, 9, 12) and not isinstance(
         tactic, tuple
     ):
         pytest.skip("SM120 supports Frost FMA tactics only")
@@ -242,7 +237,7 @@ def test_warm_ffi_fresh_bindings_and_concurrent_streams(
 @pytest.mark.parametrize("fmt,tactic", PATHS)
 def test_compiled_entry_does_not_retain_call_storage(fmt, tactic):
     _require_gpu(allow_sm120=True, allow_sm90=True)
-    if torch.cuda.get_device_capability()[0] in (8, 12) and not isinstance(
+    if torch.cuda.get_device_capability()[0] in (8, 9, 12) and not isinstance(
         tactic, tuple
     ):
         pytest.skip("SM120 supports Frost FMA tactics only")

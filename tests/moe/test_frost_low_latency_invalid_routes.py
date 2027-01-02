@@ -187,7 +187,7 @@ def test_mx_invalid_scores_after_graph_capture(weight_format, tokens, packed, fi
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("finalize", [False, True])
 def test_nvfp4_invalid_rows_after_graph_capture(tokens, packed, finalize):
-    _require_gpu(allow_sm120=True)
+    _require_gpu(allow_sm120=True, allow_sm90=True)
     e, h, i, k = 2, 512, 128, 2
     device = torch.device("cuda", torch.cuda.current_device())
     # E2M1 code 2 is one, E4M3 scale 0x38 is one. This prepared constant

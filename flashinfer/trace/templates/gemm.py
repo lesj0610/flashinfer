@@ -874,7 +874,7 @@ def _mm_bf16_fp4_cute_dsl_sm100_init(
     device: str = "cuda",
     seed: int = 0,
 ):
-    """Build inputs for ``flashinfer.mm_bf16_fp4`` (cute-DSL backend, SM100/103).
+    """Build inputs for ``flashinfer.mm_bf16_fp4`` (cute-DSL backend, SM90/100/103).
 
     Same quantization as the SM12x init, but ``prepare_bf16_fp4_weights``
     keeps the weight in its canonical ``(N, K//2)`` layout and returns the
@@ -1005,7 +1005,7 @@ mm_bf16_fp4_cute_dsl_sm100_trace = TraceTemplate(
     name_prefix="mm_bf16_fp4_cute_dsl_sm100",
     description=(
         "bf16 x fp4 GEMM C = (A @ dequant(B).T) * alpha, cute-DSL-prepared weights "
-        "for SM100/103.  A is bf16; B is the canonical fp4 (e2m1fn_x2 packed as "
+        "for SM90/100/103.  A is bf16; B is the canonical fp4 (e2m1fn_x2 packed as "
         "uint8) [N, K//2] weight with fp8-e4m3 per-block scales kept in the "
         "128x4-swizzled layout, viewed as the 6-D MMA layout the TMA descriptor "
         "consumes."
@@ -1173,7 +1173,7 @@ def mm_bf16_fp4_trace_dispatch(**kwargs):
     """Return the TraceTemplate for an ``mm_bf16_fp4`` call by backend.
 
     ``prepare_bf16_fp4_weights`` produces three distinct layouts: cute-dsl on
-    SM12x tile-packs the weight into int32, cute-dsl on SM100/103 keeps the
+    SM12x tile-packs the weight into int32, cute-dsl on SM90/100/103 keeps the
     canonical uint8 weight but hands back a 6-D scale view, and cudnn keeps the
     canonical weight with linear 2-D scales. The explicit cute-dsl-native
     backend consumes the contiguous canonical 128x4 scale buffer directly. Pass as

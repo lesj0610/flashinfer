@@ -567,8 +567,11 @@ def _cudnn_moe_block_scale_grouped_gemm_plan_count(
     ``range(count)``. Like the plain query, it compiles every plan once and is
     refused while a CUDA graph is being captured.
     """
-    # SM8x: cuDNN has no block-scaled grouped GEMM, the plan-less SM8x dense GEMMs run
-    if get_compute_capability(a.device)[0] == 8:
+    # SM8x and SM90 have no cuDNN block-scaled grouped GEMM: the run functions below take the
+    # plan-less CUTLASS / wgmma kernels (on SM90, FP4 operands and alpha-less MXFP8)
+    major = get_compute_capability(a.device)[0]
+    fp4 = a.dtype in (torch.uint8, torch.float4_e2m1fn_x2)
+    if major == 8 or (major == 9 and (fp4 or alpha is None)):
         return 0
     token_3d = a.unsqueeze(0)
     weight_3d = b.transpose(1, 2)
@@ -632,14 +635,16 @@ def _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
-    if get_compute_capability(a.device)[0] == 8 and alpha is None:
+    major = get_compute_capability(a.device)[0]
+    if major in (8, 9) and alpha is None:
         if tactic != -1:
             return None  # beyond the plan count, which is 0
-        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_mxfp8
+        if major == 9:
+            from ...gemm.sm90_fp4_dense import sm90_grouped_mm_mxfp8 as grouped_mxfp8
+        else:
+            from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_mxfp8 as grouped_mxfp8
 
-        return sm8x_grouped_mm_mxfp8(
-            a, b, a_descale, b_descale, m_indptr, out_dtype, out
-        )
+        return grouped_mxfp8(a, b, a_descale, b_descale, m_indptr, out_dtype, out)
     token_cudnn_dtype = _to_cudnn_dtype(a.dtype)
     weight_cudnn_dtype = _to_cudnn_dtype(b.dtype)
     alpha_cudnn_dtype = _to_cudnn_dtype(alpha.dtype) if alpha is not None else None
@@ -736,12 +741,16 @@ def _run_cudnn_moe_block_scale_grouped_gemm_fp4(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
-    if get_compute_capability(a.device)[0] == 8:
+    major = get_compute_capability(a.device)[0]
+    if major in (8, 9):
         if tactic != -1:
             return None  # beyond the plan count, which is 0
-        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_fp4
+        if major == 9:
+            from ...gemm.sm90_fp4_dense import sm90_grouped_mm_fp4 as grouped_fp4
+        else:
+            from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_fp4 as grouped_fp4
 
-        return sm8x_grouped_mm_fp4(
+        return grouped_fp4(
             a, b, a_descale, b_descale, m_indptr, alpha, out_dtype, out, block_size
         )
     a_descale_cudnn_type = (

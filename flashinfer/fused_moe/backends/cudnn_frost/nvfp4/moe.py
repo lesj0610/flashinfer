@@ -54,7 +54,7 @@ _WEIGHT_KEYS = (
     "fc2_dequant_scale",
 )
 _TAG = "cudnn_frost-nvfp4-moe-v3"
-_UNSUPPORTED = "cuDNN Frost NVFP4 MoE kernels require SM8x, SM107a or SM120a"
+_UNSUPPORTED = "cuDNN Frost NVFP4 MoE kernels require SM8x, SM90, SM107a or SM120a"
 
 
 def _tensor_version(tensor):

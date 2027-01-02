@@ -1515,8 +1515,8 @@ class CuteDslMoEWrapper:
     parameter or `autotune()` context.
 
     Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
-    SM100 and SM103.
-    SM8x runs the SM80 path of :func:`cute_dsl_fused_moe`.
+    SM100 and SM103. SM90 runs the SM100 weights on its SM90 path
+    (``flashinfer.fused_moe.sm90``). SM8x runs the SM80 path of :func:`cute_dsl_fused_moe`.
 
     Attributes:
         num_experts: Total number of experts.
@@ -1554,7 +1554,7 @@ class CuteDslMoEWrapper:
         ...     output = moe.run(x, x_sf, topk_ids, topk_weights, w1, w1_sf, ...)
     """
 
-    @supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
+    @supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
     @flashinfer_api
     def __init__(
         self,
@@ -1736,11 +1736,10 @@ class CuteDslMoEWrapper:
                 quant_mode == "mxfp8"
                 and device_obj.type == "cuda"
                 and torch.cuda.is_available()
-                and torch.cuda.get_device_capability(device_obj)[0] == 8
+                and torch.cuda.get_device_capability(device_obj)[0] < 10
             ):
                 raise NotImplementedError(
-                    "On SM8x CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights, "
-                    "not quant_mode='mxfp8'."
+                    "Below SM100 CuTe-DSL MoE does not run quant_mode='mxfp8'."
                 )
 
         # Persistent CUDA resources for async-memset / GEMM1 overlap. These
@@ -2005,9 +2004,13 @@ class CuteDslMoEWrapper:
         torch.Tensor
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
-        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
-            # SM8x: the functional API's SM80 path under this configuration.
-            if w2_weight.shape[1] != self.hidden_size:
+        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] in (8, 9):
+            # SM8x or SM90: the functional API's SM80 or SM90 path under this
+            # configuration.
+            if (
+                torch.cuda.get_device_capability(x.device)[0] == 8
+                and w2_weight.shape[1] != self.hidden_size
+            ):
                 raise ValueError(
                     f"w2_weight has {w2_weight.shape[1]} output rows, expected "
                     f"hidden_size={self.hidden_size}"
@@ -2021,8 +2024,10 @@ class CuteDslMoEWrapper:
                 swiglu_limit=self.swiglu_limit, situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta, quant_mode=self.quant_mode,
                 per_token_scale=per_token_scale, tactic=tactic, nvfp4_4over6=nvfp4_4over6,
+                use_fused_finalize=self.use_fused_finalize,
                 clamped_relu2_limit=self.clamped_relu2_limit,
                 routing_weights_before_fc2=self.routing_weights_before_fc2,
+                swap_ab=self.swap_ab,
             )  # fmt: skip
         validate_pre_fc2_options(
             self.routing_weights_before_fc2,
@@ -2137,6 +2142,13 @@ class CuteDslMoEWrapper:
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""
         cuda = torch.cuda.is_available()
+        if cuda and torch.cuda.get_device_capability(self.device)[0] == 9:
+            from ..sm90.driver import SM90_FP4_TACTICS
+
+            # W4A8 and pre-FC2 routing take only the default on SM90
+            if self.quant_mode == "w4a8" or self.routing_weights_before_fc2:
+                return [-1]
+            return list(SM90_FP4_TACTICS)
         if (
             cuda and torch.cuda.get_device_capability(self.device)[0] == 8
         ):  # SM80 W4A16 path
@@ -2304,7 +2316,7 @@ def _cute_dsl_fused_moe_impl(
     )
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 @flashinfer_api(trace=cute_dsl_fused_moe_trace)
 def cute_dsl_fused_moe(
     x: torch.Tensor,
@@ -2354,7 +2366,9 @@ def cute_dsl_fused_moe(
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
     Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
-    SM100 and SM103. This is the simple functional API; for CUDA-graph support
+    SM100 and SM103. SM90 runs the SM100 weights on ``flashinfer.fused_moe.sm90``, W4A4
+    with per-token activation scales and a 4over6 recipe included, and rejects the packed
+    weights of ``prepare_sm80_*``. This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
     SM8x runs W4A4 and W4A16 on the packed weights of
     :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
@@ -2564,7 +2578,7 @@ def cute_dsl_fused_moe(
     """
     quant_mode = _canonicalize_quant_mode(quant_mode)
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
-    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] in (8, 9):
         from ..w4a16_moe_sm80 import sm8x_cute_dsl_fused_moe_nvfp4
 
         return sm8x_cute_dsl_fused_moe_nvfp4(locals())
@@ -2768,7 +2782,7 @@ def cute_dsl_fused_moe(
     return best_runner(inputs, tactic=best_tactic, **call_kwargs)
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107])
 @flashinfer_api(trace=cute_dsl_fused_moe_trace)
 def cute_dsl_fused_moe_nvfp4(
     x: torch.Tensor,
@@ -2865,7 +2879,7 @@ def cute_dsl_fused_moe_nvfp4(
     )
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
 @flashinfer_api(trace=cute_dsl_fused_moe_mxfp8_mxfp4_trace)
 def cute_dsl_fused_moe_mxfp8_mxfp4(
     x: torch.Tensor,
@@ -2951,7 +2965,7 @@ class CuteDslMxfp8Mxfp4MoEWrapper(CuteDslMoEWrapper):
     instance to that call's CUDA stream; create one wrapper per stream.
     """
 
-    @supported_compute_capability([80, 86, 87, 89, 100, 103])
+    @supported_compute_capability([80, 86, 87, 89, 90, 100, 103])
     @flashinfer_api
     def __init__(
         self,

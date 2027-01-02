@@ -612,7 +612,7 @@ _TRTLLM_ROUTED_ARCHS = (100, 103, 107)
 # compiles for major 12 as well, but those cubins fail at runtime on SM120/121.
 # SM8x entries in the tuples below run ``grouped_gemm_runners_sm8x`` where the
 # native module has no kernel for the architecture.
-_TRTLLM_ROUTED_FP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
+_TRTLLM_ROUTED_FP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107)
 
 # Prims-TS also requires an installed DSL that natively targets the device.
 _PRIMS_TS_ARCHS = (100, 103, 107)
@@ -644,8 +644,9 @@ _CUTILE_SUPPORTED_ACTIVATIONS = (
 )
 
 # NVFP4 CUTLASS fused MoE matches the flat-API skip: SM100/SM110/SM12x.
-# Major 10/11/12 covers SM100/103/107, SM110, and SM120/121.
-_CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
+# Major 10/11/12 covers SM100/103/107, SM110, and SM120/121. SM90 runs its
+# per-tensor 4over6 configurations through flashinfer.fused_moe.sm90.
+_CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # Per-tensor FP8 follows the dense CUTLASS architecture list.
 _CUTLASS_FP8_ARCHS = _CUTLASS_BF16_ARCHS
@@ -656,11 +657,13 @@ _CUTLASS_FP8_BLOCK_ARCHS = (90,)
 # MXFP8 activations x MXFP4 weights matches a *wider* flat-API skip than
 # MXFP8 x MXFP8: ``capability[0] not in [10, 11, 12]`` (SM100/103/107, SM110,
 # SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``.
-_CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
+_CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # MXFP8 x MXFP8 follows the narrower flat skip: ``capability[0] not in [10]``
-# (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x.
-_CUTLASS_MXFP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
+# (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x. SM8x and SM90
+# have no flat kernel: the unified runner runs the SM8x grouped-GEMM pipeline
+# (on SM90 with the wgmma grouped GEMM).
+_CUTLASS_MXFP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107)
 
 # INT4 W4A8 and Humming MXFP4 x FP8 are Hopper mixed-input paths.
 _CUTLASS_W4A8_ARCHS = (90,)
@@ -668,8 +671,8 @@ _CUTLASS_HUMMING_ARCHS = (90,)
 
 _CUDNN_GROUPED_GEMM_BF16_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 _CUDNN_GROUPED_GEMM_FP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
-_CUDNN_GROUPED_GEMM_MXFP8_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
-_CUDNN_GROUPED_GEMM_FP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
+_CUDNN_GROUPED_GEMM_MXFP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
+_CUDNN_GROUPED_GEMM_FP4_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 
 # Default MMA pair shared by the FP4 ``prepare_*`` helpers
@@ -684,12 +687,13 @@ class TrtllmFp4Config:
     ``supported(arch)`` reflects the routed-MoE cubin manifest. Variant-specific
     restrictions are applied by ``TrtllmFp4RoutedRunner.check_support()``:
     NVFP4/MXFP4 support SM100/SM103/SM107, while W4A16 supports SM100/SM107
-    and remains disabled on SM103.
+    and remains disabled on SM103. SM90 runs NVFP4 x NVFP4 per-token 4over6
+    on the same view (``flashinfer.fused_moe.sm90``).
     """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _TRTLLM_ROUTED_ARCHS
+        return arch in _TRTLLM_ROUTED_ARCHS or arch == 90
 
     @staticmethod
     def prepare_weights(
@@ -2350,7 +2354,8 @@ class CutlassNvfp4Config:
     ``TrtllmFp4Config.prepare_activations``.
 
     This config is not in the default backend search list. Select it
-    explicitly with ``BackendOptions((CutlassNvfp4Config(),))``.
+    explicitly with ``BackendOptions((CutlassNvfp4Config(),))``. SM90 runs
+    its per-tensor 4over6 configurations (``flashinfer.fused_moe.sm90``).
     """
 
     @classmethod
@@ -2558,7 +2563,8 @@ def _mxfp8_activation_quant(
 
 @dataclass(frozen=True)
 class CutlassMxfp8Mxfp4Config:
-    """CUTLASS MXFP8-activation x MXFP4-weight backend for SM100 / SM110 / SM12x.
+    """CUTLASS MXFP8-activation x MXFP4-weight backend for SM80 to SM89, SM90 (W4A8 on
+    ``flashinfer.fused_moe.sm90``'s e4m3 wgmma) and SM100 / SM110 / SM12x.
 
     Activations follow the TRTLLM canonical MXFP8 pack (E4M3 ``[M, H]`` plus a
     linear E8M0 block scale ``[M, H // 32]``), so one ``MoEActivationPack``
@@ -2786,15 +2792,17 @@ class CuteDslConfig:
     ``prepare_weights`` is static: even when called through a config instance,
     pass ``swap_ab=True`` explicitly to select that layout.
     W4A16 always uses activations on B; False selects its in-kernel transpose
-    for compatibility with the original 64-row layout.
+    for compatibility with the original 64-row layout. SM90 runs W4A4
+    per-token 4over6 on the same view (``flashinfer.fused_moe.sm90``).
     """
 
     swap_ab: bool = False
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        # SM100, SM103 (Blackwell) + SM107 (Rubin) — tighten when CuteDSL adds more targets
-        return arch in (100, 103, 107)
+        # SM100, SM103 (Blackwell) + SM107 (Rubin) — tighten when CuteDSL adds more targets;
+        # SM90 through flashinfer.fused_moe.sm90.
+        return arch in (100, 103, 107) or arch == 90
 
     @staticmethod
     def prepare_weights(
@@ -3389,7 +3397,7 @@ class SM80Nvfp4Config(SM80Nvfp4Bf16Config):
 
 @dataclass(frozen=True)
 class SM80Mxfp4Config:
-    """SM8x MXFP4-weight backend on the SM80 W4A16 kernels.
+    """SM8x MXFP4-weight backend on the SM80 W4A16 kernels, and SM90's MXFP4 x MXFP4.
 
     :class:`TrtllmFp4Config`'s MXFP4 x MXFP8 and MXFP4 x BF16 support, and
     :class:`CuTileMxfp4Config`'s MXFP4 x MXFP4 (BF16 hidden states, packed
@@ -3397,11 +3405,14 @@ class SM80Mxfp4Config:
     ``do_finalize=True``), with every runner's activations of each pair (limits
     in output units), on the packed weights of
     :func:`flashinfer.fused_moe.prepare.prepare_sm80_mxfp4_weights`.
+
+    SM90 runs the MXFP4 x MXFP4 contract only, on its own wgmma kernels and
+    weight view; its other pairs have their own backends there.
     """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _SM80_NVFP4_ARCHS
+        return arch in _SM80_NVFP4_ARCHS or arch == 90
 
     @staticmethod
     def prepare_weights(
@@ -3424,9 +3435,19 @@ class SM80Mxfp4Config:
         """
         from .prepare import _activation_param_view
         from .prepare import prepare_sm80_mxfp4_weights
+        from .prepare import _prepare_sm90_mxfp4_weights
+        from ..utils import get_compute_capability
 
         activation = activation or SwiGLU()
-        view = prepare_sm80_mxfp4_weights(
+        target = torch.device(device if device is not None else w1_fp4.device)
+        arch = None
+        if target.type == "cuda":
+            major, minor = get_compute_capability(target)
+            arch = major * 10 + minor
+        prepare = (
+            _prepare_sm90_mxfp4_weights if arch == 90 else prepare_sm80_mxfp4_weights
+        )
+        view = prepare(
             w1_fp4,
             w1_block_scale,
             w2_fp4,
@@ -3639,7 +3660,7 @@ class CudnnFrostBf16Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in (80, 86, 87, 89, 107, 120)
+        return arch in (80, 86, 87, 89, 90, 107, 120)
 
     prepare_weights = staticmethod(CutlassBf16Config.prepare_weights)
 
@@ -3667,7 +3688,7 @@ class CudnnFrostMxfp8Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in (80, 86, 87, 89, 107, 120)
+        return arch in (80, 86, 87, 89, 90, 107, 120)
 
     prepare_weights = staticmethod(CutlassMxfp8Config.prepare_weights)
     prepare_activations = staticmethod(CutlassMxfp8Config.prepare_activations)
@@ -3685,7 +3706,7 @@ class CudnnFrostNvfp4Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in (80, 86, 87, 89, 107, 120)
+        return arch in (80, 86, 87, 89, 90, 107, 120)
 
     prepare_weights = staticmethod(CutlassNvfp4Config.prepare_weights)
     prepare_activations = staticmethod(CutlassNvfp4Config.prepare_activations)
@@ -3704,7 +3725,7 @@ class CudnnFrostMxfp8Mxfp4Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in (80, 86, 87, 89, 107, 120)
+        return arch in (80, 86, 87, 89, 90, 107, 120)
 
     prepare_weights = staticmethod(CutlassMxfp8Mxfp4Config.prepare_weights)
     prepare_activations = staticmethod(CutlassMxfp8Mxfp4Config.prepare_activations)
@@ -3714,11 +3735,9 @@ class CudnnFrostMxfp8Mxfp4Config:
 class FrostLowLatencyConfig:
     """Low-token routed MoE on SM8x/SM90/SM100/SM103/SM107/SM120.
 
-    SM8x runs every SM120 format through the scalar FMA kernels; SM80 also
-    tunes Ampere MMA tiles for BF16/FP16.
+    SM8x and SM90 run every SM120 format through the scalar FMA kernels; SM80
+    also tunes Ampere MMA tiles for BF16/FP16.
 
-    SM90 supports BF16, FP16, ordinary per-tensor FP8, DeepSeek FP8 and
-    NVFP4/MXFP4/MXINT4-weight with BF16/FP16-activation FMA.
     Explicit opt-in; omitted from the default backend list. Autotuning selects
     Tensor Core tile sizes or a scalar FMA tactic (top-k <= 32) using the same
     prepared weights and numerical contract. Both are multi-kernel pipelines,

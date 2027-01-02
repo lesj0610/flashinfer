@@ -88,7 +88,7 @@ def grouped_gemm_nt_masked(
 
     Routes to the architecture-specific kernel for the device's compute
     capability: SM100/SM103 use the Blackwell kernel, SM107 the Rubin one.
-    SM8x runs the Blackwell kernel's checks, then its own GEMMs.
+    SM8x and SM90 run the Blackwell kernel's checks, then their own GEMMs.
 
     Executes a masked, batched matrix multiplication with scale factors and
     optional per-batch alpha scaling on the output.  ``alpha`` is currently
@@ -357,7 +357,9 @@ def grouped_gemm_nt_masked(
             alpha_dtype=alpha_dtype,
         )
 
-    elif (major, minor) in ((10, 0), (10, 3), (8, 0), (8, 6), (8, 7), (8, 9)):
+    elif (major, minor) in (
+        (10, 0), (10, 3), (8, 0), (8, 6), (8, 7), (8, 9), (9, 0),
+    ):  # fmt: skip
         # ----------------------------------------------------------------
         # SM100/SM103 (Blackwell)
         # ----------------------------------------------------------------

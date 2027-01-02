@@ -72,6 +72,13 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
                  const_cast<float*>(scales_b), reinterpret_cast<__nv_bfloat16*>(mat_d), shape_n,
                  shape_m, shape_n, shape_k, stream, internal_quantize_a, internal_quantize_b);
   }
+
+  if constexpr (!internal_quantize_a && !internal_quantize_b) {
+    fp8_gemm_run(reinterpret_cast<__nv_fp8_e4m3*>(const_cast<void*>(mat_a)), shape_k,
+                 reinterpret_cast<__nv_fp8_e4m3*>(const_cast<void*>(mat_b)), shape_k,
+                 reinterpret_cast<ElementD*>(mat_d), shape_n, shape_m, shape_n, shape_k,
+                 const_cast<float*>(scales_a), const_cast<float*>(scales_b), stream);
+  }
 #else   // COMPILE_HOPPER_TMA_GEMMS
   TLLM_THROW("fp8 blockscale gemm only supported on Hopper.");
 #endif  // COMPILE_HOPPER_TMA_GEMMS
@@ -154,7 +161,7 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemm(
                        std::is_same_v<ElementB, __nv_fp8_e4m3>) {
     fp8_grouped_gemm_run(nullptr, fp8_mat_a, per_token_per_128c_scales,
                          reinterpret_cast<__nv_bfloat16 const*>(mat_b), fp8_mat_b, per_block_scales,
-                         reinterpret_cast<__nv_bfloat16*>(mat_d), problem_m_offsets, num_problems,
+                         reinterpret_cast<ElementD*>(mat_d), problem_m_offsets, num_problems,
                          expected_m, max_shape_m_4_align_, max_shape_m_32_align_padded_, shape_n,
                          shape_k, stream, internal_quantize_a, internal_quantize_b);
   } else {
@@ -192,7 +199,7 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemmPrequa
     int64_t const clamped_m_padded = static_cast<int64_t>(std::max<size_t>(max_shape_m_padded, 1));
     fp8_grouped_gemm_run(nullptr, const_cast<__nv_fp8_e4m3*>(mat_a), const_cast<float*>(scales_a),
                          nullptr, reinterpret_cast<__nv_fp8_e4m3*>(const_cast<void*>(mat_b)),
-                         const_cast<float*>(scales_b), reinterpret_cast<__nv_bfloat16*>(mat_d),
+                         const_cast<float*>(scales_b), reinterpret_cast<ElementD*>(mat_d),
                          problem_m_offsets, num_problems, expected_m, clamped_m, clamped_m_padded,
                          shape_n, shape_k, stream, /*internal_quantize_a=*/false,
                          /*internal_quantize_b=*/false);
@@ -392,6 +399,10 @@ template class CutlassFp8BlockScaleGemmRunner<__nv_bfloat16, __nv_bfloat16, __nv
 template class CutlassFp8BlockScaleGemmRunner<__nv_bfloat16, __nv_fp8_e4m3, __nv_bfloat16>;
 template class CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_bfloat16, __nv_bfloat16>;
 template class CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16>;
+#ifdef TRTLLM_FP8_GEMM_FLOAT_OUTPUTS
+template class CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, half>;
+template class CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, float>;
+#endif
 
 }  // namespace kernels::fp8_blockscale_gemm
 

@@ -63,7 +63,7 @@ def _call(monkeypatch, capability, sm100_kernel=None, rubin_kernel=None):
     )
 
 
-@pytest.mark.parametrize("capability", [(12, 0), (12, 1), (11, 1), (9, 0)])
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1), (11, 1)])
 def test_unsupported_architectures_are_refused_at_the_entry(monkeypatch, capability):
     with pytest.raises(ValueError, match=r"only supported on SM100, SM103 and SM107"):
         _call(monkeypatch, capability)
@@ -75,7 +75,7 @@ def test_sm110_keeps_its_own_earlier_refusal(monkeypatch):
         _call(monkeypatch, (11, 0))
 
 
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (8, 0), (8, 9)])
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (8, 0), (8, 9), (9, 0)])
 def test_blackwell_still_reaches_the_kernel(monkeypatch, capability):
     seen = {}
 

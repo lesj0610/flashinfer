@@ -65,6 +65,7 @@ from tests.moe.utils import (
     fp8_per_tensor_global_scale,
     fp8_per_tensor_requant_hook,
     powlu_ref,
+    sm90_fp4_moe_runs,
 )
 from flashinfer.utils import (
     get_compute_capability,
@@ -120,13 +121,16 @@ def test_cutlass_bf16_config_architectures_and_registration():
     assert CutlassHummingConfig.supported(90)
     for arch in (100, 103, 107, 110, 120, 121):
         assert CutlassNvfp4Config.supported(arch)
+    for arch in (90, 100, 103, 107, 110, 120, 121):
         assert CutlassMxfp8Mxfp4Config.supported(arch)
     for arch in (100, 103, 107):
         assert CutlassMxfp8Config.supported(arch)
+    # SM90 runs the 4over6 tuples and the MXFP4 x MXFP8 one (flashinfer.fused_moe.sm90); the
+    # runners reject the rest.
+    assert CutlassNvfp4Config.supported(90)
     assert not CutlassW4A16Config.supported(100)
-    assert not CutlassNvfp4Config.supported(90)
     assert not CutlassFp8BlockConfig.supported(100)
-    assert not CutlassMxfp8Config.supported(90)
+    assert CutlassMxfp8Config.supported(90)
     assert not CutlassMxfp8Config.supported(110)
     assert not CutlassW4A8Config.supported(100)
     assert not CutlassHummingConfig.supported(100)
@@ -2324,6 +2328,9 @@ def _run_flat_cutlass_independently(
     fc2 = view["fc2_expert_weights"]
     if packed_fp4:
         fc1, fc2 = fc1.view(torch.int64), fc2.view(torch.int64)
+    # FP4 weights on SM90 have no fused finalize, and MXFP4 there takes no profile_ids.
+    sm90_fp4 = packed_fp4 and get_compute_capability(x.device)[0] == 9
+    sm90_mxfp4 = sm90_fp4 and config_cls is CutlassMxfp8Mxfp4Config
     cutlass_fused_moe(
         x,
         act.topk_ids,
@@ -2348,8 +2355,8 @@ def _run_flat_cutlass_independently(
         # Written out rather than read off the runner: if a runner stops using
         # the fused finalize, this comparison should surface that as a
         # difference instead of silently following it.
-        use_fused_finalize=True,
-        profile_ids=[-1, -1],
+        use_fused_finalize=not sm90_fp4,
+        profile_ids=None if sm90_mxfp4 else [-1, -1],
         **_independent_activation_params(config.activation, num_experts, x.device),
     )
     return output
@@ -2581,9 +2588,36 @@ cutlass_nvfp4_required = pytest.mark.skipif(
 )
 
 
+def _is_sm90_cutlass_nvfp4_supported() -> bool:
+    """SM90 runs per-tensor NVFP4 x NVFP4 (flashinfer.fused_moe.sm90)."""
+    return (
+        torch.cuda.is_available()
+        and is_sm90a_supported(torch.device("cuda"))
+        and CutlassNvfp4Config.supported(90)
+        and sm90_fp4_moe_runs(
+            "cutlass",
+            per_token=False,
+            activation_type=SwiGLU().type,
+        )
+    )
+
+
+cutlass_nvfp4_or_sm90_required = pytest.mark.skipif(
+    not _is_cutlass_nvfp4_runtime_supported()
+    and not _is_sm90_cutlass_nvfp4_supported(),
+    reason="requires SM8x/SM90/SM100/SM110/SM12x CUTLASS NVFP4 GPU and CUDA toolkit",
+)
+
+
 def _flat_cutlass_sm100(*args):
     # On SM8x the flat CUTLASS API runs FP4 on packed weights and has no MXFP8 kernel.
     if get_compute_capability(torch.device("cuda"))[0] >= 10:
+        return _run_flat_cutlass_independently(*args)
+
+
+def _flat_cutlass_fp4(*args):
+    # As _flat_cutlass_sm100, plus SM90: its flat API takes the FP4 weights themselves.
+    if get_compute_capability(torch.device("cuda"))[0] >= 9:
         return _run_flat_cutlass_independently(*args)
 
 
@@ -2725,7 +2759,7 @@ def _nvfp4_requant_hook(device):
     return hook
 
 
-@cutlass_nvfp4_required
+@cutlass_nvfp4_or_sm90_required
 @pytest.mark.parametrize("activation", _CUTLASS_ACTIVATIONS)
 def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     config, act, weights, view = _make_nvfp4_case(activation=activation)
@@ -2741,13 +2775,12 @@ def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     runner = _pin_fallback_winner(layer, act)
 
     actual = layer(act, weights)
-    flat = _flat_cutlass_sm100(
-        CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config
-    )
+    flat = _flat_cutlass_fp4(CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config)
     expected = _nvfp4_quantized_reference(act, view, activation)
 
     assert layer.winner_backend == "cutlass_nvfp4"
-    assert runner._workspace is not None
+    # SM90 allocates its own workspace per call.
+    assert runner._workspace is not None or runner._device_arch == 90
     if flat is not None:
         torch.testing.assert_close(actual, flat, rtol=0, atol=0)
     assert torch.isfinite(actual).all(), "CUTLASS NVFP4 produced non-finite output"
@@ -2762,7 +2795,7 @@ def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     _assert_numerically_close(actual, expected, rtol=ref_rtol, atol=ref_atol)
 
 
-@cutlass_nvfp4_required
+@cutlass_nvfp4_or_sm90_required
 @pytest.mark.parametrize(
     "recipe",
     [
@@ -2868,12 +2901,14 @@ def _is_cutlass_mxfp8_runtime_supported() -> bool:
         return is_sm100a_supported(device)
     if arch == 107:
         return is_sm100f_supported(device)
-    return arch in (80, 86, 87, 89)
+    return arch in (80, 86, 87, 89, 90)
 
 
 cutlass_mxfp8_mxfp4_required = pytest.mark.skipif(
-    not _is_cutlass_nvfp4_runtime_supported(),
-    reason="requires SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU and CUDA toolkit",
+    not _is_cutlass_nvfp4_runtime_supported()
+    and not _is_sm90_cutlass_nvfp4_supported(),
+    reason="requires SM8x/SM90/SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU "
+    "and CUDA toolkit",
 )
 
 cutlass_mxfp8_required = pytest.mark.skipif(
@@ -3176,7 +3211,7 @@ def test_cutlass_mxfp8_mxfp4_moe_layer_matches_quantized_reference(activation):
     layer = MoELayer(config)
     _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = _flat_cutlass_sm100(
+    flat = _flat_cutlass_fp4(
         CutlassMxfp8Mxfp4Config, "cutlass_mxfp8_mxfp4", act, weights, config
     )
     expected = _reference(
@@ -3731,7 +3766,7 @@ def _assert_backends_share_activation_pack(
     )
 
 
-@cutlass_nvfp4_required
+@cutlass_nvfp4_or_sm90_required
 def test_cutlass_nvfp4_shares_canonical_pack_with_trtllm_and_cute_dsl():
     """The NVFP4 pack from ``TrtllmFp4Config.prepare_activations`` feeds
     TRTLLM, CuTe-DSL, and CUTLASS runners built from one ``MoELayer``."""

@@ -41,10 +41,12 @@ from ..jit import (
     sm103a_nvcc_flags,
     sm100a_nvcc_flags,
     sm100f_nvcc_flags,
-    sm90a_nvcc_flags,
 )
 from ..jit.cpp_ext import is_cuda_version_at_least
-from ..jit.fp4_quantization import gen_fp4_quantization_sm80_module
+from ..jit.fp4_quantization import (
+    gen_fp4_quantization_sm80_module,
+    software_cvt_nvcc_flags,
+)
 from ..utils import (
     _check_block_scale_quantization_support,
     backend_requirement,
@@ -226,7 +228,7 @@ def gen_fp4_quantization_sm107_module() -> JitSpec:
 
 
 def gen_fp4_quantization_sm90_module() -> JitSpec:
-    return gen_fp4_quantization_module(sm90a_nvcc_flags, "90")
+    return gen_fp4_quantization_module(software_cvt_nvcc_flags("90"), "90")
 
 
 def gen_fp4_quantization_sm110_module() -> JitSpec:
@@ -744,8 +746,10 @@ def get_fp4_quantization_module(backend: str = "100"):
         padded_k = round_up(scale_k, 4)
         padded_k_int32 = padded_k // 4
         padded_m = round_up(m, 128)
-        output = torch.empty(l, m, k // 2, device=device, dtype=torch.uint8)
-        output_scales = torch.empty(
+        # The kernel writes the rows of mask only; the SM90 masked GEMM copies whole buffers.
+        alloc = torch.zeros if backend == "90" else torch.empty
+        output = alloc(l, m, k // 2, device=device, dtype=torch.uint8)
+        output_scales = alloc(
             l, padded_m, padded_k_int32, device=device, dtype=torch.int32
         )
 
@@ -837,8 +841,10 @@ def get_fp4_quantization_module(backend: str = "100"):
         padded_k = round_up(scale_k, 4)
         padded_k_int32 = padded_k // 4
         padded_m = round_up(m, 128)
-        output = torch.empty(l, m, k // 2, device=device, dtype=torch.uint8)
-        output_scales = torch.empty(
+        # The kernel writes the rows of mask only; the SM90 masked GEMM copies whole buffers.
+        alloc = torch.zeros if backend == "90" else torch.empty
+        output = alloc(l, m, k // 2, device=device, dtype=torch.uint8)
+        output_scales = alloc(
             l, padded_m, padded_k_int32, device=device, dtype=torch.int32
         )
 
@@ -982,7 +988,7 @@ def silu_and_mul_nvfp4_quantize(
     r"""Apply SwiGLU and NVFP4 quantization in one CuTe-DSL kernel.
 
     Computes ``silu(input[..., :K]) * input[..., K:]`` before quantization.
-    Requires CuTe-DSL and an SM8x or SM100+ GPU.
+    Requires CuTe-DSL and an SM80+ GPU.
 
     Parameters
     ----------
@@ -1030,10 +1036,10 @@ def silu_and_mul_nvfp4_quantize(
 
     # Reject unsupported GPUs before CuTe-DSL compilation.
     major, minor = get_compute_capability(input.device)
-    if major < 8 or major == 9:
+    if major < 8:
         raise RuntimeError(
-            "silu_and_mul_nvfp4_quantize requires an SM8x or SM100+ GPU; "
-            f"got SM{major}{minor}."
+            "silu_and_mul_nvfp4_quantize requires an SM80+ GPU (compute capability "
+            f">= 8.0); got SM{major}{minor}."
         )
 
     from ..cute_dsl import is_cute_dsl_available
@@ -1154,8 +1160,8 @@ def fp4_quantize(
 
         - ``"auto"`` (default): the CUDA kernel, or the batch-invariant class
           under ``batch_invariant=True`` (which requires ``"auto"``).
-        - ``"cuda"``: stable CUDA kernel on SM8x and SM100+.
-        - ``"cute-dsl"``: CuTe-DSL kernel (SM8x and SM100+, **experimental**).
+        - ``"cuda"``: stable CUDA kernel on SM80+.
+        - ``"cute-dsl"``: CuTe-DSL kernel (SM80+, **experimental**).
           Supported combinations:
 
           * ``sf_vec_size=16, sf_use_ue8m0=False``: all layouts,
@@ -1559,8 +1565,8 @@ def e2m1_and_ufp8sf_scale_to_float(
     ufp8_scale_tensor : torch.Tensor
         Scale-factor tensor in UFP8 format with dtype ``uint8``.
     global_scale_tensor : torch.Tensor, optional
-        Global scale factor of shape ``[1]`` and dtype ``float32``.  On SM8x
-        and SM100+ it applies to E4M3 scales (``ufp8_type=1``) only.
+        Global scale factor of shape ``[1]`` and dtype ``float32``.  On SM80
+        and newer it applies to E4M3 scales (``ufp8_type=1``) only.
     sf_vec_size : int
         Scale-factor vector size.  Defaults to ``16``.
     ufp8_type : int
@@ -1610,7 +1616,7 @@ def e2m1_and_ufp8sf_scale_to_float(
             ufp8_type,
             is_sf_swizzled_layout,
         )
-    if major == 8 and global_scale_tensor is None:
+    if major < 10 and global_scale_tensor is None:
         # As in the host fallback above: no global scale is 1.0.
         global_scale_tensor = torch.ones(1, dtype=torch.float32)
     device_arch = f"{major * 10 + minor}"
@@ -1740,8 +1746,8 @@ def nvfp4_quantize(
 
         - ``"auto"`` (default): ``"cuda"``, or the batch-invariant kernel
           under ``batch_invariant=True`` (which requires ``"auto"``).
-        - ``"cuda"``: stable CUDA kernel on SM8x and SM100+.
-        - ``"cute-dsl"``: CuTe-DSL kernel (SM8x and SM100+, **experimental**);
+        - ``"cuda"``: stable CUDA kernel on SM80+.
+        - ``"cute-dsl"``: CuTe-DSL kernel (SM80+, **experimental**);
           supports all ``sfLayout`` values
           (``layout_128x4`` / ``layout_8x4`` / ``layout_linear``)
           and input dtypes fp16/bf16/float8_e4m3fn, but only
@@ -2101,8 +2107,8 @@ def mxfp4_quantize(
 
         - ``"auto"`` (default): ``"cuda"``, or the batch-invariant kernel
           under ``batch_invariant=True`` (which requires ``"auto"``).
-        - ``"cuda"``: stable CUDA kernel on SM8x and SM100+.
-        - ``"cute-dsl"``: CuTe-DSL kernel (SM8x and SM100+, **experimental**).
+        - ``"cuda"``: stable CUDA kernel on SM80+.
+        - ``"cute-dsl"``: CuTe-DSL kernel (SM80+, **experimental**).
     enable_pdl : bool, optional
         Whether to enable Programmatic Dependent Launch.  Only used when
         ``backend == "cute-dsl"``.  Auto-detected from device capability
@@ -2814,7 +2820,7 @@ def nvfp4_kv_dequantize_paged(
     )
 
 
-@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _nvfp4_kv_quant_check(input, global_scale):
     return True
 
@@ -2827,7 +2833,7 @@ def nvfp4_kv_quantize(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""GPU quantization to the NVFP4 KV-cache format with linear block-scale layout.
 
-    Requires SM8x or SM100+. On SM8x the E2M1 conversion runs in software, with
+    Requires SM80+. Below SM100 the E2M1 conversion runs in software, with
     the same results as the ``cvt.rn.satfinite.e2m1x2.f32`` PTX instruction.
 
     Parameters
@@ -2851,9 +2857,9 @@ def nvfp4_kv_quantize(
     M, K = input.shape
     if K % _NVFP4_BLOCK_SIZE != 0:
         raise ValueError(f"K dimension ({K}) must be divisible by {_NVFP4_BLOCK_SIZE}")
-    # The SM8x path: its kernel reads one float32 global scale and loads the
+    # The SM80-SM90 path: its kernel reads one float32 global scale and loads the
     # input in 4-byte element pairs, which the module does not check.
-    sw_cvt = input.is_cuda and get_compute_capability(input.device)[0] == 8
+    sw_cvt = input.is_cuda and get_compute_capability(input.device)[0] < 10
     if sw_cvt:
         if input.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(

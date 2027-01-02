@@ -1392,9 +1392,10 @@ def _check_group_deepgemm_fp8_nt_contiguous_problem_size(
     major_b = get_major_type_ab(b_fp8[0])
     if major_a != MajorTypeAB.KMajor:
         raise ValueError(f"major_a must be KMajor, but got {major_a}")
-    # SM8x takes the SM100 operand contract and leaves the cached arch to the device that runs DeepGEMM
+    # SM8x and SM90 take the SM100 operand contract and leave the cached arch to the device that
+    # runs DeepGEMM
     if (
-        get_compute_capability(a_fp8[0].device)[0] != 8
+        get_compute_capability(a_fp8[0].device)[0] not in (8, 9)
         and must_be_k_major()
         and major_b != MajorTypeAB.KMajor
     ):

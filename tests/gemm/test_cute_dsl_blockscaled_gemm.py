@@ -268,8 +268,8 @@ def test_blockscaled_gemm_python_interface(
             )
 
 
-def _sm8x(dev):  # SM8x runs its own masked grouped GEMM
-    return torch.cuda.get_device_capability(dev)[0] == 8
+def _sm8x_sm90(dev):  # SM8x and SM90 run their own masked grouped GEMMs
+    return torch.cuda.get_device_capability(dev)[0] in (8, 9)
 
 
 @pytest.mark.skipif(
@@ -287,7 +287,7 @@ def test_grouped_gemm_nt_masked_scheduler_empty_experts():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     dev = torch.device("cuda:0")
-    if not (is_sm100a_supported(dev) or is_sm100f_supported(dev) or _sm8x(dev)):
+    if not (is_sm100a_supported(dev) or is_sm100f_supported(dev) or _sm8x_sm90(dev)):
         pytest.skip("NVFP4 grouped GEMM requires SM100")
 
     sf_vec = 16
@@ -354,7 +354,7 @@ def test_grouped_gemm_nt_masked_output_layout_contract():
         pytest.skip("CUDA required")
     dev = torch.device("cuda:0")
     # cute-dsl grouped GEMM is SM100-only (SM110 is explicitly unsupported).
-    if not (is_sm100a_supported(dev) or is_sm100f_supported(dev) or _sm8x(dev)):
+    if not (is_sm100a_supported(dev) or is_sm100f_supported(dev) or _sm8x_sm90(dev)):
         pytest.skip("NVFP4 grouped GEMM requires SM100")
 
     sf_vec = 16

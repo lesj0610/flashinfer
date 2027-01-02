@@ -3,10 +3,7 @@
 `FrostLowLatencyConfig` adds an explicit low-token candidate to `MoELayer` on
 SM100/SM103/SM107, with FMA coverage on SM80, SM90 and SM120 and bounded
 grouped Tensor Core candidates on SM80/SM90/SM103/SM120.
-SM80 admits BF16/FP16 inputs and weights; its other quantized formats remain unsupported.
-SM90 admits BF16, FP16, ordinary per-tensor FP8, DeepSeek block FP8 and
-NVFP4/MXFP4/MXINT4 weights with BF16/FP16 activations. MXFP8 inputs and NVFP4 activations remain
-unsupported on SM90. The MX Tensor Core path uses
+SM8x and SM90 admit every SM120 format through FMA. The MX Tensor Core path uses
 CuTe DSL and the existing FlashInfer low-latency blockscaled GEMM's TMA
 producers and epilogue. It does not depend on cuDNN.
 
@@ -369,7 +366,7 @@ the BF16 table or the earlier unclamped-SwiGLU cohort.
 
 | Property | Support |
 |---|---|
-| Architecture | SM80: BF16/FP16 FMA and bounded grouped BF16/FP16 warp MMA; SM90: FMA, grouped BF16/FP16/per-tensor FP8/DeepSeek block FP8 WGMMA, and bounded W8A16 warp MMA; SM100/107: FMA and MX Tensor Core; SM103: FMA, MX Tensor Core, and bounded W8A16/packed-NVFP4 warp MMA; SM120: FMA and bounded dense/per-tensor FP8/DeepSeek block FP8/W8A16/packed-NVFP4 warp MMA. Supported dtype, activation, shape and compiler combinations are restricted to the qualified candidate sections below; SM80/90/120 routing supports top-k <= 32. |
+| Architecture | SM80: BF16/FP16 FMA and bounded grouped BF16/FP16 warp MMA; SM90: FMA, grouped BF16/FP16/per-tensor FP8/DeepSeek block FP8 WGMMA, and bounded W8A16 warp MMA; SM100/107: FMA and MX Tensor Core; SM103: FMA, MX Tensor Core, and bounded W8A16/packed-NVFP4 warp MMA; SM120: FMA and bounded dense/per-tensor FP8/DeepSeek block FP8/W8A16/packed-NVFP4 warp MMA. Supported dtype, activation, shape and compiler combinations are restricted to the qualified candidate sections below; SM8x/90/120 routing supports top-k <= 32, or top-k <= E for MX inputs on SM8x/90. |
 | Input | Static per-tensor E4M3 FP8; E4M3 MXFP8 with linear group-32 UE8M0 scales; packed NVFP4 with linear group-16 E4M3 scales; or unquantized BF16/FP16 |
 | Weights | Per-tensor FP8 input: per-expert E4M3 FP8 with static calibration; MX input: MXFP4 or MXFP8 with group-32 UE8M0 scales; NVFP4 input: NVFP4 with group-16 E4M3 scales; unquantized input: matching BF16/FP16 weights, or E4M3/NVFP4/MXFP4/MXINT4 weight-only checkpoints with BF16/FP16 input and output |
 | Output | Quantized paths: BF16; unquantized paths: BF16 or FP16. Finalized or raw token/slot-ordered expert rows |
@@ -875,9 +872,9 @@ also remains outside this routed-only backend.
 
 ## Hopper FMA coverage
 
-SM90 uses the shared BF16/FP16/per-tensor-FP8 FMA kernels and FFI binding.
-It does not admit integer Tensor Core tactics or the unqualified MX/NVFP4
-formats. The final consolidated H100 run passed 109 tests, with 111
+SM90 uses the shared FMA kernels and FFI binding of every format.
+It does not admit integer Tensor Core tactics. MXFP8 inputs and NVFP4 activations
+are newer than the H100 runs below. The final consolidated H100 run passed 109 tests, with 111
 unsupported-format, Tensor-Core or native-fallback cases skipped across all
 seven Frost test files. This run includes the destination-device padding fix
 and final guard tests; it supersedes the earlier preliminary 103-pass run.
