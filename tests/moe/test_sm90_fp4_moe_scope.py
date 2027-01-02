@@ -880,8 +880,15 @@ class TestSm90CuteDslFlatDispatch:
             ([256, 24, 7], True),  # a JSON cache returns lists
             ([256, 24, 5], False),
             (-1, True),
-            # an explicit pair is not a cache entry
-            (((256, 8, 4), (256, 16, 0)), True),
+            (((512, 24, 5), (512, 24, 4)), True),  # valid same-N pair
+            ([[512, 24, 5], [512, 24, 4]], True),  # JSON nested list round-trip
+            (((512, 24, 5), (512, 24, 9)), False),  # bad G2 stage
+            (((512, 24, 9), (512, 24, 4)), False),  # bad G1 stage
+            (((512, 24, 5), (256, 48, 3)), False),  # cross-N cache entry rejected
+            (
+                ((256, 8, 4), (256, 16, 0)),
+                False,
+            ),  # cross-N pair rejected as cache entry
             ([256, "x", 7], False),  # malformed entry
         ],
     )
@@ -892,8 +899,107 @@ class TestSm90CuteDslFlatDispatch:
         """
         from types import SimpleNamespace
 
-        runner = SimpleNamespace(_module_tactics=lambda: ((256, 24, 7), (128, 8, 10)))
+        t_all = ((256, 24, 7), (128, 8, 10), (512, 24, 5), (512, 24, 4), (256, 48, 3))
+        runner = SimpleNamespace(_module_tactics=lambda gemm=0: t_all)
         assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], tactic) is valid
+
+    def test_same_n_decoupled_pairs_and_cache_key(self):
+        """``get_valid_tactics`` emits targeted same-N pairs and cache keys track ``fused_finalize``."""
+        from types import SimpleNamespace
+
+        t1 = (
+            (512, 24, 5),
+            (512, 48, 4),
+            (256, 48, 7),
+            (256, 48, 3),
+            (256, 48, 4),
+            (256, 80, 5),
+            (256, 128, 4),
+        )
+        t2 = (
+            (512, 24, 5),
+            (512, 24, 4),
+            (512, 48, 4),
+            (256, 48, 7),
+            (256, 48, 3),
+            (256, 48, 4),
+            (256, 80, 5),
+            (256, 80, 4),
+            (256, 128, 4),
+            (256, 128, 5),
+        )
+        runner = SimpleNamespace(
+            _module_tactics=lambda gemm=0: t1
+            if gemm == 1
+            else (t2 if gemm == 2 else t1)
+        )
+        tactics = driver.Sm90Fp4MoeRunner.get_valid_tactics(runner, [], None)
+        pairs = [t for t in tactics if len(t) == 2]
+        assert pairs == [
+            ((512, 24, 5), (512, 24, 4)),
+            ((512, 48, 4), (256, 48, 3)),
+            ((512, 48, 4), (256, 48, 4)),
+            ((256, 80, 5), (256, 80, 4)),
+            ((256, 128, 4), (256, 128, 5)),
+        ]
+        for p in pairs:
+            assert p[0][1] == p[1][1]
+            assert driver.Sm90Fp4MoeRunner.validate_tactic(runner, [], p)
+            assert driver.Sm90Fp4MoeRunner.validate_tactic(
+                runner, [], [list(p[0]), list(p[1])]
+            )
+
+        # Cache key separates fused_finalize=True vs False
+        base = dict(
+            x_global=None,
+            recipe=None,
+            exact=False,
+            epi1=SimpleNamespace(act=0),
+            w4a16=None,
+            per_token=False,
+            w1=driver.Sm90WeightView(
+                entry="cute_dsl",
+                codes=torch.empty(1, dtype=torch.uint8),
+                sf=torch.empty(1, dtype=torch.uint8),
+                a_fmt=driver.AFmt.NVFP4_SWZ128X4,
+                pair=driver.Pair.UP_GATE_HALVES,
+                rows=1536,
+                rows_phys=1536,
+                k=2048,
+                k_phys=2048,
+                half_rows=768,
+                codes_expert_stride=0,
+                sf_expert_stride=0,
+                num_experts=128,
+            ),
+            w2=driver.Sm90WeightView(
+                entry="cute_dsl",
+                codes=torch.empty(1, dtype=torch.uint8),
+                sf=torch.empty(1, dtype=torch.uint8),
+                a_fmt=driver.AFmt.NVFP4_SWZ128X4,
+                pair=driver.Pair.NONE,
+                rows=2048,
+                rows_phys=2048,
+                k=768,
+                k_phys=768,
+                codes_expert_stride=0,
+                sf_expert_stride=0,
+                num_experts=128,
+            ),
+            num_experts=128,
+            num_local_experts=128,
+            x_sf_swizzled=False,
+            do_finalize=True,
+            a_path=0,
+            epi2=SimpleNamespace(out_dtype=torch.bfloat16),
+            localized=None,
+        )
+        r_fused = SimpleNamespace(fused_finalize=True, **base)
+        r_det = SimpleNamespace(fused_finalize=False, **base)
+        inp = [torch.empty(1, dtype=torch.bfloat16)]
+        assert driver.Sm90Fp4MoeRunner.get_cache_key_extras(
+            r_fused, inp
+        ) != driver.Sm90Fp4MoeRunner.get_cache_key_extras(r_det, inp)
 
     def test_native_swap_ab(self, monkeypatch):
         from flashinfer.fused_moe import prepare

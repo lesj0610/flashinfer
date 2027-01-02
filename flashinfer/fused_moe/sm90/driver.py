@@ -27,7 +27,7 @@ import math
 import operator
 import statistics
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -795,41 +795,91 @@ class Sm90Fp4MoeRunner(TunableRunner):
             self.num_local_experts,
             self.x_sf_swizzled,
             self.do_finalize,
+            self.fused_finalize,
             self.a_path,
             self.epi2.out_dtype,
             self.localized is not None,
-            "quantile_routing_v3",
+            "quantile_routing_v4",
         )
 
-    def _module_tactics(self) -> Tuple[SM90_TACTIC, ...]:
+    def _module_tactics(self, gemm: int = 0) -> Tuple[SM90_TACTIC, ...]:
         return _module_tactics(
             *self.module_key,
             self.per_token,
             self.w1.a_fmt,
             self.w2.a_fmt,
             self.a_path,
+            gemm,
         )
 
     def get_valid_tactics(
         self, inputs, profile: OptimizationProfile
-    ) -> List[SM90_TACTIC]:
-        return list(self._module_tactics())
+    ) -> List[Union[SM90_TACTIC, Sm90GemmTactics]]:
+        base: List[Union[SM90_TACTIC, Sm90GemmTactics]] = list(self._module_tactics())
+        # Targeted same-N decoupled (GEMM1, GEMM2) pairs: n1 == n2 avoids cross-N prep overhead
+        # while letting K=128 GEMM1 pair with K=64 or K=256 GEMM2 where measured faster.
+        t1_by: dict[tuple[int, int], list[SM90_TACTIC]] = {}
+        for t in self._module_tactics(1):
+            t1_by.setdefault((t[0], t[1]), []).append(t)
+        t2_by: dict[tuple[int, int], list[SM90_TACTIC]] = {}
+        for t in self._module_tactics(2):
+            t2_by.setdefault((t[0], t[1]), []).append(t)
+        # kShapes[] emits mode 0 (K=128) first, then mode 1 (K=256), mode 2 (2-CTA), mode 3 (K=64).
+        pair_specs = (
+            ((512, 24), 0, (512, 24), -1),  # K=128 G1 + K=64 G2
+            ((512, 48), 0, (256, 48), 1),  # K=128 G1 + K=256 G2
+            ((512, 48), 0, (256, 48), -1),  # K=128 G1 + K=64 G2
+            ((256, 80), 0, (256, 80), -1),  # K=128 G1 + K=64 G2
+            ((256, 128), 0, (256, 128), -1),  # K=128 G1 + K=64 G2
+        )
+        seen = set()
+        for k1, i1, k2, i2 in pair_specs:
+            l1, l2 = t1_by.get(k1), t2_by.get(k2)
+            if not l1 or not l2 or len(l2) < 2:
+                continue
+            if i2 > 0 and len(l2) <= i2:
+                continue
+            p = (l1[i1], l2[i2])
+            if p[0][1] == p[1][1] and p[0] != p[1] and p not in seen:
+                seen.add(p)
+                base.append(p)
+        return base
 
     def validate_tactic(self, inputs, tactic) -> bool:
-        """Whether a cached ``(cta_m, n, stages)`` is still one of the module's built shapes.
+        """Whether a cached ``(cta_m, n, stages)`` or same-``N`` ``(g1, g2)`` pair is built.
 
         The autotuner treats a cache entry that fails this as a (logged) miss: tuning mode retunes
         it, serving falls back to another cache hit or the default tactic. Without the check an
         entry tuned before the stage table changed reaches ``check_tactic`` at execute and raises
-        ``is not a built shape``. Other tactic forms are the caller's, not the cache's.
+        ``is not a built shape``.
         """
-        if not isinstance(tactic, (tuple, list)) or len(tactic) != 3:
+        if tactic is None or tactic == -1:
             return True
-        try:
-            shape = tuple(operator.index(v) for v in tactic)
-        except TypeError:  # a malformed cache entry is a miss as well
+        if not isinstance(tactic, (tuple, list)):
             return False
-        return shape in self._module_tactics()
+        if len(tactic) == 3:
+            try:
+                shape = tuple(operator.index(v) for v in tactic)
+            except TypeError:  # a malformed cache entry is a miss as well
+                return False
+            return shape in self._module_tactics()
+        if len(tactic) == 2:
+            if not all(isinstance(x, (tuple, list)) and len(x) == 3 for x in tactic):
+                return False
+            try:
+                t1 = tuple(operator.index(v) for v in tactic[0])
+                t2 = tuple(operator.index(v) for v in tactic[1])
+            except TypeError:
+                return False
+            if t1[1] != t2[1]:
+                return False
+            try:
+                m1 = self._module_tactics(1)
+                m2 = self._module_tactics(2)
+            except TypeError:
+                m1 = m2 = self._module_tactics()
+            return t1 in m1 and t2 in m2
+        return False
 
     def gemm_tactics(
         self, profile_ids: Sequence[int], tokens: int, top_k: int

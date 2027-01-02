@@ -1273,8 +1273,8 @@ inline void launch_fp4_sm90_prep(const PrepArgs& a, cudaStream_t stream) {
                          "fp4_sm90 prep: scan launch failed: ", cudaGetErrorString(err));
       }
       if (chunks > 0) {
-        fused_x_flat = (!cross && a.x_flat != 0 && a.tokens > 0 && scatter_smem <= 16 * 1024 &&
-                        a.zero_out == nullptr);
+        // prep_fp4_flat_row already zeroes a.zero_out for every token when non-null.
+        fused_x_flat = (!cross && a.x_flat != 0 && a.tokens > 0 && scatter_smem <= 16 * 1024);
         int const flat_ctas = fused_x_flat ? std::min((a.tokens + 1) / 2, 256) : 0;
         set_smem(prep_scatter, scatter_smem);
         cudaError_t const err =

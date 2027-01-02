@@ -808,6 +808,10 @@ struct Epilogue {
 
     if constexpr (!kFqNvfp4) {
       constexpr bool kAllowFinRed = kG2VecStore && std::is_same_v<T, __nv_bfloat16>;
+      if constexpr (kAllowFinRed) {
+        static_assert(kWgCols == fin_red_wg_cols(kCtaM),
+                      "fin_red_wg_cols must match GEMM2 Epilogue kWgCols");
+      }
       bool fin_red = false;
       if constexpr (kAllowFinRed) fin_red = (ep.out_tiled == 2);
       bool g2_done = false;
