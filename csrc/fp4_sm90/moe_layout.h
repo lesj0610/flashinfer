@@ -90,7 +90,12 @@ inline size_t sk_partials_bytes(int max_tiles, int max_tiles2, int hidden, int i
                                 int n2) {
   const int mt = max_tiles > max_tiles2 ? max_tiles : max_tiles2;
   if (mt <= 0) return 0;
-  const int max_k = ((hidden > inter ? hidden : inter) + 63) / 64;
+#if defined(FP4_SM90_W4A16) || (defined(FP4_SM90_F16) && FP4_SM90_F16 == 0)
+  const int k_unit = 128;
+#else
+  const int k_unit = (n1 >= 24 || n2 >= 24) ? 64 : 128;
+#endif
+  const int max_k = ((hidden > inter ? hidden : inter) + k_unit - 1) / k_unit;
   if (max_k < 2) return 0;
   const int max_m = (2 * inter > hidden ? 2 * inter : hidden);
   const size_t max_m_tiles = size_t((max_m + 127) / 128);

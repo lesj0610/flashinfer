@@ -228,8 +228,9 @@ constexpr int max_stages() {
     }
   } else if constexpr (Mode == 3) {
     if constexpr (!VariantOf<V>::kBuilt || AP != APath::kN1 || !kModuleF16 || !kModuleGated ||
-                  kModuleRaw || kModuleQ8 || VariantOf<V>::kMx || VariantOf<V>::kQ8 ||
-                  !(V == kG1TensorSwz || V == kG2Swz) || VariantOf<V>::kA != AFmt::kNvfp4Swz128x4 ||
+                  kModuleW4a16 || kModuleRaw || kModuleQ8 || VariantOf<V>::kMx ||
+                  VariantOf<V>::kQ8 || !(V == kG1TensorSwz || V == kG2Swz) ||
+                  VariantOf<V>::kA != AFmt::kNvfp4Swz128x4 ||
                   (V == kG1TensorSwz && (kModuleRecipe != 0 || epi::kExact))) {
       return 0;
     } else {

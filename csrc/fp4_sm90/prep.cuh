@@ -136,8 +136,9 @@ __global__ void __launch_bounds__(kSortThreads) prep_count(PrepArgs a, int total
   uint32_t const lane_mask = (1u << lane) - 1u;
   int const base0 = int(blockIdx.x) * chunk_sz;
   int const end = min(total, base0 + chunk_sz);
-  for (int i = base0 + threadIdx.x; i < end; i += kSortThreads) {
-    int const e = local_expert(a, i);
+  for (int base = base0; base < end; base += kSortThreads) {
+    int const i = base + threadIdx.x;
+    int const e = i < end ? local_expert(a, i) : -1;
     unsigned const peers = __match_any_sync(0xffffffffu, e);
     if (e >= 0 && __popc(peers & lane_mask) == 0) {
       atomicAdd(&hist[e], __popc(peers));
