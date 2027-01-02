@@ -113,6 +113,95 @@ __device__ __forceinline__ void nvfp4_sf4_to_packed2x2(uint8_t b0, uint8_t b1, u
 #endif
 }
 
+template <typename DTypeQ>
+__device__ __forceinline__ void nvfp4_sf2_to_packed2_pair(
+    uint16_t sf2, std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>& scale0,
+    std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>& scale1) {
+  using packed2 = std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>;
+#if !defined(FLASHINFER_HARDWARE_FP8_CONVERSION_ENABLED)
+  // Place sf0 in byte 1 and sf1 in byte 3: [0, sf0, 0, sf1], bit-identical to
+  // fast_dequant_f8f16x4<__nv_fp8_e4m3, DTypeQ> lane 0 and lane 1.
+  const uint32_t q = __byte_perm(static_cast<uint32_t>(sf2), 0u, 0x1404u);
+  if constexpr (std::is_same_v<DTypeQ, half>) {
+    const uint32_t out = (q & 0x80008000u) | ((q & 0x7f007f00u) >> 1);
+    const half2 bias_reg = __float2half2_rn(256.0f);
+    const half2 s01 = __hmul2(*reinterpret_cast<const half2*>(&out), bias_reg);
+    const uint32_t s01_u = *reinterpret_cast<const uint32_t*>(&s01);
+    const uint32_t s0_u = __byte_perm(s01_u, s01_u, 0x1010u);
+    const uint32_t s1_u = __byte_perm(s01_u, s01_u, 0x3232u);
+    scale0 = *reinterpret_cast<const packed2*>(&s0_u);
+    scale1 = *reinterpret_cast<const packed2*>(&s1_u);
+  } else {
+    const uint32_t out = (q & 0x80008000u) | ((q & 0x7f007f00u) >> 4);
+    constexpr uint32_t BIAS = (120u + 127u) << 23;
+    const __nv_bfloat162 bias_reg = __float2bfloat162_rn(*reinterpret_cast<const float*>(&BIAS));
+    const __nv_bfloat162 s01 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&out), bias_reg);
+    const uint32_t s01_u = *reinterpret_cast<const uint32_t*>(&s01);
+    const uint32_t s0_u = __byte_perm(s01_u, s01_u, 0x1010u);
+    const uint32_t s1_u = __byte_perm(s01_u, s01_u, 0x3232u);
+    scale0 = *reinterpret_cast<const packed2*>(&s0_u);
+    scale1 = *reinterpret_cast<const packed2*>(&s1_u);
+  }
+#else
+  __nv_fp8_e4m3 f0, f1;
+  f0.__x = static_cast<uint8_t>(sf2 & 0xffu);
+  f1.__x = static_cast<uint8_t>(sf2 >> 8);
+  const DTypeQ v0 = static_cast<DTypeQ>(f0);
+  const DTypeQ v1 = static_cast<DTypeQ>(f1);
+  scale0 = packed2{v0, v0};
+  scale1 = packed2{v1, v1};
+#endif
+}
+
+// Single source of truth for the SM8x compact-FP4 architecture gate shared by host
+// launch dispatch (cc_major) and device code generation (__CUDA_ARCH__).
+#define FLASHINFER_COMPACT_FP4_ARCH_MAJOR 8
+#define FLASHINFER_COMPACT_FP4_ARCH_MIN (FLASHINFER_COMPACT_FP4_ARCH_MAJOR * 100)
+#define FLASHINFER_COMPACT_FP4_ARCH_MAX ((FLASHINFER_COMPACT_FP4_ARCH_MAJOR + 1) * 100)
+
+template <typename BaseKTraits>
+struct CompactFp4KernelTraits : BaseKTraits {
+  static constexpr bool ALLOW_COMPACT_FP4 = true;
+};
+
+template <typename KTraits, typename = void>
+struct allow_compact_fp4_trait : std::false_type {};
+
+template <typename KTraits>
+struct allow_compact_fp4_trait<KTraits, std::void_t<decltype(KTraits::ALLOW_COMPACT_FP4)>>
+    : std::bool_constant<KTraits::ALLOW_COMPACT_FP4> {};
+
+template <typename KTraits>
+inline constexpr bool allow_compact_fp4_v = allow_compact_fp4_trait<KTraits>::value;
+
+// Host/device compile-time eligibility for SM8x compact 128b NVFP4 SMEM.
+// SharedStorage size and host launch config are identical to the padded 8B path.
+template <typename KTraits>
+__host__ __device__ __forceinline__ constexpr bool can_use_compact_fp4_smem(bool repack_active) {
+  return repack_active && is_fp4_type_v<typename KTraits::DTypeKV> &&
+         (KTraits::POS_ENCODING_MODE != PosEncodingMode::kRoPELlama) &&
+         !KTraits::USE_KV_SHARED_SMEM && !KTraits::USE_VO_SPLIT &&
+         (KTraits::SWIZZLE_MODE_KV == SwizzleMode::k128B) && (KTraits::HEAD_DIM_QK % 128 == 0) &&
+         (KTraits::HEAD_DIM_VO % 128 == 0) &&
+         (KTraits::CTA_TILE_KV % (KTraits::NUM_WARPS * 8) == 0);
+}
+
+template <typename KTraits>
+__device__ __forceinline__ constexpr bool use_compact_fp4_smem(bool repack_active) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MIN) && \
+    (__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MAX)
+  return allow_compact_fp4_v<KTraits> && can_use_compact_fp4_smem<KTraits>(repack_active);
+#else
+  (void)repack_active;
+  return false;
+#endif
+}
+
+template <typename T>
+__host__ __forceinline__ bool is_16b_aligned_ptr(const T* ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
 constexpr uint32_t get_num_warps_q(const uint32_t cta_tile_q) {
   if (cta_tile_q == 32) {
     return 1;  // HEAD_DIM_VO >= 512
@@ -687,6 +776,36 @@ __device__ __forceinline__ void produce_kv(smem_t<KTraits::SWIZZLE_MODE_KV> smem
   }
 }
 
+template <bool produce_v, SharedMemFillMode fill_mode, typename KTraits, typename SmemStorage>
+__device__ __forceinline__ void produce_kv_fp4_compact(
+    SmemStorage* smem_storage, typename KTraits::DTypeKV** gptr, const uint32_t stride_n,
+    const uint32_t kv_idx_base, const uint32_t kv_len, const uint32_t warp_idx,
+    const uint32_t lane_idx) {
+  constexpr uint32_t HEAD_DIM = produce_v ? KTraits::HEAD_DIM_VO : KTraits::HEAD_DIM_QK;
+  constexpr uint32_t COMPACT_COLS = HEAD_DIM / 32;  // 16B = 32 packed FP4 elems
+  constexpr uint32_t NUM_ROW_ITERS = KTraits::CTA_TILE_KV / (KTraits::NUM_WARPS * 8);
+  static_assert(HEAD_DIM % 128 == 0 && KTraits::CTA_TILE_KV % (KTraits::NUM_WARPS * 8) == 0);
+  b128_t* dst_base = reinterpret_cast<b128_t*>(
+      (produce_v && !KTraits::USE_KV_SHARED_SMEM) ? smem_storage->v_smem : smem_storage->k_smem);
+  const uint32_t row_base = warp_idx * 8 + lane_idx / 4;
+  const uint32_t col_base = lane_idx % 4;
+  uint32_t kv_idx = kv_idx_base + row_base;
+  typename KTraits::DTypeKV* ptr = *gptr;
+#pragma unroll
+  for (uint32_t i = 0; i < NUM_ROW_ITERS; ++i) {
+    const uint32_t smem_row = row_base + KTraits::NUM_WARPS * 8 * i;
+#pragma unroll
+    for (uint32_t j = 0; j < COMPACT_COLS / 4; ++j) {
+      cp_async::pred_load_128b<cp_async::PrefetchMode::kPrefetch, fill_mode>(
+          dst_base + smem_row * COMPACT_COLS + col_base + j * 4,
+          reinterpret_cast<const b128_t*>(ptr + j * 64), kv_idx < kv_len);
+    }
+    kv_idx += KTraits::NUM_WARPS * 8;
+    ptr += static_cast<size_t>(KTraits::NUM_WARPS * 8) * stride_n;
+  }
+  *gptr = ptr;
+}
+
 template <bool produce_v, typename KTraits, typename SmemStorage>
 __device__ __forceinline__ void page_produce_kv(SmemStorage* smem_storage, uint32_t* smem_offset,
                                                 typename KTraits::DTypeKV* kv_ptr,
@@ -754,6 +873,37 @@ __device__ __forceinline__ void page_produce_kv(SmemStorage* smem_storage, uint3
           smem.template advance_offset_by_row<NUM_WARPS * 8, UPCAST_STRIDE>(*smem_offset);
     }
     *smem_offset -= KTraits::CTA_TILE_KV * UPCAST_STRIDE;
+  }
+}
+
+template <bool produce_v, typename KTraits, typename SmemStorage>
+__device__ __forceinline__ void page_produce_kv_fp4_compact(
+    SmemStorage* smem_storage, typename KTraits::DTypeKV* kv_ptr, const uint32_t kv_idx_base,
+    const size_t* thr_local_kv_offset, const uint32_t kv_len, const uint32_t warp_idx,
+    const uint32_t lane_idx) {
+  constexpr uint32_t HEAD_DIM = produce_v ? KTraits::HEAD_DIM_VO : KTraits::HEAD_DIM_QK;
+  constexpr uint32_t COMPACT_COLS = HEAD_DIM / 32;  // 16B = 32 packed FP4 elems
+  constexpr uint32_t NUM_ROW_ITERS = KTraits::CTA_TILE_KV / (KTraits::NUM_WARPS * 8);
+  constexpr SharedMemFillMode fill_mode =
+      produce_v ? SharedMemFillMode::kFillZero : SharedMemFillMode::kNoFill;
+  static_assert(HEAD_DIM % 128 == 0 && KTraits::CTA_TILE_KV % (KTraits::NUM_WARPS * 8) == 0);
+  b128_t* dst_base = reinterpret_cast<b128_t*>(
+      (produce_v && !KTraits::USE_KV_SHARED_SMEM) ? smem_storage->v_smem : smem_storage->k_smem);
+  const uint32_t row_base = warp_idx * 8 + lane_idx / 4;
+  const uint32_t col_base = lane_idx % 4;
+  uint32_t kv_idx = kv_idx_base + row_base;
+#pragma unroll
+  for (uint32_t i = 0; i < NUM_ROW_ITERS; ++i) {
+    const typename KTraits::DTypeKV* gptr = kv_ptr + thr_local_kv_offset[i];
+    const uint32_t smem_row = row_base + KTraits::NUM_WARPS * 8 * i;
+#pragma unroll
+    for (uint32_t j = 0; j < COMPACT_COLS / 4; ++j) {
+      cp_async::pred_load_128b<cp_async::PrefetchMode::kPrefetch, fill_mode>(
+          dst_base + smem_row * COMPACT_COLS + col_base + j * 4,
+          reinterpret_cast<const b128_t*>(gptr), kv_idx < kv_len);
+      gptr += 64;
+    }
+    kv_idx += KTraits::NUM_WARPS * 8;
   }
 }
 
@@ -1521,6 +1671,59 @@ __device__ __forceinline__ void repack_fp4_tile_to_16b(typename KTraits::DTypeKV
     }
     dst[get_permuted_offset<SWIZZLE, OUT_COLS>(row, 2 * col)] = *(b128_t*)&conv[0];
     dst[get_permuted_offset<SWIZZLE, OUT_COLS>(row, 2 * col + 1)] = *(b128_t*)&conv[8];
+  }
+}
+
+template <typename KTraits, uint32_t HEAD_DIM>
+__device__ __forceinline__ void repack_fp4_tile_to_16b_compact(typename KTraits::DTypeKV* smem_fp4,
+                                                               const uint8_t* sf_smem,
+                                                               typename KTraits::DTypeQ* smem_16b,
+                                                               uint32_t thread_id) {
+  using DTypeQ = typename KTraits::DTypeQ;
+  using packed2 = std::conditional_t<std::is_same_v<DTypeQ, half>, half2, __nv_bfloat162>;
+  constexpr SwizzleMode SWIZZLE = KTraits::SWIZZLE_MODE_KV;
+  constexpr uint32_t NUM_THREADS = KTraits::NUM_THREADS;
+  constexpr uint32_t CTA_TILE_KV = KTraits::CTA_TILE_KV;
+  constexpr uint32_t COMPACT_COLS = HEAD_DIM / 32;  // 16B = 32 packed FP4 elems (2 SF groups)
+  constexpr uint32_t OUT_COLS = HEAD_DIM / upcast_size<DTypeQ>();
+  constexpr uint32_t SF_COLS = HEAD_DIM / NVFP4_SF_VEC_SIZE;
+  constexpr uint32_t NUM_B128 = CTA_TILE_KV * COMPACT_COLS;
+  static_assert(COMPACT_COLS * 2 == SF_COLS,
+                "one compact FP4 b128 must cover exactly two NVFP4 scale-factor groups");
+
+  b128_t* src = (b128_t*)smem_fp4;
+  b128_t* dst = (b128_t*)smem_16b;
+#pragma unroll
+  for (uint32_t idx = thread_id; idx < NUM_B128; idx += NUM_THREADS) {
+    uint32_t row = idx / COMPACT_COLS;
+    const uint32_t col_pair = idx % COMPACT_COLS;
+    if constexpr (SWIZZLE == SwizzleMode::k128B && CTA_TILE_KV % COMPACT_COLS == 0) {
+      row ^= col_pair;
+    }
+    const b128_t packed = src[row * COMPACT_COLS + col_pair];
+    const uint16_t sf2 = *reinterpret_cast<const uint16_t*>(sf_smem + row * SF_COLS + 2 * col_pair);
+    packed2 scale0, scale1;
+    nvfp4_sf2_to_packed2_pair<DTypeQ>(sf2, scale0, scale1);
+
+    alignas(16) DTypeQ conv[16];
+    uint32_t* c = (uint32_t*)conv;
+    e2m1x8_to_16bx8<DTypeQ>(packed.x, c);
+    e2m1x8_to_16bx8<DTypeQ>(packed.y, c + 4);
+#pragma unroll
+    for (uint32_t j = 0; j < 8; ++j) {
+      *(packed2*)&c[j] = __hmul2(*(packed2*)&c[j], scale0);
+    }
+    dst[get_permuted_offset<SWIZZLE, OUT_COLS>(row, 4 * col_pair + 0)] = *(b128_t*)&conv[0];
+    dst[get_permuted_offset<SWIZZLE, OUT_COLS>(row, 4 * col_pair + 1)] = *(b128_t*)&conv[8];
+
+    e2m1x8_to_16bx8<DTypeQ>(packed.z, c);
+    e2m1x8_to_16bx8<DTypeQ>(packed.w, c + 4);
+#pragma unroll
+    for (uint32_t j = 0; j < 8; ++j) {
+      *(packed2*)&c[j] = __hmul2(*(packed2*)&c[j], scale1);
+    }
+    dst[get_permuted_offset<SWIZZLE, OUT_COLS>(row, 4 * col_pair + 2)] = *(b128_t*)&conv[0];
+    dst[get_permuted_offset<SWIZZLE, OUT_COLS>(row, 4 * col_pair + 3)] = *(b128_t*)&conv[8];
   }
 }
 
@@ -2804,17 +3007,38 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
                : chunk_size) /
           CTA_TILE_KV;
 
+      // Single prefill takes the repack for FP4 only. Whenever this variant allocates the staging
+      // buffer -- it shares SharedStorage with the ragged kernel, and USE_KV_REPACK decides both --
+      // the buffer is already counted in the NUM_MMA_KV budget, so leaving FP4 on the in-loop path
+      // would spend that shared memory for nothing. FP8 keeps the in-loop path it has always taken
+      // here: switching it over would change behavior nobody has measured, and single prefill has
+      // no FP8 KV test to catch a regression. The launcher's repack capability
+      // (KTraits::ENABLE_FP4_REPACK) is already folded into USE_KV_REPACK, so a caller without a
+      // repack call site has no staging buffer to spend in the first place.
+      constexpr bool kRepackActive = KTraits::USE_KV_REPACK && is_fp4_type_v<DTypeKV>;
+      constexpr bool kCompactFp4Smem = use_compact_fp4_smem<KTraits>(kRepackActive);
       constexpr uint32_t fp4_pack = is_fp4_type_v<DTypeKV> ? 2 : 1;
-      DTypeKV* k_ptr =
-          k +
-          (chunk_start + warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL) * k_stride_n +
-          kv_head_idx * k_stride_h +
-          (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
-      DTypeKV* v_ptr =
-          v +
-          (chunk_start + warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL) * v_stride_n +
-          kv_head_idx * v_stride_h +
-          (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
+      DTypeKV* k_ptr;
+      DTypeKV* v_ptr;
+      if constexpr (kCompactFp4Smem) {
+        const uint32_t row_base = warp_idx * 8 + lane_idx / 4;
+        const uint32_t col_base = lane_idx % 4;
+        k_ptr = k + static_cast<size_t>(chunk_start + row_base) * k_stride_n +
+                static_cast<size_t>(kv_head_idx) * k_stride_h + col_base * 16;
+        v_ptr = v + static_cast<size_t>(chunk_start + row_base) * v_stride_n +
+                static_cast<size_t>(kv_head_idx) * v_stride_h + col_base * 16;
+      } else {
+        k_ptr = k +
+                (chunk_start + warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL) *
+                    k_stride_n +
+                kv_head_idx * k_stride_h +
+                (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
+        v_ptr = v +
+                (chunk_start + warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL) *
+                    v_stride_n +
+                kv_head_idx * v_stride_h +
+                (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
+      }
 
       uint32_t k_smem_offset_r = k_smem.template get_permuted_offset<UPCAST_STRIDE_K>(
                    get_warp_idx_kv<KTraits>(tid.z) * NUM_MMA_KV * 16 + 8 * (lane_idx / 16) +
@@ -2830,15 +3054,6 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
                    warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL,
                    lane_idx % KV_THR_LAYOUT_COL);
 
-      // Single prefill takes the repack for FP4 only. Whenever this variant allocates the staging
-      // buffer -- it shares SharedStorage with the ragged kernel, and USE_KV_REPACK decides both --
-      // the buffer is already counted in the NUM_MMA_KV budget, so leaving FP4 on the in-loop path
-      // would spend that shared memory for nothing. FP8 keeps the in-loop path it has always taken
-      // here: switching it over would change behavior nobody has measured, and single prefill has
-      // no FP8 KV test to catch a regression. The launcher's repack capability
-      // (KTraits::ENABLE_FP4_REPACK) is already folded into USE_KV_REPACK, so a caller without a
-      // repack call site has no staging buffer to spend in the first place.
-      constexpr bool kRepackActive = KTraits::USE_KV_REPACK && is_fp4_type_v<DTypeKV>;
       // One-byte-KV repack path: 16-bit staging buffers + their (16-bit-strided) read offsets.
       // Guard the offsets so the stride-8 get_permuted_offset isn't instantiated for the k64B
       // swizzle (HEAD_DIM_VO == 64), which requires stride==4.
@@ -2854,8 +3069,13 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
       }
       // For single prefill, the absolute KV base is just chunk_start (no kv_indptr offset).
       const uint32_t kv_abs_base = chunk_start;
-      produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(k_smem, &k_smem_offset_w, &k_ptr,
-                                                             k_stride_n, 0, chunk_size, tid);
+      if constexpr (kCompactFp4Smem) {
+        produce_kv_fp4_compact<false, SharedMemFillMode::kNoFill, KTraits>(
+            &smem_storage, &k_ptr, k_stride_n, 0, chunk_size, warp_idx, lane_idx);
+      } else {
+        produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(k_smem, &k_smem_offset_w, &k_ptr,
+                                                               k_stride_n, 0, chunk_size, tid);
+      }
       produce_kv_sf<false, KTraits>(&smem_storage, maybe_k_cache_sf, kv_abs_base, kv_head_idx,
                                     k_stride_n, k_stride_h, 0, chunk_size, warp_idx, lane_idx);
       produce_kv_token_head_sf<false, KTraits>(
@@ -2865,8 +3085,13 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
       if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
         // Shared K/V: don't preload V(0) (it would clobber K(0)); V(0) is loaded
         // inside iter 0 after Q.K^T.
-        produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(v_smem, &v_smem_offset_w, &v_ptr,
-                                                                v_stride_n, 0, chunk_size, tid);
+        if constexpr (kCompactFp4Smem) {
+          produce_kv_fp4_compact<true, SharedMemFillMode::kFillZero, KTraits>(
+              &smem_storage, &v_ptr, v_stride_n, 0, chunk_size, warp_idx, lane_idx);
+        } else {
+          produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(v_smem, &v_smem_offset_w, &v_ptr,
+                                                                  v_stride_n, 0, chunk_size, tid);
+        }
         produce_kv_sf<true, KTraits>(&smem_storage, maybe_v_cache_sf, kv_abs_base, kv_head_idx,
                                      v_stride_n, v_stride_h, 0, chunk_size, warp_idx, lane_idx);
         produce_kv_token_head_sf<true, KTraits>(
@@ -2907,9 +3132,15 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
               lane_idx, kv_idx_base, rope_freq, s_frag);
         } else if constexpr (kRepackActive) {
           // Dequantize one-byte K -> 16-bit staging smem (shuffle-free), then read native 16-bit.
-          repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_QK>(
-              smem_storage.k_smem, smem_storage.k_sf_smem_ptr(), smem_storage.kv_smem_repack_ptr(),
-              warp_idx * WARP_SIZE + lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            repack_fp4_tile_to_16b_compact<KTraits, KTraits::HEAD_DIM_QK>(
+                smem_storage.k_smem, smem_storage.k_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          } else {
+            repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_QK>(
+                smem_storage.k_smem, smem_storage.k_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          }
           block.sync();
           compute_qk<KTraits, /*REPACK_BF16=*/true>(
               &qo_smem, &q_smem_offset_r, &k_smem_bf16, &k_smem_offset_r_bf16,
@@ -2958,9 +3189,15 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
           cp_async::commit_group();
           cp_async::wait_group<0>();
         } else {
-          produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(
-              k_smem, &k_smem_offset_w, &k_ptr, k_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
-              tid);
+          if constexpr (kCompactFp4Smem) {
+            produce_kv_fp4_compact<false, SharedMemFillMode::kNoFill, KTraits>(
+                &smem_storage, &k_ptr, k_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx,
+                lane_idx);
+          } else {
+            produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(
+                k_smem, &k_smem_offset_w, &k_ptr, k_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
+                tid);
+          }
           produce_kv_sf<false, KTraits>(&smem_storage, maybe_k_cache_sf, kv_abs_base, kv_head_idx,
                                         k_stride_n, k_stride_h, (iter + 1) * CTA_TILE_KV,
                                         chunk_size, warp_idx, lane_idx);
@@ -2981,9 +3218,15 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
                                       get_warp_idx_q<KTraits>(tid.y), lane_idx);
         } else if constexpr (kRepackActive) {
           // Dequantize one-byte V -> 16-bit staging smem (shuffle-free), then read native 16-bit.
-          repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_VO>(
-              smem_storage.v_smem, smem_storage.v_sf_smem_ptr(), smem_storage.kv_smem_repack_ptr(),
-              warp_idx * WARP_SIZE + lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            repack_fp4_tile_to_16b_compact<KTraits, KTraits::HEAD_DIM_VO>(
+                smem_storage.v_smem, smem_storage.v_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          } else {
+            repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_VO>(
+                smem_storage.v_smem, smem_storage.v_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          }
           block.sync();
           compute_sfm_v<KTraits, /*REPACK_BF16=*/true>(
               &v_smem_bf16, &v_smem_offset_r_bf16,
@@ -3014,9 +3257,15 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
               lane_idx);
           cp_async::commit_group();
         } else {
-          produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(
-              v_smem, &v_smem_offset_w, &v_ptr, v_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
-              tid);
+          if constexpr (kCompactFp4Smem) {
+            produce_kv_fp4_compact<true, SharedMemFillMode::kFillZero, KTraits>(
+                &smem_storage, &v_ptr, v_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx,
+                lane_idx);
+          } else {
+            produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(
+                v_smem, &v_smem_offset_w, &v_ptr, v_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
+                tid);
+          }
           produce_kv_sf<true, KTraits>(&smem_storage, maybe_v_cache_sf, kv_abs_base, kv_head_idx,
                                        v_stride_n, v_stride_h, (iter + 1) * CTA_TILE_KV, chunk_size,
                                        warp_idx, lane_idx);
@@ -3090,6 +3339,14 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
 template <typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void SinglePrefillWithKVCacheKernel(
     const __grid_constant__ Params params) {
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) || \
+                               (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
+  if constexpr (allow_compact_fp4_v<KTraits>) {
+    (void)params;
+    __trap();
+    return;
+  }
+#endif
   extern __shared__ uint8_t smem[];
   using SmemStorage =
       std::conditional_t<KTraits::USE_SINGLE_PREFILL_SOFTMAX_VO_SPLIT,
@@ -3259,6 +3516,24 @@ cudaError_t SinglePrefillWithKVCacheDispatched(Params params, typename Params::D
           } else {
             constexpr uint32_t num_threads = (NUM_WARPS_Q * NUM_WARPS_KV) * WARP_SIZE;
             auto kernel = SinglePrefillWithKVCacheKernel<KTraits, Params>;
+            constexpr bool kCanCompactFp4 =
+                can_use_compact_fp4_smem<KTraits>(KTraits::USE_KV_REPACK && is_fp4_type_v<DTypeKV>);
+            if constexpr (kCanCompactFp4) {
+              int cc_major = 0;
+              FLASHINFER_CUDA_CALL(
+                  cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev_id));
+              // Host-side 16B alignment check selects the compact 128b kernel on SM8x without
+              // adding a runtime branch inside the KV loop; unaligned inputs use the
+              // bit-identical padded kernel.
+              const bool aligned_16b = is_16b_aligned_ptr(params.k) &&
+                                       is_16b_aligned_ptr(params.v) &&
+                                       (((params.k_stride_n | params.k_stride_h |
+                                          params.v_stride_n | params.v_stride_h) &
+                                         15u) == 0u);
+              if (cc_major == FLASHINFER_COMPACT_FP4_ARCH_MAJOR && !disable_repack && aligned_16b) {
+                kernel = SinglePrefillWithKVCacheKernel<CompactFp4KernelTraits<KTraits>, Params>;
+              }
+            }
             using SmemStorageOn = std::conditional_t<KTraits::USE_SINGLE_PREFILL_SOFTMAX_VO_SPLIT,
                                                      typename KTraits::SharedStoragePaged,
                                                      typename KTraits::SharedStorage>;
@@ -3365,6 +3640,14 @@ __device__ __forceinline__ void vosplit_write_o(
 template <typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKVCacheKernel(
     const __grid_constant__ Params params) {
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) || \
+                               (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
+  if constexpr (allow_compact_fp4_v<KTraits>) {
+    (void)params;
+    __trap();
+    return;
+  }
+#endif
   using DTypeQ = typename Params::DTypeQ;
 #if (__CUDA_ARCH__ < 800)
   if constexpr (std::is_same_v<DTypeQ, nv_bfloat16>) {
@@ -3598,6 +3881,7 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
       // The launcher's repack capability (KTraits::ENABLE_FP4_REPACK) is already folded into
       // USE_KV_REPACK here.
       constexpr bool kRepackActive = KTraits::USE_KV_REPACK;
+      constexpr bool kCompactFp4Smem = use_compact_fp4_smem<KTraits>(kRepackActive);
       // One-byte KV repack path: 16-bit staging buffers + their (16-bit-strided) read offsets.
       // Guard offsets by USE_KV_REPACK so the stride-8 get_permuted_offset isn't
       // instantiated for the k64B swizzle (HEAD_DIM_VO == 64), which requires stride==4.
@@ -3613,21 +3897,39 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
       }
 
       constexpr uint32_t fp4_pack = is_fp4_type_v<DTypeKV> ? 2 : 1;
-      DTypeKV* k_ptr = k +
-                       (kv_indptr[request_idx] + chunk_start + warp_idx * KV_THR_LAYOUT_ROW +
-                        lane_idx / KV_THR_LAYOUT_COL) *
-                           k_stride_n +
-                       kv_head_idx * k_stride_h +
-                       (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
-      DTypeKV* v_ptr = v +
-                       (kv_indptr[request_idx] + chunk_start + warp_idx * KV_THR_LAYOUT_ROW +
-                        lane_idx / KV_THR_LAYOUT_COL) *
-                           v_stride_n +
-                       kv_head_idx * v_stride_h +
-                       (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
+      DTypeKV* k_ptr;
+      DTypeKV* v_ptr;
+      if constexpr (kCompactFp4Smem) {
+        const uint32_t row_base = warp_idx * 8 + lane_idx / 4;
+        const uint32_t col_base = lane_idx % 4;
+        k_ptr = k +
+                static_cast<size_t>(kv_indptr[request_idx] + chunk_start + row_base) * k_stride_n +
+                static_cast<size_t>(kv_head_idx) * k_stride_h + col_base * 16;
+        v_ptr = v +
+                static_cast<size_t>(kv_indptr[request_idx] + chunk_start + row_base) * v_stride_n +
+                static_cast<size_t>(kv_head_idx) * v_stride_h + col_base * 16;
+      } else {
+        k_ptr = k +
+                (kv_indptr[request_idx] + chunk_start + warp_idx * KV_THR_LAYOUT_ROW +
+                 lane_idx / KV_THR_LAYOUT_COL) *
+                    k_stride_n +
+                kv_head_idx * k_stride_h +
+                (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
+        v_ptr = v +
+                (kv_indptr[request_idx] + chunk_start + warp_idx * KV_THR_LAYOUT_ROW +
+                 lane_idx / KV_THR_LAYOUT_COL) *
+                    v_stride_n +
+                kv_head_idx * v_stride_h +
+                (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack;
+      }
 
-      produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(k_smem, &k_smem_offset_w, &k_ptr,
-                                                             k_stride_n, 0, chunk_size, tid);
+      if constexpr (kCompactFp4Smem) {
+        produce_kv_fp4_compact<false, SharedMemFillMode::kNoFill, KTraits>(
+            &smem_storage, &k_ptr, k_stride_n, 0, chunk_size, warp_idx, lane_idx);
+      } else {
+        produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(k_smem, &k_smem_offset_w, &k_ptr,
+                                                               k_stride_n, 0, chunk_size, tid);
+      }
       produce_kv_sf<false, KTraits>(&smem_storage, maybe_k_cache_sf, kv_abs_base, kv_head_idx,
                                     k_stride_n, k_stride_h, 0, chunk_size, warp_idx, lane_idx);
       produce_kv_token_head_sf<false, KTraits>(
@@ -3637,8 +3939,13 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
       if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
         // Shared K/V: don't preload V(0) (it would clobber K(0)); V(0) is loaded
         // inside iter 0 after Q.K^T.
-        produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(v_smem, &v_smem_offset_w, &v_ptr,
-                                                                v_stride_n, 0, chunk_size, tid);
+        if constexpr (kCompactFp4Smem) {
+          produce_kv_fp4_compact<true, SharedMemFillMode::kFillZero, KTraits>(
+              &smem_storage, &v_ptr, v_stride_n, 0, chunk_size, warp_idx, lane_idx);
+        } else {
+          produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(v_smem, &v_smem_offset_w, &v_ptr,
+                                                                  v_stride_n, 0, chunk_size, tid);
+        }
         produce_kv_sf<true, KTraits>(&smem_storage, maybe_v_cache_sf, kv_abs_base, kv_head_idx,
                                      v_stride_n, v_stride_h, 0, chunk_size, warp_idx, lane_idx);
         produce_kv_token_head_sf<true, KTraits>(
@@ -3687,9 +3994,15 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
               lane_idx, kv_rope_base, rope_freq, s_frag);
         } else if constexpr (kRepackActive) {
           // Dequantize one-byte K -> 16-bit staging smem (shuffle-free), then read native 16-bit.
-          repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_QK>(
-              smem_storage.k_smem, smem_storage.k_sf_smem_ptr(), smem_storage.kv_smem_repack_ptr(),
-              warp_idx * WARP_SIZE + lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            repack_fp4_tile_to_16b_compact<KTraits, KTraits::HEAD_DIM_QK>(
+                smem_storage.k_smem, smem_storage.k_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          } else {
+            repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_QK>(
+                smem_storage.k_smem, smem_storage.k_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          }
           block.sync();
           compute_qk<KTraits, /*REPACK_BF16=*/true>(
               &qo_smem, &q_smem_offset_r, &k_smem_bf16, &k_smem_offset_r_bf16,
@@ -3742,9 +4055,15 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
           cp_async::commit_group();
           cp_async::wait_group<0>();
         } else {
-          produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(
-              k_smem, &k_smem_offset_w, &k_ptr, k_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
-              tid);
+          if constexpr (kCompactFp4Smem) {
+            produce_kv_fp4_compact<false, SharedMemFillMode::kNoFill, KTraits>(
+                &smem_storage, &k_ptr, k_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx,
+                lane_idx);
+          } else {
+            produce_kv<false, SharedMemFillMode::kNoFill, KTraits>(
+                k_smem, &k_smem_offset_w, &k_ptr, k_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
+                tid);
+          }
           produce_kv_sf<false, KTraits>(&smem_storage, maybe_k_cache_sf, kv_abs_base, kv_head_idx,
                                         k_stride_n, k_stride_h, (iter + 1) * CTA_TILE_KV,
                                         chunk_size, warp_idx, lane_idx);
@@ -3765,9 +4084,15 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
                                       get_warp_idx_q<KTraits>(tid.y), lane_idx);
         } else if constexpr (kRepackActive) {
           // Dequantize one-byte V -> 16-bit staging smem (shuffle-free), then read native 16-bit.
-          repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_VO>(
-              smem_storage.v_smem, smem_storage.v_sf_smem_ptr(), smem_storage.kv_smem_repack_ptr(),
-              warp_idx * WARP_SIZE + lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            repack_fp4_tile_to_16b_compact<KTraits, KTraits::HEAD_DIM_VO>(
+                smem_storage.v_smem, smem_storage.v_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          } else {
+            repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_VO>(
+                smem_storage.v_smem, smem_storage.v_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          }
           block.sync();
           compute_sfm_v<KTraits, /*REPACK_BF16=*/true>(
               &v_smem_bf16, &v_smem_offset_r_bf16,
@@ -3798,9 +4123,15 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
               lane_idx);
           cp_async::commit_group();
         } else {
-          produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(
-              v_smem, &v_smem_offset_w, &v_ptr, v_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
-              tid);
+          if constexpr (kCompactFp4Smem) {
+            produce_kv_fp4_compact<true, SharedMemFillMode::kFillZero, KTraits>(
+                &smem_storage, &v_ptr, v_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx,
+                lane_idx);
+          } else {
+            produce_kv<true, SharedMemFillMode::kFillZero, KTraits>(
+                v_smem, &v_smem_offset_w, &v_ptr, v_stride_n, (iter + 1) * CTA_TILE_KV, chunk_size,
+                tid);
+          }
           produce_kv_sf<true, KTraits>(&smem_storage, maybe_v_cache_sf, kv_abs_base, kv_head_idx,
                                        v_stride_n, v_stride_h, (iter + 1) * CTA_TILE_KV, chunk_size,
                                        warp_idx, lane_idx);
@@ -4484,7 +4815,14 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
       // K/V-shared path: V is loaded into k_smem (time-shared); v_smem is a [1] stub.
       smem_t<SWIZZLE_MODE_KV> k_smem(smem_storage.k_smem),
           v_smem(KTraits::USE_KV_SHARED_SMEM ? smem_storage.k_smem : smem_storage.v_smem);
-      constexpr uint32_t NUM_PAGED_KV_OFFSETS = NUM_MMA_KV * KV_THR_LAYOUT_COL / 2 / NUM_WARPS_Q;
+      // The launcher's repack capability (KTraits::ENABLE_FP4_REPACK) is already folded into
+      // USE_KV_REPACK here.
+      constexpr bool kRepackActive = KTraits::USE_KV_REPACK;
+      constexpr bool kCompactFp4Smem = use_compact_fp4_smem<KTraits>(kRepackActive);
+      constexpr uint32_t NUM_COMPACT_KV_OFFSETS = CTA_TILE_KV / (KTraits::NUM_WARPS * 8);
+      constexpr uint32_t NUM_PAGED_KV_OFFSETS =
+          kCompactFp4Smem ? NUM_COMPACT_KV_OFFSETS
+                          : (NUM_MMA_KV * KV_THR_LAYOUT_COL / 2 / NUM_WARPS_Q);
       // Separate K/V page offsets: the K and V pools may carry different strides
       // (e.g. NVFP4 VO-split caches where head_dim_qk != head_dim_vo). The K/V-shared
       // smem path computes offsets on the fly, so the arrays collapse to [1] stubs there.
@@ -4501,9 +4839,6 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
                k_smem_offset_w = k_smem.template get_permuted_offset<UPCAST_STRIDE_K>(
                    warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL,
                    lane_idx % KV_THR_LAYOUT_COL);
-      // The launcher's repack capability (KTraits::ENABLE_FP4_REPACK) is already folded into
-      // USE_KV_REPACK here.
-      constexpr bool kRepackActive = KTraits::USE_KV_REPACK;
       [[maybe_unused]] uint32_t v_smem_offset_r = 0;
       uint32_t v_smem_offset_w = v_smem.template get_permuted_offset<UPCAST_STRIDE_V>(
           warp_idx * KV_THR_LAYOUT_ROW + lane_idx / KV_THR_LAYOUT_COL,
@@ -4537,27 +4872,47 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
                                                    paged_kv, packed_page_iter_base, last_indptr,
                                                    kv_head_idx, 0, chunk_size, warp_idx, lane_idx);
       } else {
+        if constexpr (kCompactFp4Smem) {
 #pragma unroll
-        for (uint32_t i = 0;
-             i < NUM_MMA_KV * (SWIZZLE_MODE_KV == SwizzleMode::k128B ? 4 : 2) / NUM_WARPS_Q; ++i) {
-          uint32_t page_iter, entry_idx;
-          paged_kv.page_size.divmod(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
-                                        lane_idx / KV_THR_LAYOUT_COL +
-                                        KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
-                                    page_iter, entry_idx);
-          // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to fp8
-          constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
-          const uint32_t feat_idx =
-              (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
-          thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
-              page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
-          if constexpr (!SAME_KV_STRIDES) {
-            thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+          for (uint32_t i = 0; i < NUM_COMPACT_KV_OFFSETS; ++i) {
+            uint32_t page_iter, entry_idx;
+            const uint32_t logical_row = warp_idx * 8 + lane_idx / 4 + KTraits::NUM_WARPS * 8 * i;
+            paged_kv.page_size.divmod(packed_page_iter_base + logical_row, page_iter, entry_idx);
+            const uint32_t feat_idx = (lane_idx % 4) * 16;
+            thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
                 page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+            if constexpr (!SAME_KV_STRIDES) {
+              thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+                  page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+            }
           }
+          page_produce_kv_fp4_compact<false, KTraits>(&smem_storage, paged_kv.k_data, 0,
+                                                      thr_local_kv_offset_k, chunk_size, warp_idx,
+                                                      lane_idx);
+        } else {
+#pragma unroll
+          for (uint32_t i = 0;
+               i < NUM_MMA_KV * (SWIZZLE_MODE_KV == SwizzleMode::k128B ? 4 : 2) / NUM_WARPS_Q;
+               ++i) {
+            uint32_t page_iter, entry_idx;
+            paged_kv.page_size.divmod(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
+                                          lane_idx / KV_THR_LAYOUT_COL +
+                                          KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
+                                      page_iter, entry_idx);
+            // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to fp8
+            constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
+            const uint32_t feat_idx =
+                (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
+            thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
+                page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+            if constexpr (!SAME_KV_STRIDES) {
+              thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+                  page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+            }
+          }
+          page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data, 0,
+                                          thr_local_kv_offset_k, chunk_size, warp_idx, lane_idx);
         }
-        page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data, 0,
-                                        thr_local_kv_offset_k, chunk_size, warp_idx, lane_idx);
       }
       page_produce_kv_sf<false, KTraits>(
           &smem_storage, maybe_k_cache_sf, packed_page_iter_base,
@@ -4570,7 +4925,17 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
       cp_async::commit_group();
       // Shared K/V loads V(0) inside iter 0 after Q.K^T; preloading it would clobber K(0).
       if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
-        if constexpr (SAME_KV_STRIDES) {
+        if constexpr (kCompactFp4Smem) {
+          if constexpr (SAME_KV_STRIDES) {
+            page_produce_kv_fp4_compact<true, KTraits>(&smem_storage, paged_kv.v_data, 0,
+                                                       thr_local_kv_offset_k, chunk_size, warp_idx,
+                                                       lane_idx);
+          } else {
+            page_produce_kv_fp4_compact<true, KTraits>(&smem_storage, paged_kv.v_data, 0,
+                                                       thr_local_kv_offset_v, chunk_size, warp_idx,
+                                                       lane_idx);
+          }
+        } else if constexpr (SAME_KV_STRIDES) {
           page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data, 0,
                                          thr_local_kv_offset_k, chunk_size, warp_idx, lane_idx);
         } else {
@@ -4659,24 +5024,41 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
             packed_page_iter_base + (1 + prefetch_skip_step) * CTA_TILE_KV;
         if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
           packed_page_iter_base = next_packed_page_iter_base;
+          if constexpr (kCompactFp4Smem) {
 #pragma unroll
-          for (uint32_t i = 0;
-               i < NUM_MMA_KV * (SWIZZLE_MODE_KV == SwizzleMode::k128B ? 4 : 2) / NUM_WARPS_Q;
-               ++i) {
-            uint32_t page_iter, entry_idx;
-            paged_kv.page_size.divmod(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
-                                          lane_idx / KV_THR_LAYOUT_COL +
-                                          KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
-                                      page_iter, entry_idx);
-            // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to fp8
-            constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
-            const uint32_t feat_idx =
-                (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
-            thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
-                page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
-            if constexpr (!SAME_KV_STRIDES) {
-              thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+            for (uint32_t i = 0; i < NUM_COMPACT_KV_OFFSETS; ++i) {
+              uint32_t page_iter, entry_idx;
+              const uint32_t logical_row = warp_idx * 8 + lane_idx / 4 + KTraits::NUM_WARPS * 8 * i;
+              paged_kv.page_size.divmod(packed_page_iter_base + logical_row, page_iter, entry_idx);
+              const uint32_t feat_idx = (lane_idx % 4) * 16;
+              thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
                   page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+              if constexpr (!SAME_KV_STRIDES) {
+                thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+                    page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+              }
+            }
+          } else {
+#pragma unroll
+            for (uint32_t i = 0;
+                 i < NUM_MMA_KV * (SWIZZLE_MODE_KV == SwizzleMode::k128B ? 4 : 2) / NUM_WARPS_Q;
+                 ++i) {
+              uint32_t page_iter, entry_idx;
+              paged_kv.page_size.divmod(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
+                                            lane_idx / KV_THR_LAYOUT_COL +
+                                            KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
+                                        page_iter, entry_idx);
+              // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to
+              // fp8
+              constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
+              const uint32_t feat_idx =
+                  (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
+              thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
+                  page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+              if constexpr (!SAME_KV_STRIDES) {
+                thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+                    page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+              }
             }
           }
         }
@@ -4716,9 +5098,15 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
               lane_idx, kv_rope_base, rope_freq, s_frag);
         } else if constexpr (kRepackActive) {
           // Dequantize one-byte K -> 16-bit staging smem (shuffle-free), then read native 16-bit.
-          repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_QK>(
-              smem_storage.k_smem, smem_storage.k_sf_smem_ptr(), smem_storage.kv_smem_repack_ptr(),
-              warp_idx * WARP_SIZE + lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            repack_fp4_tile_to_16b_compact<KTraits, KTraits::HEAD_DIM_QK>(
+                smem_storage.k_smem, smem_storage.k_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          } else {
+            repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_QK>(
+                smem_storage.k_smem, smem_storage.k_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          }
           block.sync();
           compute_qk<KTraits, /*REPACK_BF16=*/true>(
               &qo_smem, &q_smem_offset_r, &k_smem_bf16, &k_smem_offset_r_bf16,
@@ -4796,9 +5184,15 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           cp_async::commit_group();
           cp_async::wait_group<0>();
         } else {
-          page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data,
-                                          (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
-                                          chunk_size, warp_idx, lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            page_produce_kv_fp4_compact<false, KTraits>(
+                &smem_storage, paged_kv.k_data, (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
+                chunk_size, warp_idx, lane_idx);
+          } else {
+            page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data,
+                                            (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
+                                            chunk_size, warp_idx, lane_idx);
+          }
           page_produce_kv_sf<false, KTraits>(
               &smem_storage, maybe_k_cache_sf, packed_page_iter_base,
               last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx, k_sf_stride_page,
@@ -4827,9 +5221,15 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           }
         } else if constexpr (kRepackActive) {
           // Dequantize one-byte V -> 16-bit staging smem (shuffle-free), then read native 16-bit.
-          repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_VO>(
-              smem_storage.v_smem, smem_storage.v_sf_smem_ptr(), smem_storage.kv_smem_repack_ptr(),
-              warp_idx * WARP_SIZE + lane_idx);
+          if constexpr (kCompactFp4Smem) {
+            repack_fp4_tile_to_16b_compact<KTraits, KTraits::HEAD_DIM_VO>(
+                smem_storage.v_smem, smem_storage.v_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          } else {
+            repack_kv_tile_to_16b<KTraits, KTraits::HEAD_DIM_VO>(
+                smem_storage.v_smem, smem_storage.v_sf_smem_ptr(),
+                smem_storage.kv_smem_repack_ptr(), warp_idx * WARP_SIZE + lane_idx);
+          }
           block.sync();
           compute_sfm_v<KTraits, /*REPACK_BF16=*/true>(
               &v_smem_bf16, &v_smem_offset_r_bf16,
@@ -4862,7 +5262,17 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           cp_async::commit_group();
           packed_page_iter_base = next_packed_page_iter_base;
         } else {
-          if constexpr (SAME_KV_STRIDES) {
+          if constexpr (kCompactFp4Smem) {
+            if constexpr (SAME_KV_STRIDES) {
+              page_produce_kv_fp4_compact<true, KTraits>(
+                  &smem_storage, paged_kv.v_data, (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
+                  chunk_size, warp_idx, lane_idx);
+            } else {
+              page_produce_kv_fp4_compact<true, KTraits>(
+                  &smem_storage, paged_kv.v_data, (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_v,
+                  chunk_size, warp_idx, lane_idx);
+            }
+          } else if constexpr (SAME_KV_STRIDES) {
             page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data,
                                            (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
                                            chunk_size, warp_idx, lane_idx);
@@ -4957,6 +5367,14 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
 template <bool SAME_KV_STRIDES, typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVCacheKernel(
     const __grid_constant__ Params params) {
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ < FLASHINFER_COMPACT_FP4_ARCH_MIN) || \
+                               (__CUDA_ARCH__ >= FLASHINFER_COMPACT_FP4_ARCH_MAX))
+  if constexpr (allow_compact_fp4_v<KTraits>) {
+    (void)params;
+    __trap();
+    return;
+  }
+#endif
   extern __shared__ uint8_t smem[];
   auto& smem_storage = reinterpret_cast<typename KTraits::SharedStoragePaged&>(smem);
   BatchPrefillWithPagedKVCacheDevice<KTraits, SAME_KV_STRIDES>(params, smem_storage);
@@ -5136,6 +5554,22 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params params, typename Para
                                                     typename KTraitsNoRepack::SharedStorage>;
           const size_t smem_size = disable_repack ? sizeof(SmemStorageOff) : sizeof(SmemStorageOn);
           auto kernel = BatchPrefillWithRaggedKVCacheKernel<KTraits, Params>;
+          constexpr bool kCanCompactFp4 = can_use_compact_fp4_smem<KTraits>(KTraits::USE_KV_REPACK);
+          if constexpr (kCanCompactFp4) {
+            int cc_major = 0;
+            FLASHINFER_CUDA_CALL(
+                cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev_id));
+            // Host-side 16B alignment check selects the compact 128b kernel on SM8x without
+            // adding a runtime branch inside the KV loop; unaligned inputs use the
+            // bit-identical padded kernel.
+            const bool aligned_16b =
+                is_16b_aligned_ptr(params.k) && is_16b_aligned_ptr(params.v) &&
+                (((params.k_stride_n | params.k_stride_h | params.v_stride_n | params.v_stride_h) &
+                  15u) == 0u);
+            if (cc_major == FLASHINFER_COMPACT_FP4_ARCH_MAJOR && !disable_repack && aligned_16b) {
+              kernel = BatchPrefillWithRaggedKVCacheKernel<CompactFp4KernelTraits<KTraits>, Params>;
+            }
+          }
           // Exact final check: the analytic NUM_MMA_KV budget can slightly
           // under-count the real struct (cross-warp merge buffers, padding);
           // fail with a clear error instead of a launch-time cudaErrorInvalidValue.
@@ -5365,6 +5799,28 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
                                        ? sizeof(typename KTraitsNoRepack::SharedStoragePaged)
                                        : sizeof(typename KTraits::SharedStoragePaged);
           auto kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraits, Params>;
+          constexpr bool kCanCompactFp4 = can_use_compact_fp4_smem<KTraits>(KTraits::USE_KV_REPACK);
+          if constexpr (kCanCompactFp4) {
+            int cc_major = 0;
+            FLASHINFER_CUDA_CALL(
+                cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev_id));
+            // Host-side 16B alignment check selects the compact 128b kernel on SM8x without
+            // adding a runtime branch inside the KV loop; unaligned inputs use the
+            // bit-identical padded kernel.
+            const bool aligned_16b =
+                is_16b_aligned_ptr(params.paged_kv.k_data) &&
+                is_16b_aligned_ptr(params.paged_kv.v_data) &&
+                (((params.paged_kv.stride_page | params.paged_kv.stride_n |
+                   params.paged_kv.stride_h |
+                   (SAME_KV_STRIDES ? 0u
+                                    : (params.paged_kv.v_stride_page | params.paged_kv.v_stride_n |
+                                       params.paged_kv.v_stride_h))) &
+                  15u) == 0u);
+            if (cc_major == FLASHINFER_COMPACT_FP4_ARCH_MAJOR && !disable_repack && aligned_16b) {
+              kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES,
+                                                          CompactFp4KernelTraits<KTraits>, Params>;
+            }
+          }
           // Exact final check: the analytic NUM_MMA_KV budget can slightly
           // under-count the real struct (cross-warp merge buffers, padding);
           // fail with a clear error instead of a launch-time cudaErrorInvalidValue.
@@ -5432,5 +5888,9 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
 }
 
 }  // namespace flashinfer
+
+#undef FLASHINFER_COMPACT_FP4_ARCH_MAX
+#undef FLASHINFER_COMPACT_FP4_ARCH_MIN
+#undef FLASHINFER_COMPACT_FP4_ARCH_MAJOR
 
 #endif  // FLASHINFER_PREFILL_CUH_
